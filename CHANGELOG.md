@@ -6,6 +6,20 @@ next tag will carry.
 
 ## 0.4.2 — unreleased
 
+- **host sleep is not an upstream fault** (telemetry v14): 37/37 `ConnectError` rows in 7 days were a
+  macOS DarkWake or lid-open Wake (pmset log), not the upstream. Every row now carries
+  `host_wake_age_s` (wall clock jumped against the monotonic clock = the host woke); a raised error
+  within 60 s of a wake (`apex_router.host_sleep`) is out of `zeno`, counts as `local` in `pressure`,
+  and is counted apart in the `doctor` error panel. A raised error also records `transport_detail`
+  (errno, message, exception chain). An oversize body (> 544 KB, decompose skipped) has stratum
+  `oversize`, not `unknown`. A client that leaves before its body arrives gets a quiet 499, not a 500
+  traceback. `route-check` reads the last 30 days (`--since-days`, 0 = all history). The `doctor`
+  error panel shows the provable cause before the observed signature.
+- **network hold** (`APEX_NETWORK_HOLD_S`, default 180, 0 = off): a connect failure while the host
+  looks offline (it just woke, DNS failed, or no route) is held and retried for up to 180 s of awake
+  time, not answered 502. Closing the lid killed the running background agents on 11-16 and 11-17;
+  a held request now spans the lid-closed period and goes out when Wi-Fi is back. A refused
+  connection still fails fast. Rows record `network_hold_ms` (v14).
 - **terminal agent inbox** (D24): `apex-router agents` (pi jobs, Claude Code sub-agents and background
   agents: needs you, running, done; resolve; masked result view), a pi overlay (`/agents`, ctrl+shift+a)
   and widget, and Claude Code hooks (`install.sh --agents-hooks`: Stop-hook alert, `/agents`, status

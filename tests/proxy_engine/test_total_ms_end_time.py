@@ -122,8 +122,8 @@ SSE = [b'event: message_start\ndata: {"type":"message_start","message":{"usage":
        b'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":7}}\n\n']
 
 
-def test_schema_is_v13_with_total_ms_default_none():
-    assert TELEMETRY_SCHEMA_VERSION == 13
+def test_schema_is_v13_or_later_with_total_ms_default_none():
+    assert TELEMETRY_SCHEMA_VERSION >= 13
     ev = TelemetryEvent.start(apex_version="t", client="claude-code")
     assert ev.total_ms is None                                   # unset until an emit path sets it
     assert json.loads(ev.to_json())["total_ms"] is None          # the key is always in the line
@@ -172,4 +172,4 @@ def test_writer_line_carries_total_ms(tmp_path):
     ev.total_ms = 5400.5
     w.emit(ev)
     row = json.loads((tmp_path / "telemetry.jsonl").read_text().splitlines()[0])
-    assert row["schema_version"] == 13 and row["total_ms"] == 5400.5
+    assert row["schema_version"] == TELEMETRY_SCHEMA_VERSION and row["total_ms"] == 5400.5

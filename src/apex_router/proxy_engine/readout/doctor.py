@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 
 from apex_router.proxy_engine.readout.pricing import Rates
 
-SUPPORTED_SCHEMA = {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}  # v13 total_ms; v12 stop_reason/refusal; v11 retry_policy/retry_arm/retry_propensity; v10 bytes_up/bytes_down; v4 upstream_error_wait_ms; v5 error_cause; v6 matcher_error/connect_retries; v7 error_detail; v8 upstream_rejected; v9 cache_key_rewrite; doctor's fields are v2-compatible
+SUPPORTED_SCHEMA = {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}  # v14 host_wake_age_s/transport_detail; v13 total_ms; v12 stop_reason/refusal; v11 retry_policy/retry_arm/retry_propensity; v10 bytes_up/bytes_down; v4 upstream_error_wait_ms; v5 error_cause; v6 matcher_error/connect_retries; v7 error_detail; v8 upstream_rejected; v9 cache_key_rewrite; doctor's fields are v2-compatible
 
 # Cache-served floor below which a large session is flagged for prefix instability. A BOUND, not a
 # policy: derived from CORRECTED two-wire data (the reference window, served = read/(read+FRESH), wire-aware —
@@ -102,6 +102,7 @@ def error_panel(rows: list[dict], total_requests: int) -> dict:
     denominator (all non-heartbeat request rows in the window). Every number states its denominator;
     the timeout wait is reported as LATENCY hours, never dollars (error rows have usage=null)."""
     from collections import Counter
+    from apex_router.host_sleep import is_host_sleep_failure
     by_class = Counter(classify_error(d) for d in rows)
     # by_cause (schema v5+): the PROVABLE mechanism the row recorded — exception class on the
     # upstream-raise path (`PoolTimeout`/`ReadTimeout`/`ConnectError`/…) or `http_<status>` on a
@@ -122,6 +123,8 @@ def error_panel(rows: list[dict], total_requests: int) -> dict:
         "rate": (len(rows) / total_requests) if total_requests else None,
         "by_class": dict(by_class),
         "by_cause": dict(by_cause),
+        # v14: errors the proxy raised while the host slept or had just woken (laptop offline).
+        "host_sleep": sum(1 for d in rows if is_host_sleep_failure(d)),
         "timeout": {
             "count": len(timeouts),
             "cumulative_wait_hours": round(wait_ms / 1000 / 3600, 1),  # LATENCY, not $
@@ -724,19 +727,11 @@ def format_report(report: dict) -> str:
         L.append("")
         rate = f"{100*e['rate']:.1f}%" if e["rate"] is not None else "n/a"
         L.append(f"ERRORS (this window): {e['total']} / {e['denominator']:,} requests = {rate}")
-        # OBSERVED classes only — no causal labels (cross-validation).
-        _notes = {
-            "upstream_timeout": "(blocked on upstream > 300s, then raised — the ~600s ceiling)",
-            "stream_failed": "(first byte arrived, then the stream errored — incl. mid-stream)",
-            "slow_first_byte": "(long wait for a first byte that never came)",
-            "no_usage_captured": "(errored with no first byte and no usage — cause not attributable)",
-        }
-        for cls in ("upstream_timeout", "stream_failed", "slow_first_byte", "no_usage_captured"):
-            n = e["by_class"].get(cls, 0)
-            if n:
-                L.append(f"  {n:>3} {cls:18} {_notes[cls]}")
-        # PROVABLE cause rollup (v5+): the direct mechanism, not a behavioral guess. Shown separately
-        # so a mislabel like the '429 storm' can't recur — an http_429 vs a PoolTimeout is now visible.
+        if e.get("host_sleep"):
+            L.append(f"  {e['host_sleep']:>3} of them while the host slept or had just woken "
+                     "(laptop offline, not upstream)")
+        # PROVABLE cause rollup (v5+) FIRST: the direct mechanism, not a behavioral guess — so a
+        # mislabel like the '429 storm' can't recur, and a ConnectError is not read as 'unknown'.
         bc = e.get("by_cause") or {}
         labeled = {k: v for k, v in bc.items() if k != "unlabeled(pre-v5)"}
         if labeled:
@@ -748,6 +743,18 @@ def format_report(report: dict) -> str:
                 L.append(f"    {pre:>3} unlabeled(pre-v5)  (rows predating error_cause — no mechanism recorded)")
         elif bc.get("unlabeled(pre-v5)"):
             L.append(f"  provable cause (v5+): none yet — all {bc['unlabeled(pre-v5)']} error rows predate the error_cause field")
+        # OBSERVED signature classes — what the timing fields show, no causal labels (cross-validation).
+        _notes = {
+            "upstream_timeout": "(blocked on upstream > 300s, then raised — the ~600s ceiling)",
+            "stream_failed": "(first byte arrived, then the stream errored — incl. mid-stream)",
+            "slow_first_byte": "(long wait for a first byte that never came)",
+            "no_usage_captured": "(no first byte, no usage — the provable cause above names it when recorded)",
+        }
+        L.append("  observed signature:")
+        for cls in ("upstream_timeout", "stream_failed", "slow_first_byte", "no_usage_captured"):
+            n = e["by_class"].get(cls, 0)
+            if n:
+                L.append(f"    {n:>3} {cls:18} {_notes[cls]}")
         to = e["timeout"]
         if to["count"]:
             # LATENCY hours, explicitly NOT dollars (error rows have usage=null → no billable tokens)

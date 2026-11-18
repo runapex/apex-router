@@ -237,6 +237,8 @@ def main(argv=None) -> int:
         "route-check",
         help="per-(surface,task_type) tier-conformance drift rate (agent surface is intent-only)")
     check_p.add_argument("--json", action="store_true")
+    check_p.add_argument("--since-days", type=float, default=None,
+                         help="only rows from the last N days (default 30; 0 = all history)")
     # Hidden write-path (single schema owner): a caller shells `route-check --record <json>`
     # to append one conformance row via log_conformance, fail-open.
     check_p.add_argument("--record", help=argparse.SUPPRESS)
@@ -478,8 +480,11 @@ def main(argv=None) -> int:
         argv = []
         if getattr(args, "record", None):
             argv = ["--record", args.record]
-        elif args.json:
-            argv = ["--json"]
+        else:
+            if args.json:
+                argv = ["--json"]
+            if args.since_days is not None:
+                argv += ["--since-days", str(args.since_days)]
         return route_conformance.main(argv)
 
     if args.cmd == "route-join":

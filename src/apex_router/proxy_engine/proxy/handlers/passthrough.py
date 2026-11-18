@@ -10,13 +10,13 @@ from __future__ import annotations
 
 import time
 
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import Response, StreamingResponse
 
 from apex_router.proxy_engine.config import APEX_VERSION
 from apex_router.proxy_engine.proxy.upstream import Upstream, filter_request_headers, filter_response_headers
 from apex_router.proxy_engine.proxy.usage import ErrorBodyScanner, UsageScanner, capture_error_headers
-from apex_router.proxy_engine.telemetry.events import TelemetryEvent, TelemetryWriter
+from apex_router.proxy_engine.telemetry.events import TelemetryEvent, TelemetryWriter, transport_detail
 
 _ANTHROPIC_ENDPOINTS = ("/messages",)
 _OPENAI_ENDPOINTS = ("/chat/completions", "/completions", "/responses")
@@ -87,7 +87,12 @@ async def handle(
     event.request_id = request.headers.get("x-request-id")
     event.endpoint_id = upstream.endpoint_id(client_kind)  # where the wire is reached (not a const)
 
-    body = await request.body()  # raw inbound bytes — forwarded unchanged in M0
+    try:
+        body = await request.body()  # raw inbound bytes — forwarded unchanged in M0
+    except ClientDisconnect:
+        # The client left before its body arrived (live: a DarkWake thaw, 2026-11-16): nothing was
+        # forwarded, so no telemetry row; answer 499 instead of an unhandled 500 traceback.
+        return Response(status_code=499)
     event.model_requested = _requested_model(body)  # body `model` key (fail-open)
 
     # §4 matcher wiring: content-derived session identity. The client header (when present)
@@ -127,7 +132,7 @@ async def handle(
     try:
         report = run_shadow(body, policy)
         event.shadow = report.to_dict()
-        event.stratum = report.blocks[0].stratum if report.blocks else "unknown"
+        event.stratum = report.stratum
     except Exception:  # noqa: BLE001 — block-side observation: any doubt → drop the prediction
         event.shadow = None
 
@@ -159,11 +164,15 @@ async def handle(
     send_stats: dict = {}  # out-param: connect-retry backoff apex slept (xval F4), billed to apex
     try:
         response = await upstream.send_stream(
-            request.method, url, headers=fwd_headers, content=fwd_body, stats=send_stats
+            request.method, url, headers=fwd_headers, content=fwd_body, stats=send_stats,
+            # the network hold stops when the client left (real Upstream only; test fakes are duck-typed)
+            **({"client_gone": request.is_disconnected}
+               if isinstance(upstream, Upstream) and hasattr(request, "is_disconnected") else {}),
         )
     except Exception as exc:
         event.is_error = True
         event.error_cause = type(exc).__name__  # provable mechanism (ReadTimeout/ConnectError/PoolTimeout/…), not inferred
+        event.transport_detail = transport_detail(exc)  # v14: errno + message (DNS / no route / refused)
         # apex's OWN cost is pre_forward_ms PLUS any connect-retry backoff apex chose to sleep (that
         # sleep is inside send_stream, so it must NOT be billed as upstream wait — xval F4). The time
         # genuinely blocked on the upstream before it raised goes to upstream_error_wait_ms, NOT to
@@ -173,6 +182,8 @@ async def handle(
         event.upstream_error_wait_ms = (time.perf_counter() - t_send) * 1000.0 - backoff_ms
         event.connect_retries = send_stats.get("connect_retries", 0)  # v6: retries before this failed
         event.record_retry_arm(send_stats)  # v11: retry-action A/B arm, if it retried
+        event.network_hold_ms = send_stats.get("network_hold_s", 0.0) * 1000.0  # v14
+        event.network_hold_end = send_stats.get("network_hold_end")  # v14
         event.connect_backoff_ms = backoff_ms
         event.total_ms = (time.perf_counter() - t0) * 1000.0  # v13: arrival -> the raise
         telemetry.emit(event)
@@ -233,6 +244,8 @@ async def handle(
             event.apex_added_ms = pre_forward_ms + send_stats.get("connect_backoff_s", 0.0) * 1000.0
             event.connect_retries = send_stats.get("connect_retries", 0)  # v6
             event.record_retry_arm(send_stats)  # v11: retry-action A/B arm, if it retried
+            event.network_hold_ms = send_stats.get("network_hold_s", 0.0) * 1000.0  # v14
+            event.network_hold_end = send_stats.get("network_hold_end")  # v14
             event.connect_backoff_ms = send_stats.get("connect_backoff_s", 0.0) * 1000.0
             event.is_error = event.is_error or response.status_code >= 500
             event.upstream_rejected = response.status_code >= 400  # v8: any 4xx/5xx, is_error unchanged

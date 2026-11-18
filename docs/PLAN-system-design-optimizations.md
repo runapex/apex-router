@@ -111,6 +111,20 @@ That is why P0-1 measures before anything is changed.
   never idles 5–60 min pays more.
 - **Validate:** B4 rewrite share falls and claude-code cost units per call fall in the week after,
   compared with this baseline at the same session-length mix.
+- **Result (2026-11-17): DONE by the client, no proxy edit.** `ENABLE_PROMPT_CACHING_1H=1` is in
+  `~/.claude/settings.json` since 2026-11-04 10:03, and the gateway honours it: cache hit after a
+  7–55 min gap went from 0–6 % per day (09-30 → 11-03) to 100 % per day (11-05 → 11-17). Measured
+  over 13.5 days of claude-code rows (list price, every write priced at the 1-hour rate):
+
+  | group | 1-hour write premium | saved by hits after a 5–60 min gap | net |
+  |---|---|---|---|
+  | main sessions | $301 | $986 | +$50.7/day |
+  | sub-agents | $73 | $125 | +$3.9/day |
+
+  Keep the 1-hour TTL for sub-agents too (`CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL=5m` would lose
+  $3.9/day). A keepalive ping (one every 55 min, kept for 2–8 h) on top of the 1-hour TTL nets
+  +$2.6/day at best and −$5.7/day at 8 h: not built. On the 5-minute TTL a ping every 4.5 min would
+  have netted at most +$67/day, below the 1-hour TTL's +$86/day on the same 48 days.
 
 ### P1-4 SLO + two-window burn rate inside `pressure`
 - **Rule:** define the SLI on the outcome, page on a fast short window *and* a sustained long

@@ -44,19 +44,19 @@ MAX_STRATA = 256
 SEED = 7
 
 _ENUMS = ("client", "model_requested", "model_resolved", "stratum", "endpoint_id", "error_cause",
-          "stop_reason", "matcher_event", "retry_arm", "bust_cause", "guard_action")
+          "stop_reason", "matcher_event", "retry_arm", "bust_cause", "guard_action", "network_hold_end")
 _BOOLS = ("is_error", "upstream_rejected", "bust", "guard_fired")
 _NUMS = ("ts", "turn", "tokens_in", "tokens_out", "cache_read_tokens", "cache_write_tokens",
          "ttft_ms", "t_upstream_ttfb_ms", "apex_added_ms", "upstream_error_wait_ms",
          "connect_retries", "connect_backoff_ms", "bytes_up", "bytes_down", "frontier_rerenders",
-         "ccr_retrievals")
+         "ccr_retrievals", "host_wake_age_s", "network_hold_ms")
 # Field vocabularies (F2): closed sets, not patterns. A value outside its field's set is stored as
 # "other", so no free text (a name, a diagnosis, a path) can reach the store. The enum types come
 # from the writer's own Literal types; the rest are the values the proxy code sets.
 _SETS = {
     "client": {"claude-code", "codex", "pi", "unknown"},
     "endpoint_id": {"anthropic", "openai"},
-    "stratum": {"xs", "s", "m", "l", "xl", "xxl", "unknown"},
+    "stratum": {"xs", "s", "m", "l", "xl", "xxl", "oversize", "unknown"},
     "stop_reason": {"end_turn", "tool_use", "max_tokens", "stop_sequence", "pause_turn", "refusal",
                     "content_filter", "completed", "failed", "incomplete", "cancelled",
                     "model_context_window_exceeded"},
@@ -64,6 +64,7 @@ _SETS = {
     "bust_cause": set(_args(BustCause)),
     "guard_action": set(_args(GuardAction)),
     "retry_arm": set(_RETRY_ARMS),
+    "network_hold_end": {"recovered", "offline", "client_gone", "upstream"},
 }
 # error_cause is set by the proxy code only: `http_<status>` or an exception class name
 # (type(e).__name__), optionally "midstream_"-prefixed. It never carries request text.

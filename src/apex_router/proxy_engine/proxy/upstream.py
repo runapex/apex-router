@@ -6,6 +6,7 @@ and this client. Kept separate so the wire code never re-creates connections (TT
 from __future__ import annotations
 
 import asyncio
+import errno
 import math
 from asyncio import wait_for as _wait_for   # bound at import: tests swap the module's `asyncio` for a fake sleep
 import os
@@ -15,7 +16,9 @@ import time
 
 import httpx
 
+from apex_router.host_sleep import HOST_WAKE_WINDOW_S
 from apex_router.proxy_engine.config import Config
+from apex_router.proxy_engine.telemetry.events import HOST_WAKE_CLOCK, transport_detail
 
 # Hard safety caps for the connect-retry budget (independent of config, so a hostile/typo'd
 # value can never hang or DoS the request path — xval F3).
@@ -74,6 +77,37 @@ _BODY_SENT_RETRY_METHODS = frozenset({"POST", "GET"})
 
 # Clock for measuring one attempt's duration (module-level so tests can substitute a fake clock).
 _attempt_clock = time.monotonic
+
+# Network hold (APEX_NETWORK_HOLD_S): a pre-write failure while the host looks OFFLINE is held and
+# retried, not answered 502. Live (2026-11-16/17): every lid close killed the running background
+# agents — each DarkWake thaws them for 2-45 s with no network, their requests fail at once, the
+# client spends its retries, the agent dies. The budget is AWAKE time (monotonic stops in sleep), so
+# one held request spans the whole lid-closed period and goes out when Wi-Fi is back.
+# Offline = a DNS failure (gaierror), a no-network errno, or a host wake within HOST_WAKE_WINDOW_S.
+# A refused connection reached a host: that is an upstream fault, never held (fail fast).
+_OFFLINE_ERRNOS = frozenset({errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN, errno.EADDRNOTAVAIL})
+_REFUSED_ERRNOS = frozenset({errno.ECONNREFUSED})
+# 240 s hold + one more attempt (10 s connect + 180 s header limit) + the normal retries (< 70 s) stays
+# below the 600 s client request timeout (cross-validation: 540 s + a fresh header limit was ~720 s).
+_MAX_NETWORK_HOLD_S = 240.0
+# The hold also shrinks with the header limit: hold + one attempt (connect + header limit) + the
+# normal retries must stay below the client's 600 s request timeout for ANY configured header limit
+# (cross-validation pass 2: a 600 s header limit made 240 s + 599 s).
+_CLIENT_TIMEOUT_S = 600.0
+_NORMAL_RETRY_MARGIN_S = 70.0
+_HOLD_FIRST_DELAY_S = 1.0
+_HOLD_MAX_DELAY_S = 10.0
+
+
+def _looks_offline(exc: BaseException) -> bool:
+    """True when a pre-write failure looks like THIS host has no network (not an upstream fault)."""
+    d = transport_detail(exc)
+    if d["errno"] in _REFUSED_ERRNOS:
+        return False
+    if "gaierror" in d["chain"] or d["errno"] in _OFFLINE_ERRNOS:
+        return True
+    age = HOST_WAKE_CLOCK.age()
+    return age is not None and age <= HOST_WAKE_WINDOW_S
 
 
 def _retry_fast_fail_s() -> float:
@@ -330,7 +364,7 @@ class Upstream:
 
     async def send_stream(
         self, method: str, url: str, *, headers: list[tuple[bytes, bytes]], content: bytes,
-        stats: dict | None = None,
+        stats: dict | None = None, client_gone=None,
     ) -> httpx.Response:
         """Send and return a streaming response. Caller MUST `await response.aclose()`
         (done in the handler's stream `finally`). Using send(stream=True) keeps the body
@@ -386,12 +420,11 @@ class Upstream:
         completion = _is_completion_request(method, url)
         slept_total = 0.0  # total-duration budget: stop retrying once cumulative backoff hits the cap
         arm = None  # retry-action A/B arm, drawn lazily at the first retry (see retry_assignment)
+        hold_from: BaseException | None = None  # set when the attempts end in a network hold
         for i in range(attempts):
             # Build a FRESH request each attempt: a consumed/aborted request object must not be
             # re-sent, and the scrub is cheap.
-            req = self._client.build_request(method, url, headers=headers, content=content)
-            scrubbed = [(k, v) for k, v in req.headers.raw if k.lower() in keep]
-            req.headers = httpx.Headers(scrubbed)
+            req = self._build_scrubbed(method, url, headers, content, keep)
             attempt_t0 = _attempt_clock()
             try:
                 return await self._send_with_header_limit(req)
@@ -402,7 +435,18 @@ class Upstream:
                     if attempt_s >= fast_fail_s or not completion:
                         raise
                 if i == attempts - 1 or slept_total >= _MAX_CONNECT_TOTAL_BACKOFF_S:
-                    raise  # exhausted (attempts OR total-backoff budget) — handler books the error
+                    # exhausted (attempts OR total-backoff budget). A pre-write failure while the
+                    # host looks offline is held for the network; anything else: handler books it.
+                    # Completion endpoints only: a held stateless completion costs tokens at most,
+                    # never a second batch/file. `client_gone` (async () -> bool) stops the hold
+                    # when the client left, so its request is never sent later.
+                    # The hold runs AFTER this except block: inside it, every new failure would carry
+                    # this one as its implicit __context__ and read as "offline" too.
+                    if (isinstance(exc, _PRE_WRITE_ERRORS) and completion
+                            and self._network_hold_s() > 0 and _looks_offline(exc)):
+                        hold_from = exc
+                        break
+                    raise
                 # exp backoff, per-sleep capped; then JITTERED (equal-jitter: half fixed + half
                 # random in [0, half]) so many clients recovering from the same upstream blip don't
                 # re-connect in lockstep (thundering herd). Also bounded by the remaining total
@@ -433,6 +477,83 @@ class Upstream:
                 if stats is not None:
                     stats["connect_backoff_s"] = stats.get("connect_backoff_s", 0.0) + elapsed
                     stats["connect_retries"] = stats.get("connect_retries", 0) + 1
+        # Only a `break` (network hold) reaches here: every other path returned or raised.
+        return await self._network_hold(method, url, headers, content, keep, stats, hold_from,
+                                        client_gone)
+
+    def _build_scrubbed(self, method, url, headers, content, keep) -> httpx.Request:
+        """A FRESH request per attempt (a consumed/aborted one must not be re-sent), scrubbed to the
+        client's own headers plus host/content-length (see send_stream)."""
+        req = self._client.build_request(method, url, headers=headers, content=content)
+        req.headers = httpx.Headers([(k, v) for k, v in req.headers.raw if k.lower() in keep])
+        return req
+
+    def _network_hold_s(self) -> float:
+        """APEX_NETWORK_HOLD_S clamped to [0, _MAX_NETWORK_HOLD_S] and to what the client timeout leaves
+        after one more attempt (connect + header limit, or the read limit when the header limit is
+        off); a missing/garbage value = 0 (off)."""
+        v = getattr(self._cfg, "upstream_network_hold_s", 0.0)
+        if not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(v) or v <= 0:
+            return 0.0
+        attempt_s = (_header_timeout_s(self._cfg) or float(self._cfg.upstream_read_timeout_s)) \
+            + float(self._cfg.upstream_connect_timeout_s)
+        room = _CLIENT_TIMEOUT_S - _NORMAL_RETRY_MARGIN_S - attempt_s
+        return max(0.0, min(float(v), _MAX_NETWORK_HOLD_S, room))
+
+    async def _network_hold(self, method, url, headers, content, keep, stats, first_exc,
+                            client_gone=None) -> httpx.Response:
+        """Retry a pre-write failure while the host looks offline, for up to the awake-time budget.
+        Delays 1, 2, 4, 8, 10, 10 ... s. Each new failure must still look offline (_looks_offline:
+        a refusal or any other upstream-side connect error ends the hold at once); a body-sent
+        error is not caught here (not ours to replay). Before each attempt the client must still be
+        there (`client_gone`): a client that left must not have its request sent later. The sleeps
+        count in connect_backoff_s / connect_retries (apex's own sleep). Out: `network_hold_s` =
+        awake seconds from the start of the hold to its end (sleeps AND attempts);
+        `network_hold_end` = recovered | offline (budget spent, still offline) | client_gone |
+        upstream (the last failure no longer looked offline)."""
+        budget = self._network_hold_s()
+        t0 = _attempt_clock()
+        delay = _HOLD_FIRST_DELAY_S
+        last: BaseException = first_exc
+        end = "offline"
+        try:
+            while True:
+                left = budget - (_attempt_clock() - t0)
+                if left <= 0:
+                    raise last
+                _t0 = time.perf_counter()
+                await asyncio.sleep(min(delay, left))
+                elapsed = time.perf_counter() - _t0
+                if stats is not None:
+                    stats["connect_backoff_s"] = stats.get("connect_backoff_s", 0.0) + elapsed
+                if client_gone is not None:
+                    try:
+                        gone = await client_gone()
+                    except Exception:  # noqa: BLE001 — a liveness probe that fails means: stop
+                        gone = True
+                    if gone:
+                        end = "client_gone"
+                        raise last
+                if stats is not None:
+                    stats["connect_retries"] = stats.get("connect_retries", 0) + 1  # an attempt goes out
+                try:
+                    response = await self._send_with_header_limit(
+                        self._build_scrubbed(method, url, headers, content, keep))
+                    end = "recovered"
+                    return response
+                except _PRE_WRITE_ERRORS as exc:
+                    if not _looks_offline(exc):
+                        end = "upstream"
+                        raise
+                    last = exc
+                except BaseException:
+                    end = "upstream"       # body-sent error / header timeout: the network reached it
+                    raise
+                delay = min(delay * 2, _HOLD_MAX_DELAY_S)
+        finally:
+            if stats is not None:
+                stats["network_hold_s"] = _attempt_clock() - t0
+                stats["network_hold_end"] = end
 
     async def aclose(self) -> None:
         await self._client.aclose()

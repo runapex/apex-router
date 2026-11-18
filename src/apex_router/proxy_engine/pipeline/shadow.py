@@ -245,6 +245,16 @@ class ShadowReport:
     oversize_skipped: bool = False
     frontier_bytes: int = 0
 
+    @property
+    def stratum(self) -> str:
+        """The request's size stratum for the top-level telemetry column: the frontier block's cell
+        stratum; "oversize" when decompose was skipped (body > OVERSIZE_FRONTIER_BYTES — mostly xl,
+        but request overhead reaches ~200 KB, so it is not provably xl); "unknown" on an empty
+        report. Before 2026-11-17 an oversize body read "unknown" (28% of rows, every body > 544 KB)."""
+        if self.oversize_skipped:
+            return "oversize"
+        return self.blocks[0].stratum if self.blocks else "unknown"
+
     def to_dict(self) -> dict:
         return {
             "frontier_basis": self.frontier_basis,
