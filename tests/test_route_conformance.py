@@ -298,13 +298,13 @@ class TestRouteCheckReadout(unittest.TestCase):
             try:
                 buf = io.StringIO()
                 with contextlib.redirect_stdout(buf):
-                    rc.main(["--json"])
+                    rc.main(["--json", "--since-days", "0"])
                 out = json.loads(buf.getvalue())
                 self.assertIn("resolve\tsynthesis", out)
                 # human readout marks the agent surface unobservable:
                 buf2 = io.StringIO()
                 with contextlib.redirect_stdout(buf2):
-                    rc.main([])
+                    rc.main(["--since-days", "0"])
                 human = buf2.getvalue()
                 # the agent (intent-only) surface is marked unobservable...
                 self.assertIn("unobservable", human)

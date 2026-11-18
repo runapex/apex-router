@@ -48,7 +48,7 @@ def main(root: Path) -> None:
         jid = job_id(start, suffix)
         d = rh / "pi-jobs" / jid
         d.mkdir(parents=True, exist_ok=True)
-        cwd = "/home/dev/projects/shop-api"
+        cwd = "/home/user/projects/shop-api"
         meta = {"id": jid, "state": "done" if state == "capped" else state, "agent": role, "kind": "xval" if role == "xval" else "pi",
                 "task": f"TASK: {task}\nCONTEXT: (brief)", "cwd": cwd, "created": int(start * 1000),
                 "started": int(start * 1000), "session_id": f"apexjob-{jid}", "usage": {"turns": 9, "cost": cost}}
@@ -62,9 +62,9 @@ def main(root: Path) -> None:
             (d / "result.md").write_text(f"# job {jid} — {state}\nagent {role} · {run} s · 9 turns\n\n{result}")
     # one Claude Code sub-agent with an open item
     sid = "5b0c1d2e-3f40-4a5b-8c6d-7e8f90a1b2c3"
-    sub = root / ".claude" / "projects" / "-home-dev-projects-shop-api" / sid / "subagents"
+    sub = root / ".claude" / "projects" / "-home-user-projects-shop-api" / sid / "subagents"
     sub.mkdir(parents=True, exist_ok=True)
-    base = {"agentId": "a1b2c3d4e5f6a7b8c", "cwd": "/home/dev/projects/shop-api", "gitBranch": "main",
+    base = {"agentId": "a1b2c3d4e5f6a7b8c", "cwd": "/home/user/projects/shop-api", "gitBranch": "main",
             "sessionId": sid, "isSidechain": True}
     rows = [dict(base, type="user", timestamp="2026-10-30T10:00:00Z",
                  message={"role": "user", "content": "TASK: Audit the API error codes against the docs"}),

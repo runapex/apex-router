@@ -50,6 +50,12 @@ class Config:
     # 7 ReadError on ~1.2k calls (3.3%), the highest of any model. Bounded attempts + backoff.
     upstream_connect_retries: int = int(_env("APEX_CONNECT_RETRIES", "2"))
     upstream_connect_backoff_s: float = float(_env("APEX_CONNECT_BACKOFF", "0.25"))
+    # Network hold (2026-11-17): when the connect retries above are spent and the host looks OFFLINE
+    # (it just woke, DNS failed, or no route), keep retrying for up to this many seconds of AWAKE time
+    # (monotonic: it stops while the host sleeps) instead of a 502. Live: closing the lid killed the
+    # running background agents on 11-16 and 11-17 (ConnectError at each DarkWake). Clamped to
+    # [0, 540] (below the 600 s client timeout). 0 = off.
+    upstream_network_hold_s: float = float(_env("APEX_NETWORK_HOLD_S", "180"))
 
     # Paths
     home: Path = field(default_factory=lambda: Path(_env("APEX_HOME", str(Path.home() / ".apex"))))

@@ -110,7 +110,80 @@ MatcherEvent = Literal["unwired", "extend", "new", "client_edit", "compaction", 
 # start (`ts`) and a first byte (`ttft_ms`) but no end, so the whole time of a request was not known
 # (the studio's ms_total was always null). Set on every emit path of both handlers; None on rows
 # written before v13 (the key is absent there), never 0 on a v13 row.
-TELEMETRY_SCHEMA_VERSION = 13
+# v14: added `host_wake_age_s` and `transport_detail`. Live finding (2026-11-17): 37/37 ConnectError
+# rows in 7 days started within 0-2 s of a macOS DarkWake or lid-open Wake (pmset log) — the laptop
+# had no network, the upstream was fine — and telemetry could not tell that apart from an outage.
+# `host_wake_age_s` = seconds since the writer last saw the host wake (HostWakeClock), on every row;
+# None until a wake is seen. Readers use apex_router.host_sleep for the one rule. `transport_detail`
+# = {"errno", "message", "chain"} for an error the proxy RAISED (no upstream response), so a
+# connect failure names its mechanism (DNS, no route, refused); None elsewhere. `network_hold_ms` =
+# awake time the upstream HELD a pre-write failure while the host looked offline (APEX_NETWORK_HOLD_S),
+# 0.0 when it did not; `network_hold_end` = how it ended. Free text in transport_detail: local
+# telemetry only, never folded into the reservoir (closed-vocabulary whitelist there).
+TELEMETRY_SCHEMA_VERSION = 14
+
+# A transport_detail message is capped: an exception string is not request text, but its size is
+# not ours to choose.
+TRANSPORT_DETAIL_MAX_CHARS = 200
+
+
+def transport_detail(exc: BaseException) -> dict:
+    """{"errno", "message", "chain"} for an exception the proxy raised on the way upstream.
+
+    httpx wraps the OS error (ConnectError <- httpcore.ConnectError <- OSError/gaierror), so the
+    errno sits on a cause, not on the top exception: walk __cause__/__context__ (bounded, cycle-safe)
+    and take the first int errno. `chain` = the class names, outermost first."""
+    chain: list[str] = []
+    errno = None
+    message = ""
+    seen: set[int] = set()
+    e: BaseException | None = exc
+    while e is not None and id(e) not in seen and len(chain) < 6:
+        seen.add(id(e))
+        chain.append(type(e).__name__)
+        e_errno = getattr(e, "errno", None)
+        if errno is None and isinstance(e_errno, int):
+            errno = e_errno
+        if not message:
+            message = str(e)
+        # explicit cause first (httpx/httpcore chain with `raise ... from`); an implicit context only
+        # when not suppressed — it can be an unrelated exception that was being handled
+        e = e.__cause__ if e.__cause__ is not None else (None if e.__suppress_context__ else e.__context__)
+    return {"errno": errno, "message": message[:TRANSPORT_DETAIL_MAX_CHARS], "chain": chain}
+
+
+class HostWakeClock:
+    """Sees the host wake from sleep: the wall clock keeps running while the host sleeps, the
+    monotonic clock does not (macOS mach_absolute_time, Linux CLOCK_MONOTONIC). So a growth of
+    (wall - monotonic) by more than JUMP_S between two samples = the host slept in between, and the
+    wake is placed at the later sample. Sampled on every emit and on the ~15 s heartbeat, so a
+    wake is seen at most one heartbeat late. A forward NTP step > JUMP_S reads as a wake (rare).
+    The age is AWAKE time on the monotonic clock: a wall-clock step after the wake can not move it
+    (cross-validation: a backward step pinned a wall-based age at 0 for hours)."""
+
+    JUMP_S = 5.0
+
+    def __init__(self, wall=time.time, mono=time.monotonic) -> None:
+        self._wall, self._mono = wall, mono
+        self._offset = wall() - mono()
+        self._last_wake_mono: float | None = None
+
+    def sample(self) -> None:
+        offset = self._wall() - self._mono()
+        if offset - self._offset > self.JUMP_S:
+            self._last_wake_mono = self._mono()
+        self._offset = offset  # follow every step (a backward NTP step must not hide the next wake)
+
+    def age(self) -> float | None:
+        """Seconds since the last seen wake (sampled now), or None when none was seen."""
+        self.sample()
+        if self._last_wake_mono is None:
+            return None
+        return round(max(0.0, self._mono() - self._last_wake_mono), 3)
+
+
+# One clock per process: the writer samples it (emit, heartbeat), the upstream reads it (network hold).
+HOST_WAKE_CLOCK = HostWakeClock()
 
 # Default endpoint label. The handlers OVERRIDE this per request from `Upstream.endpoint_id(client)`
 # (anthropic for the Anthropic wire, openai for codex) — this default is only the fallback for an
@@ -243,6 +316,15 @@ class TelemetryEvent:
     refusal: bool = False           # v12: the provider refused (HTTP 200, so not an error)
     # v13: request arrival -> last byte to the client, or -> the error (same clock as ttft_ms)
     total_ms: float | None = None
+    # v14: seconds since the host woke from sleep, set by TelemetryWriter.emit (None = no wake seen)
+    host_wake_age_s: float | None = None
+    # v14: {"errno", "message", "chain"} when the proxy raised before any upstream response
+    transport_detail: dict | None = None
+    # v14: awake ms from the start of the network hold to its end (its sleeps AND held attempts —
+    # the sleeps also count in connect_backoff_ms); 0.0 when the request was not held.
+    network_hold_ms: float = 0.0
+    # v14: how the hold ended: recovered | offline (budget spent) | client_gone | upstream; None = no hold
+    network_hold_end: str | None = None
 
     @classmethod
     def start(cls, *, apex_version: str, client: str) -> TelemetryEvent:
@@ -303,11 +385,16 @@ class TelemetryWriter:
         # one emits heartbeats with unchanging counters — the TUI shows "alive, 0 rpm").
         self.requests = 0
         self.errors = 0
+        self.wake_clock = HOST_WAKE_CLOCK  # v14: host_wake_age_s, one clock for every emit path
 
     def emit(self, event: TelemetryEvent) -> None:
         self.requests += 1
         if event.is_error:
             self.errors += 1
+        try:
+            event.host_wake_age_s = self.wake_clock.age()
+        except Exception:  # noqa: BLE001 — a clock read must never drop a telemetry row
+            pass
         try:
             with open(self.path, "a", encoding="utf-8") as f:
                 f.write(event.to_json() + "\n")
@@ -316,6 +403,10 @@ class TelemetryWriter:
 
     def heartbeat(self) -> None:
         """Emit one heartbeat line (called on a ~15 s timer by the app lifespan). Fail-open."""
+        try:
+            self.wake_clock.sample()  # see a wake within one tick, even with no traffic
+        except Exception:  # noqa: BLE001
+            pass
         line = {
             "ev": "hb",
             "schema_version": TELEMETRY_SCHEMA_VERSION,

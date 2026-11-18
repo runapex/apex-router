@@ -398,6 +398,13 @@ def report(telemetry: Path | None = None, xval_runs: Path | None = None,
     since = time.time() - since_days * 86400 if since_days else 0.0
 
     rows = sorted(_request_rows(tel, since), key=lambda r: r["ts"])
+    # A failure the proxy raised while the host slept (or just woke) is the laptop, not the upstream
+    # (2026-11-17: 37/37 ConnectError rows were DarkWake/lid-open). Out of every measure below,
+    # counted in source.host_sleep_excluded. Pre-v14 rows carry no wake age and stay in.
+    from .host_sleep import is_host_sleep_failure
+    host_sleep = sum(1 for r in rows if is_host_sleep_failure(r))
+    if host_sleep:
+        rows = [r for r in rows if not is_host_sleep_failure(r)]
     n = len(rows)
     k = sum(1 for r in rows if r.get("is_error"))
     p = 1.0 - k / n if n else None
@@ -426,7 +433,7 @@ def report(telemetry: Path | None = None, xval_runs: Path | None = None,
 
     return {
         "source": {"telemetry": str(tel), "xval_runs": str(xv), "since_days": since_days,
-                   "requests": n,
+                   "requests": n, "host_sleep_excluded": host_sleep,
                    "first_ts": rows[0]["ts"] if rows else None,
                    "last_ts": rows[-1]["ts"] if rows else None},
         "measures": "call completion (transport/upstream faults) and xval verdicts — "
@@ -463,6 +470,9 @@ def render(rep: dict) -> str:
     src = rep["source"]
     L.append(f"source: {src['requests']} proxy requests"
              + (f", last {src['since_days']:g} days" if src["since_days"] else ""))
+    if src.get("host_sleep_excluded"):
+        L.append(f"  excluded: {src['host_sleep_excluded']} failures while the host slept or had just "
+                 "woken (laptop offline, not upstream)")
     rel = rep["reliability"]
     L += ["", "1. horizon — per-call completion compounds"]
     if not rel:

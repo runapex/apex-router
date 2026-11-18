@@ -237,6 +237,9 @@ def _classify(row) -> str | None:
         return None
     if cause in LOCAL_CAUSES:
         return "local"
+    from .host_sleep import is_host_sleep_failure
+    if is_host_sleep_failure(row):
+        return "local"              # the host slept / just woke: laptop offline, not upstream pressure
     if cause == "http_429":
         return "rate_limited"
     if cause.startswith("http_5"):
@@ -464,7 +467,7 @@ def render(r: dict) -> str:
     lines.append(f"thresholds: AMBER 429>={_pct(th['amber_429'])} or transport>="
                  f"{_pct(th['amber_transport'])}; RED either>{_pct(th['red'])} or "
                  f"retry-after within {RECENT_S:.0f}s; n<{MIN_SAMPLE} -> GREEN (insufficient "
-                 f"sample); xport = client-visible faults only; retried shown separately, excludes local PoolTimeout")
+                 f"sample); xport = client-visible faults only; retried shown separately, excludes local (PoolTimeout, host asleep)")
     return "\n".join(lines)
 
 

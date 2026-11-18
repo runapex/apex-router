@@ -19,6 +19,7 @@ import time
 from pathlib import Path
 
 _SURFACES = ("pi", "resolve", "agent")
+DEFAULT_SINCE_DAYS = 30.0  # route-check window; --since-days 0 = all history
 
 
 def default_conformance_path() -> Path:
@@ -146,7 +147,7 @@ def log_resolve_conformance(task_type, requested_tier, resolved_model, *,
         return False
 
 
-def _accumulate(agg: dict, line: str) -> None:
+def _accumulate(agg: dict, line: str, since_ts: float | None = None) -> None:
     try:
         rec = json.loads(line)
     except Exception:
@@ -155,6 +156,11 @@ def _accumulate(agg: dict, line: str) -> None:
     # so read_conformance can never raise on it (fail-safe invariant, P2-c).
     if not isinstance(rec, dict):
         return
+    if since_ts is not None:
+        ts = rec.get("ts")
+        if (not isinstance(ts, (int, float)) or isinstance(ts, bool) or not math.isfinite(ts)
+                or ts < since_ts):
+            return
     surface = rec.get("surface")
     task_type = rec.get("task_type")
     if not (isinstance(surface, str) and isinstance(task_type, str)):
@@ -170,9 +176,10 @@ def _accumulate(agg: dict, line: str) -> None:
         cell["drift_rate"] = cell["mismatches"] / cell["observed"]
 
 
-def read_conformance(*, log_path=None) -> dict:
+def read_conformance(*, log_path=None, since_ts: float | None = None) -> dict:
     """Aggregate to {'surface\\ttask_type': {n, observed, mismatches, drift_rate}}. Fail-safe:
-    a missing/unreadable log yields {}; a malformed line is skipped, never fatal."""
+    a missing/unreadable log yields {}; a malformed line is skipped, never fatal. `since_ts` keeps
+    only rows at or after it (a row without a numeric ts is then skipped); None = all history."""
     agg: dict = {}
     p = Path(log_path) if log_path is not None else default_conformance_path()
     try:
@@ -181,7 +188,7 @@ def read_conformance(*, log_path=None) -> dict:
         return agg
     for line in text.splitlines():
         if line.strip():
-            _accumulate(agg, line)
+            _accumulate(agg, line, since_ts)
     return agg
 
 
@@ -194,6 +201,10 @@ def main(argv=None) -> int:
                                  description="per-(surface,task_type) tier-conformance drift rate")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--record")
+    # Default window: 30 days. All-history drift kept a fixed bug alive: 59 rows from one day
+    # (2026-08-24) logged tier letters ('S'/'H') as the resolved model, and refactor read 0.90 drift
+    # for months after the fix. 0 = all history.
+    ap.add_argument("--since-days", type=float, default=DEFAULT_SINCE_DAYS)
     a = ap.parse_args(argv)
     if a.record:
         # Hidden write-path: a caller (e.g. the pi extension) hands us one JSON row to
@@ -218,14 +229,16 @@ def main(argv=None) -> int:
             pass
         return 0
     try:
-        agg = read_conformance()
+        since = time.time() - a.since_days * 86400 if a.since_days and a.since_days > 0 else None
+        agg = read_conformance(since_ts=since)
     except Exception:
         agg = {}
     if a.json:
         print(json.dumps(agg, indent=2, sort_keys=True))
         return 0
     if not agg:
-        print("route-check: no conformance data yet")
+        print("route-check: no conformance data in the window" if a.since_days and a.since_days > 0
+              else "route-check: no conformance data yet")
         return 0
     print(f"{'surface':8} {'task_type':20} {'n':>4} {'obs':>4} {'drift':>6}")
     for key in sorted(agg):
