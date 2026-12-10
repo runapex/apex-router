@@ -22,7 +22,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
 import { loadAgents, THINKING, type AgentDef } from "./lib/agentdefs.ts";
-import { childCostCap, childSelfSteer, codeHash, costAdviceLine, effectiveMaxCost, FINAL, JobManager, softCapGate, spawnGate, STALE_CODE_NOTE, withEvidence, type Meta } from "./lib/agents.ts";
+import { childCostCap, childSelfSteer, codeHash, costAdviceLine, effectiveMaxCost, FINAL, JobManager, softCapGate, spawnGate, STALE_CODE_NOTE, withEvidence, withPolicy, XCLASS_HELP, type Meta } from "./lib/agents.ts";
 import { InboxOverlay, InboxStore, makeCliRunner, overlayOptionsFor, REFRESH_MS, startPoller, TOGGLE_KEY, widgetLine, widgetText, type TuiFns } from "./lib/inbox.ts";
 import { briefText, rulesText, steEnabled } from "./lib/ste.ts";
 
@@ -152,6 +152,7 @@ export default function (pi: ExtensionAPI) {
 		promptGuidelines: [
 			"Use agent_spawn to delegate an independent task. Use agent_wait or the completion message to get the result; do not use bash sleep loops, nohup pi -p, or nohup codex exec.",
 			"Use agent_spawn with agent=xval for an independent Codex review instead of running codex exec in bash.",
+			"Before an xval, pick the task class (cross-validate-codex skill, Step 0) and set xclass. X0 (read-only, local) and X1 (one reversible write on one fixed object of a test box) get no xval. X2 gets 1 round, and round 2 only after a P1. X3 gets a maximum of 3 rounds. No open P1 = GO.",
 		],
 		parameters: Type.Object({
 			task: Type.String({ description: "The brief, in ASD-STE100 (TASK / CONTEXT / STEPS / LIMITS / RESULT)" }),
@@ -165,7 +166,8 @@ export default function (pi: ExtensionAPI) {
 			idle_s: Type.Optional(Type.Number({ description: "no-event limit (default 900; keep above the child's bash timeout)" })),
 			max_cost: Type.Optional(Type.Number({ description: "cost budget in USD: at 85 % the job must write its final report; hard stop above 110 %. Not for agent=xval (no USD usage)" })),
 			wait_s: Type.Optional(Type.Number({ description: "wait up to this many seconds for the result (max 600); 0 = background" })),
-			override: Type.Optional(Type.String({ description: "reason (10 characters or more) to pass one spawn-gate refusal (pending branches, open decisions, xval review rounds); recorded in meta.json" })),
+			override: Type.Optional(Type.String({ description: "reason (10 characters or more) to pass one spawn-gate refusal (pending branches, open decisions, xval review rounds, xval task class); recorded in meta.json" })),
+			xclass: Type.Optional(Type.String({ description: "agent=xval only, necessary: task class X2 (1 round, round 2 only after a P1) or X3 (not reversible or wide: maximum 3 rounds). X0 and X1 work gets no xval" })),
 		}),
 		async execute(_id, p, signal, _onUpdate, ctx: ExtensionContext) {
 			if (depth() >= maxDepth()) return text(`agent_spawn refused: this is a sub-agent at depth ${depth()} (max ${maxDepth()}). Do the task yourself.`);
@@ -176,7 +178,9 @@ export default function (pi: ExtensionAPI) {
 			if (p.thinking && !THINKING.has(p.thinking)) return text(`agent_spawn refused: thinking must be one of ${[...THINKING].join(", ")}.`);
 			const kind = def.kind ?? "pi";
 			// Spawn gates (owner order 2026-10-27): before the worktree, so a refusal leaves no branch. Fail open.
-			const gate = spawnGate({ agent: def.name, kind, cwd, override: p.override });
+			const xclass = kind === "xval" ? (p.xclass ?? "").trim().toUpperCase() : undefined;
+			if (kind === "xval" && !xclass) return text(`agent_spawn refused: an xval needs a task class. ${XCLASS_HELP}`, { refused: "xclass" });
+			const gate = spawnGate({ agent: def.name, kind, cwd, override: p.override, ...(xclass ? { xclass } : {}) });
 			if (!gate.allow) return text([gate.message, ...gate.warnings].join("\n"), { refused: "spawn_gate" });
 			if (p.worktree) {
 				try {
@@ -188,8 +192,9 @@ export default function (pi: ExtensionAPI) {
 			const place = gate.head; // xval: record the branch the gate counted (also with worktree), so rounds add up
 			const budget = effectiveMaxCost(kind, p.max_cost); // M1: no silent budget on xval
 			const m = manager().spawn({
-				task: kind === "xval" ? withEvidence(p.task) : p.task, agent: def.name, kind, cwd,
+				task: kind === "xval" ? withPolicy(withEvidence(p.task), xclass) : p.task, agent: def.name, kind, cwd,
 				gate_override: gate.override,
+				...(xclass ? { xclass } : {}),
 				...(kind === "xval" && place ? { repo: place.repo, branch: place.branch, head: place.head } : {}),
 				model: p.model ?? def.model ?? (def.kind === "xval" ? undefined : ctx.model?.id),
 				provider: p.provider ?? def.provider ?? (def.kind === "xval" ? undefined : ctx.model?.provider),

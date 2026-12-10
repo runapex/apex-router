@@ -44,6 +44,8 @@ export type Spec = {
 	parentSession?: string;
 	/** Spawn gates: the override reason that passed a refusal, and the git place of the cwd (xval review rounds). */
 	gate_override?: string;
+	/** Task class of an xval job (X2 or X3; X0 and X1 only with an override). */
+	xclass?: string;
 	repo?: string;
 	branch?: string;
 	head?: string;
@@ -112,6 +114,8 @@ export type Meta = {
 	capped?: boolean;
 	/** Spawn gates (owner order 2026-10-27): the override reason, if a refusal was passed. */
 	gate_override?: string;
+	/** Task class of an xval job (recorded for the outcome measure of the class policy). */
+	xclass?: string;
 	/** git common dir, branch and HEAD of the cwd at spawn (recorded for xval jobs: review rounds). */
 	repo?: string;
 	branch?: string;
@@ -535,6 +539,7 @@ export class JobManager {
 			max_cost: spec.max_cost, max_depth: spec.maxDepth, session_id: `apexjob-${id}`, usage: { turns: 0, input: 0, output: 0, cost: 0 },
 			parentSession: spec.parentSession, parent_pid: process.pid, owner: this.self,
 			...(spec.gate_override !== undefined ? { gate_override: spec.gate_override } : {}),
+			...(spec.xclass !== undefined ? { xclass: spec.xclass } : {}),
 			...(spec.repo !== undefined ? { repo: spec.repo } : {}),
 			...(spec.branch !== undefined ? { branch: spec.branch } : {}),
 			...(spec.head !== undefined ? { head: spec.head } : {}),
@@ -1015,6 +1020,22 @@ export const GATED_AGENTS: ReadonlySet<string> = new Set(["worker", "coordinator
 export const GATE_PENDING_LIMIT = 3;
 export const GATE_DECISION_LIMIT = 5;
 export const ROUND_LIMIT = 3;
+/** Task classes (owner decision 2026-12-10; cross-validate-codex skill, Step 0). X0 = read-only or local work, X1 = one
+ *  reversible write on one fixed object of a test box: no xval. X2 = 1 round, round 2 only after a P1 (limit 2).
+ *  X3 = not reversible or wide: limit ROUND_LIMIT. No class (a caller of the library): the limit stays ROUND_LIMIT. */
+export const XVAL_CLASSES: readonly string[] = ["X0", "X1", "X2", "X3"];
+export const NO_XVAL_CLASSES: ReadonlySet<string> = new Set(["X0", "X1"]);
+export const ROUND_LIMIT_X2 = 2;
+export const roundLimit = (xclass?: string): number => (xclass === "X2" ? ROUND_LIMIT_X2 : ROUND_LIMIT);
+export const XCLASS_HELP = "Set xclass (cross-validate-codex skill, Step 0). X0 = read-only or local work, X1 = one reversible write on one fixed object of a test box: no xval, do the self-check. X2 = many-object write on a shared box, product code before a push, text for other persons, tooling that gates other work: 1 round, round 2 only after a P1, on the diff only. X3 = not reversible or wide (deploy with downtime, migration, delete, release merge, customer report): maximum 3 rounds.";
+export const SEVERITY_LINE = "Give a maximum of 5 findings. Mark each one P1, P2 or P3. The last line is NO-GO only if a P1 is open: a P2 or a P3 does not stop a GO.";
+export const DELTA_LINE = "Below class X3, leave out theory cases that cannot occur in this run (KILL signal, lost reply, crash between two lines). In round 2 or later, report only defects in the changed lines and old findings that stay open.";
+/** Append the fixed severity lines of the class policy to an xval task (once). X3 does not get the delta line. */
+export function withPolicy(task: string, xclass?: string): string {
+	let t = task.includes(SEVERITY_LINE) ? task : `${task.trimEnd()}\n\n${SEVERITY_LINE}`;
+	if (xclass !== "X3" && !t.includes(DELTA_LINE)) t = `${t}\n${DELTA_LINE}`;
+	return t;
+}
 export const PENDING_MAX_AGE_MS = 7 * 86_400_000;
 export const OVERRIDE_MIN = 10;
 export const OVERRIDE_CAP = 300;
@@ -1247,6 +1268,8 @@ export type GateInput = {
 	kind: string;
 	cwd: string;
 	override?: string;
+	/** Task class of an xval spawn (X0 to X3). Not set: no class check, the round limit is ROUND_LIMIT. */
+	xclass?: string;
 	decisionsPath?: string;
 	jobsRoot?: string;
 	git?: GitRun;
@@ -1298,14 +1321,17 @@ export function spawnGate(inp: GateInput): GateResult {
 	}
 
 	if (inp.kind === "xval") {
+		const limit = roundLimit(inp.xclass);
+		if (inp.xclass !== undefined && !XVAL_CLASSES.includes(inp.xclass)) reasons.push(`xclass "${String(inp.xclass).slice(0, 20)}" is not a task class. ${XCLASS_HELP}`);
+		else if (inp.xclass !== undefined && NO_XVAL_CLASSES.has(inp.xclass)) reasons.push(`class ${inp.xclass} work gets no xval (owner decision 2026-12-10). Do the self-check: syntax, dry run, plan mode, a check after the write.`);
 		try {
 			head = headInfo(inp.cwd, git, left(deadline)) ?? undefined;
 			if (head?.branch) {
 				const r = reviewRounds(inp.jobsRoot ?? DEFAULT_ROOT, head.repo, head.branch, io, deadline);
 				if (r.skipped || r.partial || r.capped) warnings.push(`review rounds: scan incomplete (${r.skipped} job(s) skipped${r.partial ? ", time budget used" : ""}${r.capped ? ", job list capped" : ""}).`);
 				const complete = !(r.skipped || r.partial || r.capped);
-				if (r.nogo.length >= ROUND_LIMIT && complete) // fail open: an incomplete scan never refuses
-					reasons.push(`branch ${head.branch} has ${r.nogo.length} earlier xval rounds that ended in NO-GO (limit ${ROUND_LIMIT}): ${r.nogo.slice(0, 10).join(", ")}. Do not start round ${r.nogo.length + 1}: ${ROUND_MESSAGE}.`);
+				if (r.nogo.length >= limit && complete) // fail open: an incomplete scan never refuses
+					reasons.push(`branch ${head.branch} has ${r.nogo.length} earlier xval rounds that ended in NO-GO (limit ${limit}${inp.xclass ? ` for class ${inp.xclass}` : ""}): ${r.nogo.slice(0, 10).join(", ")}. Do not start round ${r.nogo.length + 1}: ${ROUND_MESSAGE}.`);
 			}
 		} catch (e) {
 			fail("review rounds", e);

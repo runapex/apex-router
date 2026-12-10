@@ -11,6 +11,7 @@ import { test } from "node:test";
 import {
 	EVIDENCE_LINE, JobManager, ROUND_MESSAGE, ROUND_WINDOW_MS, endsGo, endsNoGo, headInfo, openDecisions, pendingBranches, reviewRounds, runGit,
 	spawnGate, withEvidence, FS_IO, type GitRun,
+	DELTA_LINE, NO_XVAL_CLASSES, ROUND_LIMIT, ROUND_LIMIT_X2, SEVERITY_LINE, XCLASS_HELP, XVAL_CLASSES, roundLimit, withPolicy,
 } from "../lib/agents.ts";
 
 const DAY = 86_400_000;
@@ -354,4 +355,83 @@ test("gate 6: a BLOCKED review (it could not read the code) is not a round and d
 	assert.equal(endsNoGo("cannot read the diff\nBLOCKED"), false);
 	assert.equal(endsGo("cannot read the diff\nBLOCKED"), false);
 	assert.match(EVIDENCE_LINE, /BLOCKED, not NO-GO/);
+});
+
+// ------------------------------------------------------------------ xval task classes (owner decision 2026-12-10)
+test("class 1: the round limit is 2 for X2 and 3 for X3 and for a caller with no class", () => {
+	assert.deepEqual([...XVAL_CLASSES], ["X0", "X1", "X2", "X3"]);
+	assert.equal(ROUND_LIMIT_X2, 2);
+	assert.equal(ROUND_LIMIT, 3);
+	assert.equal(roundLimit("X2"), 2);
+	assert.equal(roundLimit("X3"), 3);
+	assert.equal(roundLimit(undefined), 3);
+	assert.deepEqual([...NO_XVAL_CLASSES].sort(), ["X0", "X1"]);
+});
+
+test("class 2: an xval for class X0 or X1 is refused; an override passes it once; an unknown class is refused", () => {
+	const rp = repo();
+	const dir = wt(rp, "c2");
+	for (const xclass of ["X0", "X1"]) {
+		const r = spawnGate({ agent: "xval", kind: "xval", cwd: dir, decisionsPath: NO_DEC(), jobsRoot: tmp("gate-jobs-"), xclass });
+		assert.equal(r.allow, false, xclass);
+		assert.match(r.message, new RegExp(`class ${xclass} work gets no xval`));
+		const o = spawnGate({ agent: "xval", kind: "xval", cwd: dir, decisionsPath: NO_DEC(), jobsRoot: tmp("gate-jobs-"), xclass, override: "owner asked for this review" });
+		assert.equal(o.allow, true, xclass);
+		assert.equal(o.override, "owner asked for this review");
+	}
+	const bad = spawnGate({ agent: "xval", kind: "xval", cwd: dir, decisionsPath: NO_DEC(), jobsRoot: tmp("gate-jobs-"), xclass: "X9" });
+	assert.equal(bad.allow, false);
+	assert.match(bad.message, /is not a task class/);
+	assert.ok(bad.message.includes(XCLASS_HELP));
+	for (const xclass of ["X2", "X3"]) assert.equal(spawnGate({ agent: "xval", kind: "xval", cwd: dir, decisionsPath: NO_DEC(), jobsRoot: tmp("gate-jobs-"), xclass }).allow, true, xclass);
+	// the class is an xval check only: a worker with the field is not refused for it
+	assert.equal(spawnGate({ agent: "worker", kind: "pi", cwd: tmp("gate-nogit-"), decisionsPath: NO_DEC(), jobsRoot: tmp("gate-jobs-"), xclass: "X0" }).allow, true);
+});
+
+test("class 3: X2 refuses round 3 after 2 NO-GO rounds; X3 and no class refuse round 4 after 3", () => {
+	const rp = repo();
+	const dir = wt(rp, "c3");
+	const h = headInfo(dir, runGit, 5000)!;
+	const root = tmp("gate-jobs-");
+	const gate = (xclass?: string) => spawnGate({ agent: "xval", kind: "xval", cwd: dir, decisionsPath: NO_DEC(), jobsRoot: root, ...(xclass ? { xclass } : {}) });
+	xvalJob(root, "20261210100100-aaaa", h.repo, "apexjob/c3", "NO-GO");
+	assert.equal(gate("X2").allow, true); // 1 NO-GO: round 2 can start
+	xvalJob(root, "20261210100200-bbbb", h.repo, "apexjob/c3", "VERDICT: NO-GO");
+	const x2 = gate("X2");
+	assert.equal(x2.allow, false);
+	assert.match(x2.message, /limit 2 for class X2/);
+	assert.match(x2.message, new RegExp(ROUND_MESSAGE));
+	assert.equal(gate("X3").allow, true);
+	assert.equal(gate().allow, true);
+	xvalJob(root, "20261210100300-cccc", h.repo, "apexjob/c3", "NO-GO");
+	const x3 = gate("X3");
+	assert.equal(x3.allow, false);
+	assert.match(x3.message, /limit 3 for class X3/);
+	assert.equal(gate().allow, false);
+	xvalJob(root, "20261210100400-dddd", h.repo, "apexjob/c3", "GO"); // a GO starts the count again for each class
+	assert.equal(gate("X2").allow, true);
+});
+
+test("class 4: withPolicy adds the severity line once, and the delta line only below X3", () => {
+	const base = withEvidence("Review the diff.");
+	const x2 = withPolicy(base, "X2");
+	assert.equal(x2, `${base}\n\n${SEVERITY_LINE}\n${DELTA_LINE}`);
+	assert.equal(withPolicy(x2, "X2"), x2);
+	const x3 = withPolicy(base, "X3");
+	assert.equal(x3, `${base}\n\n${SEVERITY_LINE}`);
+	assert.equal(withPolicy(x3, "X3"), x3);
+	assert.equal(withEvidence(x2), x2); // the evidence line stays one time
+	assert.match(SEVERITY_LINE, /NO-GO only if a P1 is open/);
+	assert.match(SEVERITY_LINE, /maximum of 5 findings/);
+	assert.equal(endsNoGo(`${SEVERITY_LINE}`), false); // the fixed lines are not a verdict
+	assert.equal(endsGo(`${SEVERITY_LINE}\n${DELTA_LINE}`), false);
+});
+
+test("class 5: JobManager.spawn writes xclass into meta.json, and leaves it out when it is not given", () => {
+	const root = tmp("gate-jobs-");
+	const m = new JobManager({ root, argv: () => [process.execPath, "-e", ""], pressure: () => "GREEN", tickMs: 60_000 });
+	const j = m.spawn({ task: "t", agent: "xval", kind: "xval", xclass: "X3" });
+	assert.equal(JSON.parse(readFileSync(join(root, j.id, "meta.json"), "utf8")).xclass, "X3");
+	const k = m.spawn({ task: "t", agent: "xval", kind: "xval" });
+	assert.equal("xclass" in JSON.parse(readFileSync(join(root, k.id, "meta.json"), "utf8")), false);
 });
