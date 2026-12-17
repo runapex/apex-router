@@ -135,7 +135,25 @@ export type Meta = {
 	route_arm?: string;
 	route_eligible?: boolean;
 	parent_model?: string;
+	/** G1 (pi jobs): branch and HEAD of the cwd at the first start, and HEAD at the end. Empty (absent) when the cwd
+	 *  is not in a git repo, HEAD has no commit, or git fails or passes GIT_META_TIMEOUT_MS. */
+	git_branch?: string;
+	git_head_start?: string;
+	git_head_end?: string;
 };
+
+/** G1: time limit of each git call for the git_* fields. */
+export const GIT_META_TIMEOUT_MS = 1500;
+/** Branch and HEAD of cwd with ONE git call. Never throws: a failure gives {} (the job goes on). */
+export function gitPlace(cwd: string, git: GitRun, timeoutMs = GIT_META_TIMEOUT_MS): { branch?: string; head?: string } {
+	try {
+		const [head, ref] = git(["-C", cwd, "rev-parse", "HEAD", "--abbrev-ref", "HEAD"], timeoutMs).split("\n").map(s => s.trim());
+		if (!head || !/^[0-9a-f]{40,64}$/.test(head)) return {};
+		return { head, ...(ref && ref !== "HEAD" ? { branch: ref } : {}) };
+	} catch {
+		return {};
+	}
+}
 
 /** Fraction of max_cost that sends the "write the final report now" message. */
 export const SOFT_CAP = 0.85;
@@ -255,6 +273,8 @@ export type Options = {
 	resumeDelayMs?: number;
 	/** Reads the text of a meta.json for list() (default: readFileSync). Tests count the reads. */
 	readMeta?: (path: string) => string;
+	/** G1: runs git for the git_* fields (default runGit). Tests inject a failing or slow one. */
+	git?: GitRun;
 };
 
 export const DEFAULT_ROOT = join(homedir(), ".apex-router", "pi-jobs");
@@ -464,6 +484,7 @@ export class JobManager {
 			tickMs: opts.tickMs ?? 2000,
 			now: opts.now ?? Date.now,
 			readMeta: opts.readMeta ?? (p => readFileSync(p, "utf8")),
+			git: opts.git ?? ((a, t) => runGit(a, t)),
 			onDone: opts.onDone,
 			resumeDelayMs: opts.resumeDelayMs,
 			// the owner is gone when its process ended, or when it was a replaced manager in THIS process
@@ -483,6 +504,14 @@ export class JobManager {
 		} catch {
 			return null;
 		}
+	}
+	/** G1: set git_head_end of a started pi job (in place; returns m). Never throws; a git failure leaves it empty. */
+	private gitEnd(m: Meta): Meta {
+		if (m.kind === "pi" && m.started !== undefined && m.git_head_end === undefined) {
+			const g = gitPlace(m.cwd, this.o.git);
+			if (g.head) m.git_head_end = g.head;
+		}
+		return m;
 	}
 	/** Atomic: a reader never sees a half-written meta.json. */
 	private write(m: Meta) {
@@ -598,7 +627,7 @@ export class JobManager {
 		for (const m of this.managed().filter(x => (x.state === "queued" || x.state === "queued(pressure)") && !(x.resume_at !== undefined && x.resume_at > now))) {
 			// D1: a resume waits in the queue; its wall clock runs from the first start. Past it, the job ends here.
 			if (m.first_started !== undefined && now - m.first_started > m.timeout_s * 1000) {
-				this.write({ ...m, state: "timed_out(wall)", reason: `wall clock passed while the resume waited (after: ${m.resumed_from ?? "a temporary error"})`, ended: now });
+				this.write(this.gitEnd({ ...m, state: "timed_out(wall)", reason: `wall clock passed while the resume waited (after: ${m.resumed_from ?? "a temporary error"})`, ended: now }));
 				writeFileSync(join(this.dir(m.id), "result.md"), this.renderResult(this.read(m.id)!));
 				continue;
 			}
@@ -612,8 +641,14 @@ export class JobManager {
 		}
 	}
 
-	private start(m: Meta) {
-		const dir = this.dir(m.id);
+	private start(m0: Meta) {
+		const dir = this.dir(m0.id);
+		// G1: git place at the first start (a resume keeps it), before the child can commit
+		let m = m0;
+		if (m.kind === "pi" && m.first_started === undefined && m.git_head_start === undefined) {
+			const g = gitPlace(m.cwd, this.o.git);
+			m = { ...m, ...(g.branch ? { git_branch: g.branch } : {}), ...(g.head ? { git_head_start: g.head } : {}) };
+		}
 		const out = openSync(join(dir, "events.jsonl"), "a");
 		const err = openSync(join(dir, "stderr.log"), "a");
 		const [cmd, ...args] = m.argv;
@@ -783,6 +818,7 @@ export class JobManager {
 			}
 		}
 		m.ended = m.ended ?? this.o.now();
+		this.gitEnd(m);
 		writeFileSync(join(this.dir(m.id), "result.md"), this.renderResult(m)); // before the terminal meta: a crash between leaves a re-finishable job
 		this.write(m);
 		this.notifyPending();

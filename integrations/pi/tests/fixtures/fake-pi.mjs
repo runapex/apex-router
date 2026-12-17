@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Fake `pi --mode json -p` child for the job-manager tests. Writes scripted JSONL events to stdout.
-// argv[2] = mode: spend-notext | proxy-502 | report-then-502 | spend-big-final | xval-truncate | xval-rotate | self-steer | xval-stderr | spend | spend-ignore | normal | slow | silent | crash | grandchild | ignore-term | term-spawn | error | recover-429 | fail-429
+// argv[2] = mode: commit | spend-notext | proxy-502 | report-then-502 | spend-big-final | xval-truncate | xval-rotate | self-steer | xval-stderr | spend | spend-ignore | normal | slow | silent | crash | grandchild | ignore-term | term-spawn | error | recover-429 | fail-429
 import { spawn } from "node:child_process";
 import { appendFileSync, existsSync, renameSync, truncateSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -11,6 +11,12 @@ const msg = (text, extra = {}) => out({ type: "message_end", message: { role: "a
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 out({ type: "agent_start" });
+// commit: makes one empty commit in its cwd (G1: git_head_end differs from git_head_start), then answers.
+if (mode === "commit") {
+  const { execFileSync } = await import("node:child_process");
+  execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "job"], { stdio: "ignore" });
+  msg("FINAL ANSWER: committed"); out({ type: "agent_end" }); process.exit(0);
+}
 if (mode === "normal") { await sleep(300); msg("FINAL ANSWER: 42"); out({ type: "agent_end" }); process.exit(0); }
 // key-fail / conn-fail: like pi when its apiKey command fails (or after its connection retries): one error message,
 // exit 0. A resume (argv has the resume task) answers normally. key-fail-always fails every run.
