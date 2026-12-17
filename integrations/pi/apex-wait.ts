@@ -68,7 +68,7 @@ export default function (pi: ExtensionAPI) {
 						send("check");
 					},
 				});
-				return result(report(r, p), { state: r.state, checks: r.checks, elapsed_s: r.elapsed_s, code: r.code, met: r.state === "met" });
+				return result(report(r, p), { state: r.state, checks: r.checks, elapsed_s: r.elapsed_s, code: r.code, met: r.state === "met", ...(r.error ? { error: r.error } : {}) }, r.state === "error");
 			} finally {
 				clearInterval(beat);
 			}

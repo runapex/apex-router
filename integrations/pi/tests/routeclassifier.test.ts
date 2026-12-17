@@ -104,3 +104,13 @@ test("loadClassifier: reads the file, caches by mtime and size, and gives null f
 	utimesSync(p, new Date(), new Date(Date.now() + 5000));
 	assert.equal(loadClassifier(p), null);
 });
+
+test("predictBrief: the env value and the test value cannot make the limit longer than 400 ms (xval waf6)", async () => {
+	const never: FetchLike = () => new Promise(() => {});
+	for (const d of [{ env: { APEX_CLASSIFIER_TIMEOUT_MS: "5000" } }, { env: {}, timeoutMs: 5000 }]) {
+		const t = Date.now();
+		assert.equal(await predictBrief("worker", "x", { ...d, fetch: never, load: () => MODEL }), null);
+		const ms = Date.now() - t;
+		assert.ok(ms >= 380 && ms < 900, `returned after ${ms} ms`);
+	}
+});

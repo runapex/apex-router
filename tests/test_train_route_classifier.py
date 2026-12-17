@@ -121,3 +121,42 @@ def test_cache_holds_no_text_and_skips_known_texts(mod, tmp_path):
 def test_text_rule(mod):
     t = mod.make_text("scout", "x" * 5000)
     assert t.startswith("role: scout\n") and len(t) == len("role: scout\n") + 2000
+
+
+# --- xval waf6 (2026-12-17): a brief must not leave this machine ---
+
+@pytest.mark.parametrize("url,ok", [
+    ("http://127.0.0.1:11434/api/embeddings", True), ("http://localhost:11434/api/embeddings", True), ("http://[::1]:11434/x", True),
+    ("https://external.example/api/embeddings", False), ("http://127.0.0.1.evil.example/api", False), ("http://127.0.0.1@evil.example/api", False),
+    ("http://user:pw@127.0.0.1:11434/api", False), ("https://127.0.0.1:11434/api", False), ("http://10.0.0.5:11434/api", False), ("", False),
+])
+def test_embedding_url_must_be_loopback(mod, monkeypatch, url, ok):
+    assert mod.is_local_url(url) is ok
+    sent = []
+
+    class _Reply:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self, *a):
+            return b'{"embedding": [0.5, 0.25]}'
+
+    monkeypatch.setattr(mod, "_open", lambda req, timeout: (sent.append(req.full_url), _Reply())[1])
+    if ok:
+        assert mod.ollama_embed("PRIVATE BRIEF", url) == [0.5, 0.25]
+        assert sent == [url]
+    else:
+        with pytest.raises(ValueError):
+            mod.ollama_embed("PRIVATE BRIEF", url)
+        assert sent == []
+
+
+def test_main_refuses_a_remote_embedding_url(mod, monkeypatch, capsys, tmp_path):  # noqa: ARG001
+    called = []
+    monkeypatch.setattr(mod, "_open", lambda *a, **k: called.append(a))
+    assert mod.main(["--ollama-url", "https://external.example/api/embeddings", "--labels-dir", str(tmp_path), "--out-dir", str(tmp_path),
+                     "--predict", "PRIVATE BRIEF"]) == 2
+    assert called == [] and "PRIVATE BRIEF" not in capsys.readouterr().err

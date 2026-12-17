@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { decide } from "../lib/hangguard.ts";
-import { DEFAULTS, LIMITS, makeShellRunner, OUTPUT_CHARS, plan, realClock, report, waitUntil, type CheckResult, type Clock, type Progress, type WaitPlan } from "../lib/waituntil.ts";
+import { DEFAULTS, isMet, LIMITS, makeShellRunner, matchLimited, OUTPUT_CHARS, PATTERN_MAX_CHARS, plan, realClock, report, waitUntil, type CheckResult, type Clock, type Progress, type WaitPlan } from "../lib/waituntil.ts";
 
 /** Fake clock: sleep() moves the time at once. Records each sleep. */
 function fakeClock(abortAt?: { after: number; ctl: AbortController }) {
@@ -83,13 +83,13 @@ test("waituntil: time limit stops the wait; the last sleep is cut to the limit",
 	assert.equal(r.state, "timeout");
 	assert.equal(r.code, 1);
 	assert.equal(r.output, "down");
-	// checks at 0, 32, 64, 96 (ends 98), then sleep 2 s to the limit, one last check (ends 102)
+	// checks at 0, 32, 64, 96 (ends 98), then sleep 2 s to the limit; no check starts at the limit (xval waf6)
 	assert.deepEqual(c.sleeps, [30_000, 30_000, 30_000, 2000]);
-	assert.equal(r.checks, 5);
-	assert.equal(r.elapsed_s, 102);
-	// the last check gets at least MIN_LAST_CHECK_MS, never more than check_timeout_s
-	assert.equal(r0.calls.at(-1), 10_000);
+	assert.equal(r.checks, 4);
+	assert.equal(r.elapsed_s, 100);
+	// a check never gets more time than the time that is left: 60 s at the start, 4 s for the check at 96 s
 	assert.equal(r0.calls[0], 60_000);
+	assert.equal(r0.calls.at(-1), 4000);
 	assert.match(report(r, { command: "x" }), /time limit reached/);
 });
 
@@ -213,4 +213,40 @@ test("waituntil runner: abort stops the check and its children; real wait ends a
 	const r2 = await makeShellRunner()("(sleep 30 &) ; echo done", 10_000);
 	assert.equal(r2.code, 0);
 	assert.ok(Date.now() - t1 < 3000);
+});
+
+// ---- xval waf6 (2026-12-17) ------------------------------------------------------------------------------------
+test("waituntil: a pattern with nested repeats cannot block the process; the wait stops with an error", async () => {
+	const evil = /^(a+)+$/m;
+	const text = "a".repeat(40) + "!";
+	const t = Date.now();
+	assert.equal(matchLimited(evil, text, 100), "slow");
+	assert.ok(Date.now() - t < 2000, `the test took ${Date.now() - t} ms`);
+	assert.equal(matchLimited(/^state: SUCCESS$/m, "x\nstate: SUCCESS\n"), true);
+	assert.equal(matchLimited(/^state: SUCCESS$/m, "state: building"), false);
+	assert.equal(isMet({ code: 1, output: text }, evil), false, "the pattern is not tested when the exit code is not 0");
+	// in the loop: the result is an error after the limit, not a hang
+	const c = fakeClock();
+	const r0 = fakeRunner([{ code: 0, output: text }], c.advance);
+	const pl = plan({ command: "x", pattern: "^(a+)+$" });
+	assert.ok(pl.ok);
+	const r = await waitUntil((pl as { plan: WaitPlan }).plan, { run: r0.run, clock: c.clock });
+	assert.equal(r.state, "error");
+	assert.equal(r.checks, 1);
+	assert.match(r.error!, /simpler pattern/);
+	assert.match(report(r, { command: "x" }), /stopped: the pattern did not finish/);
+	assert.equal(plan({ command: "x", pattern: "a".repeat(PATTERN_MAX_CHARS + 1) }).ok, false);
+	assert.equal(plan({ command: "x", pattern: "a".repeat(PATTERN_MAX_CHARS) }).ok, true);
+});
+
+test("waituntil: no check starts at or after the time limit, and no check gets more than the time left", async () => {
+	// timeout_s 10, interval_s 10, check_timeout_s 60: the first check fails at once; before the fix a second
+	// check started at 10 s with 10 s more and the wait ended at 20 s.
+	const c = fakeClock();
+	const r0 = fakeRunner([{ code: 1, output: "no" }], c.advance, 0);
+	const r = await waitUntil(mk({ timeout_s: 10, interval_s: 10, check_timeout_s: 60 }), { run: r0.run, clock: c.clock });
+	assert.equal(r.state, "timeout");
+	assert.equal(r.checks, 1);
+	assert.equal(r.elapsed_s, 10);
+	assert.deepEqual(r0.calls, [10_000]);
 });

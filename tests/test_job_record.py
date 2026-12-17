@@ -188,3 +188,34 @@ def test_nightly_section_builds_and_never_raises(jr, monkeypatch):
     assert "1 jobs" in out and "by route_arm" in out and "by think_arm" in out and "scout-sonnet" in out and "SECRET" not in out
     monkeypatch.setattr(jr, "build", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("x")))
     assert "unavailable" in nightly._job_record_section()
+
+
+# --- xval waf6 (2026-12-17): the no-text rule is enforced ---
+
+def test_text_in_a_meta_field_or_a_label_field_never_reaches_a_row(jr):
+    bad = "PRIVATE BRIEF /srv/private/secret.txt"
+    _job(jr, "j1", no_resume=bad, resume_cause=bad, route_arm=bad, think_arm="think-medium", parent_model=bad, xclass=bad, agent=bad, state="done",
+         pred_task_type=bad, pred_xclass="X2", brief_steps=bad,
+         argv=["pi", "--model", bad, "--thinking", bad, "Task: x"])
+    _job(jr, "j2", parent_model="foundry/it-entra-claude-fable-5-2", resume_cause="auth", no_resume="reported", state="timed_out(idle)")
+    jr.LABELS.mkdir(parents=True, exist_ok=True)
+    jr.RUNS.write_text(json.dumps({"id": "j2", "model": bad, "thinking": bad, "turns": bad, "tool_calls": bad, "cost_usd": bad, "verdict": bad}) + "\n")
+    jr.OUTCOMES.write_text("".join(json.dumps(r) + "\n" for r in [
+        {"job": "j1", "outcome": bad, "evidence": bad, "task_type": bad, "difficulty": bad, "xclass": bad, "has_test_oracle": bad, "conf": bad, "labeler": bad},
+        {"job": "j2", "outcome": "partial", "evidence": "self_claim", "task_type": "ops", "difficulty": "3", "xclass": "X2", "has_test_oracle": "no", "conf": 0.7,
+         "labeler": "it-entra-claude-haiku-5-5/guide-v1"}]))
+    jr.build()
+    raw = jr.OUT.read_text()
+    assert "PRIVATE" not in raw and "/srv/" not in raw and "secret" not in raw
+    rows = _rows(jr)
+    a = rows["j1"]
+    assert (a["think_arm"], a["pred_xclass"], a["state"]) == ("think-medium", "X2", "done")
+    for k in ("agent", "model", "thinking", "xclass_spawn", "outcome", "evidence", "task_type", "labeler", "conf"):
+        assert a[k] is None, k
+    for k in ("no_resume", "resume_cause", "route_arm", "parent_model", "pred_task_type", "brief_steps"):
+        assert k not in a, k
+    b = rows["j2"]
+    assert (b["parent_model"], b["resume_cause"], b["no_resume"], b["state"], b["end"]) == ("foundry/it-entra-claude-fable-5-2", "auth", "reported", "timed_out(idle)", "idle")
+    assert (b["outcome"], b["evidence"], b["labeler"], b["conf"]) == ("partial", "self_claim", "it-entra-claude-haiku-5-5/guide-v1", 0.7)
+    for k in ("model", "thinking", "turns", "tool_calls", "cost_usd", "verdict"):
+        assert b[k] is None, k

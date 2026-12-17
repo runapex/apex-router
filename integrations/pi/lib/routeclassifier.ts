@@ -9,7 +9,7 @@
  * class with the highest score of W·e + b. Measured (5 folds grouped by folder, reference "sonnet and gpt
  * agree"): xclass 0.89, test oracle 0.94, task type 0.77; 46 ms for one brief with a warm model.
  *
- * Privacy: the brief goes only to a loopback URL. Any other URL gives no call. Time limit: 400 ms; the first
+ * Privacy: the brief goes only to a loopback URL. Any other URL gives no call. Time limit: 400 ms at most; the first
  * call after the model was unloaded is slower and gives no result (the request goes on and loads the model).
  * Never throws: each failure gives null. Off: APEX_CLASSIFIER=0.
  */
@@ -126,7 +126,8 @@ export async function predictBrief(agent: string, task: string, deps: PredictDep
 		const f = deps.fetch ?? (globalThis.fetch as unknown as FetchLike);
 		if (typeof f !== "function") return null;
 		const ms0 = Number(env.APEX_CLASSIFIER_TIMEOUT_MS);
-		const ms = deps.timeoutMs ?? (Number.isFinite(ms0) && ms0 >= 1 && ms0 <= 10_000 ? ms0 : DEFAULT_TIMEOUT_MS);
+		// The env value can only make the limit shorter: a spawn never waits more than DEFAULT_TIMEOUT_MS (xval waf6).
+		const ms = Math.min(DEFAULT_TIMEOUT_MS, deps.timeoutMs ?? (Number.isFinite(ms0) && ms0 >= 1 ? ms0 : DEFAULT_TIMEOUT_MS));
 		const body = JSON.stringify({ model: model.embedding_model, prompt: model.prompt_prefix + classifierText(agent, task, model.text_max_chars) });
 		const call = (async () => {
 			const r = await f(url, { method: "POST", headers: { "content-type": "application/json" }, body, redirect: "error" });

@@ -36,6 +36,7 @@ import json
 import os
 import re
 import sys
+import urllib.parse
 import urllib.request
 
 HOME = os.path.expanduser("~")
@@ -64,13 +65,41 @@ def text_key(text: str) -> str:
     return hashlib.sha256((PROMPT_PREFIX + text).encode("utf-8")).hexdigest()
 
 
+LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+
+def is_local_url(url: str) -> bool:
+    """True only for http://<loopback host>[:port][/path] with no user info. A prefix test is not enough:
+    http://127.0.0.1.evil.example and http://127.0.0.1@evil.example are remote hosts."""
+    try:
+        u = urllib.parse.urlsplit(url)
+        return u.scheme == "http" and u.hostname in LOCAL_HOSTS and u.username is None and u.password is None
+    except ValueError:
+        return False
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect could send a brief to a host that is not local: refuse every redirect."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D102
+        return None
+
+
+def _open(req, timeout):
+    # no proxy from the environment: a loopback request must go to the loopback host itself
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect).open(req, timeout=timeout)
+
+
 def ollama_embed(text: str, url: str = OLLAMA_URL, model: str = EMBED_MODEL, timeout: float = 120.0) -> list:
+    """The embedding of one text. The text is a brief: it goes only to a loopback URL (xval waf6)."""
+    if not is_local_url(url):
+        raise ValueError("the embedding URL must be http on 127.0.0.1, localhost or ::1: a brief must not leave this machine")
     body = json.dumps({"model": model, "prompt": PROMPT_PREFIX + text}).encode()
     req = urllib.request.Request(url, data=body, headers={"content-type": "application/json"})
     last = None
     for _ in range(3):
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
+            with _open(req, timeout) as r:
                 v = json.load(r)["embedding"]
             if v:
                 return v
@@ -356,6 +385,9 @@ def main(argv=None) -> int:
         print("numpy is missing. Run with the repo venv: .venv/bin/python scripts/train_route_classifier.py", file=sys.stderr)
         return 2
     model_path = os.path.join(a.out_dir, "model.json")
+    if not is_local_url(a.ollama_url):
+        print("error: --ollama-url must be http on 127.0.0.1, localhost or ::1 (a brief must not leave this machine)", file=sys.stderr)
+        return 2
     embed = lambda t: ollama_embed(t, a.ollama_url)  # noqa: E731
     try:
         if a.predict is not None:

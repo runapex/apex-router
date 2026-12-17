@@ -10,6 +10,7 @@
  * Pure: the clock and the check runner are injected. makeShellRunner is the real runner (bash, own process group).
  */
 import { spawn } from "node:child_process";
+import { runInNewContext } from "node:vm";
 
 export const DEFAULTS = { interval_s: 30, timeout_s: 1800, check_timeout_s: 60 } as const;
 export const LIMITS = { interval_min_s: 10, interval_max_s: 600, timeout_min_s: 10, timeout_max_s: 3300, check_min_s: 1, check_max_s: 600 } as const;
@@ -17,8 +18,11 @@ export const LIMITS = { interval_min_s: 10, interval_max_s: 600, timeout_min_s: 
 export const OUTPUT_CHARS = 2000;
 /** The runner keeps only this many characters of a check's output in memory. */
 export const CAPTURE_CHARS = 64_000;
-/** The last check before the time limit gets at least this long (or check_timeout_s when it is shorter). */
-export const MIN_LAST_CHECK_MS = 10_000;
+/** A pattern is tested on the last PATTERN_TEXT_CHARS of the output, for PATTERN_LIMIT_MS at most (xval waf6: a
+ *  pattern such as ^(a+)+$ blocked the event loop of the agent process; no timer and no abort ran). */
+export const PATTERN_MAX_CHARS = 500;
+export const PATTERN_TEXT_CHARS = 20_000;
+export const PATTERN_LIMIT_MS = 250;
 /** Grace from SIGTERM to SIGKILL for the check process group. */
 export const KILL_GRACE_MS = 2000;
 
@@ -27,9 +31,9 @@ export type WaitPlan = { command: string; pattern?: RegExp; intervalMs: number; 
 export type CheckResult = { code: number | null; output: string; timedOut?: boolean; aborted?: boolean };
 export type Runner = (command: string, timeoutMs: number, signal?: AbortSignal) => Promise<CheckResult>;
 export type Clock = { now(): number; sleep(ms: number, signal?: AbortSignal): Promise<void> };
-export type WaitState = "met" | "timeout" | "aborted";
+export type WaitState = "met" | "timeout" | "aborted" | "error";
 export type Progress = { checks: number; elapsed_s: number; code: number | null; timedOut: boolean; met: boolean; output: string };
-export type WaitResult = { state: WaitState; checks: number; elapsed_s: number; code: number | null; checkTimedOut: boolean; output: string; notes: string[] };
+export type WaitResult = { state: WaitState; checks: number; elapsed_s: number; code: number | null; checkTimedOut: boolean; output: string; notes: string[]; error?: string };
 
 /** The last `n` characters. */
 export const tail = (s: string, n: number = OUTPUT_CHARS): string => (s.length > n ? s.slice(s.length - n) : s);
@@ -55,6 +59,7 @@ export function plan(p: WaitInput): { ok: true; plan: WaitPlan } | { ok: false; 
 	let pattern: RegExp | undefined;
 	if (p.pattern !== undefined && p.pattern !== null && p.pattern !== "") {
 		if (typeof p.pattern !== "string") return { ok: false, error: "pattern must be a string" };
+		if (p.pattern.length > PATTERN_MAX_CHARS) return { ok: false, error: `pattern must have ${PATTERN_MAX_CHARS} characters or fewer` };
 		try {
 			pattern = new RegExp(p.pattern, "m");
 		} catch (e) {
@@ -68,10 +73,22 @@ export function plan(p: WaitInput): { ok: true; plan: WaitPlan } | { ok: false; 
 	return { ok: true, plan: { command: p.command, pattern, intervalMs: (iv as number) * 1000, timeoutMs: (to as number) * 1000, checkTimeoutMs: (ct as number) * 1000, notes } };
 }
 
-/** The condition is true: the check ended by itself with exit code 0, and the output matches the pattern (if set). */
-export function isMet(r: CheckResult, pattern?: RegExp): boolean {
+/** Test `re` on the tail of `text` with a time limit. The test runs in a V8 context with a timeout, so a slow
+ *  pattern is stopped and cannot block the event loop. "slow" = the limit was reached (or the test failed). */
+export function matchLimited(re: RegExp, text: string, limitMs: number = PATTERN_LIMIT_MS): boolean | "slow" {
+	try {
+		const t = text.length > PATTERN_TEXT_CHARS ? text.slice(text.length - PATTERN_TEXT_CHARS) : text;
+		return runInNewContext("re.test(t)", { re: new RegExp(re.source, re.flags), t }, { timeout: limitMs }) === true;
+	} catch {
+		return "slow";
+	}
+}
+
+/** The condition is true: the check ended by itself with exit code 0, and the output matches the pattern (if set).
+ *  "slow": the pattern passed its time limit; the wait then stops with an error. */
+export function isMet(r: CheckResult, pattern?: RegExp, limitMs: number = PATTERN_LIMIT_MS): boolean | "slow" {
 	if (r.timedOut || r.aborted || r.code !== 0) return false;
-	return pattern ? pattern.test(r.output) : true;
+	return pattern ? matchLimited(pattern, r.output, limitMs) : true;
 }
 
 /** Run the check, wait, repeat. One check at a time. `onCheck` gets the progress after each check. */
@@ -81,17 +98,22 @@ export async function waitUntil(p: WaitPlan, deps: { run: Runner; clock: Clock; 
 	const deadline = start + p.timeoutMs;
 	let checks = 0;
 	let last: CheckResult = { code: null, output: "" };
-	const done = (state: WaitState): WaitResult => ({
+	const done = (state: WaitState, error?: string): WaitResult => ({
 		state, checks, elapsed_s: Math.round((clock.now() - start) / 1000), code: last.code, checkTimedOut: !!last.timedOut, output: tail(last.output), notes: p.notes,
+		...(error ? { error } : {}),
 	});
 	for (;;) {
 		if (signal?.aborted) return done("aborted");
+		// No check starts at or after the time limit, and no check runs past it (xval waf6).
 		const left = deadline - clock.now();
-		const limit = Math.min(p.checkTimeoutMs, Math.max(left, MIN_LAST_CHECK_MS));
+		if (left <= 0) return done("timeout");
+		const limit = Math.min(p.checkTimeoutMs, left);
 		last = await run(p.command, limit, signal);
 		checks++;
 		if (signal?.aborted || last.aborted) return done("aborted");
-		const met = isMet(last, p.pattern);
+		const m = isMet(last, p.pattern);
+		if (m === "slow") return done("error", `the pattern did not finish in ${PATTERN_LIMIT_MS} ms on the output; use a simpler pattern (no nested repeats)`);
+		const met = m;
 		try {
 			deps.onCheck?.({ checks, elapsed_s: Math.round((clock.now() - start) / 1000), code: last.code, timedOut: !!last.timedOut, met, output: tail(last.output) });
 		} catch {
@@ -106,7 +128,8 @@ export async function waitUntil(p: WaitPlan, deps: { run: Runner; clock: Clock; 
 
 /** One-line summary plus the last output, for the model. */
 export function report(r: WaitResult, p: Pick<WaitPlan, "command">): string {
-	const what = r.state === "met" ? "condition met" : r.state === "timeout" ? "time limit reached, condition not met" : "aborted";
+	const what = r.state === "met" ? "condition met" : r.state === "timeout" ? "time limit reached, condition not met"
+		: r.state === "error" ? `stopped: ${r.error ?? "error"}` : "aborted";
 	const code = r.checkTimedOut ? "last check timed out" : `last exit code ${r.code ?? "none"}`;
 	return [
 		`wait_until: ${what} · ${r.checks} check(s) · ${r.elapsed_s}s · ${code}`,

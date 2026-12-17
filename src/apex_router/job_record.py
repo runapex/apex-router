@@ -54,7 +54,23 @@ SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
 GIT_CLASSES = ("no_commit", "not_merged", "reverted", "fixed_later", "kept")
 BY = ("route_arm", "think_arm", "model", "agent", "xclass", "end", "git", "pred_test_oracle", "pred_xclass")
 
-# meta.json fields copied as they are (enums, numbers and ids only)
+# The no-text rule is ENFORCED, not assumed (xval waf6): a string goes to a row only when it has the form of an
+# enum word or an id. A space, a path or a sentence gives None. A model id and a labeler id may have one "/".
+TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:()\-]{0,63}$")
+ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:\-]{0,63}(?:/[A-Za-z0-9][A-Za-z0-9_.:\-]{0,31})?$")
+OUTCOME_VALUES = ("success", "partial", "fail")
+
+
+def _token(v, pattern: re.Pattern = TOKEN_RE):
+    """v when it is an enum word, an id, a number or a bool; else None."""
+    if isinstance(v, bool) or v is None:
+        return v
+    if isinstance(v, (int, float)):
+        return v
+    return v if isinstance(v, str) and pattern.match(v) else None
+
+
+# meta.json fields copied when they pass _token (enums, numbers and ids only)
 META_FIELDS = ("route_arm", "route_eligible", "think_arm", "parent_model", "brief_steps", "brief_chars",
                "resumes", "resume_cause", "no_resume", "pred_xclass", "pred_test_oracle", "pred_task_type")
 
@@ -216,29 +232,33 @@ def record(meta: dict, run: dict | None, label: dict | None, git: dict | None) -
         "schema": SCHEMA,
         "id": str(meta.get("id") or ""),
         "ts": ended or started or _num(meta.get("created")),
-        "agent": meta.get("agent"),
-        "kind": meta.get("kind"),
-        "model": (run or {}).get("model") or _argv_opt(argv, "--model"),
-        "thinking": (run or {}).get("thinking") or _argv_opt(argv, "--thinking"),
-        "state": meta.get("state"),
+        "agent": _token(meta.get("agent")),
+        "kind": _token(meta.get("kind")),
+        "model": _token((run or {}).get("model") or _argv_opt(argv, "--model"), ID_RE),
+        "thinking": _token((run or {}).get("thinking") or _argv_opt(argv, "--thinking")),
+        "state": _token(meta.get("state")),
         "end": end_class(meta),
-        "turns": (run or {}).get("turns") if run else usage.get("turns"),
-        "tool_calls": (run or {}).get("tool_calls"),
-        "cost_usd": (run or {}).get("cost_usd") if run else (_num(usage.get("cost")) or None),
+        "turns": _num((run or {}).get("turns") if run else usage.get("turns")),
+        "tool_calls": _num((run or {}).get("tool_calls")),
+        "cost_usd": _num((run or {}).get("cost_usd")) if run else (_num(usage.get("cost")) or None),
         "max_cost": _num(meta.get("max_cost")),
         "wall_s": round((ended - started) / 1000, 1) if started and ended else None,
-        "xclass_spawn": meta.get("xclass"),
+        "xclass_spawn": _token(meta.get("xclass")),
         "worktree": "/pi-jobs-wt/" in cwd,
         "cwd_key": hashlib.sha256(cwd.encode()).hexdigest()[:10] if cwd else None,
-        "verdict": (run or {}).get("verdict"),
+        "verdict": _token((run or {}).get("verdict")),
     }
+    row["id"] = _token(row["id"]) or ""
     for k in META_FIELDS:
-        v = meta.get(k)
-        if isinstance(v, (str, int, float, bool)) and (not isinstance(v, str) or len(v) <= 80):
+        v = _token(meta.get(k), ID_RE if k == "parent_model" else TOKEN_RE)
+        if v is not None:
             row[k] = v
     if label:
-        for k in ("outcome", "evidence", "task_type", "difficulty", "xclass", "has_test_oracle", "conf", "labeler"):
-            row[k] = label.get(k)
+        row["outcome"] = label.get("outcome") if label.get("outcome") in OUTCOME_VALUES else None
+        for k in ("evidence", "task_type", "difficulty", "xclass", "has_test_oracle"):
+            row[k] = _token(label.get(k))
+        row["conf"] = _num(label.get("conf"))
+        row["labeler"] = _token(label.get("labeler"), ID_RE)
     if git:
         row["git"] = git["class"]
         row["git_commits"] = git["commits"]
