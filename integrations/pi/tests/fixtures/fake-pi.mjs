@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Fake `pi --mode json -p` child for the job-manager tests. Writes scripted JSONL events to stdout.
-// argv[2] = mode: proxy-502 | report-then-502 | spend-big-final | xval-truncate | xval-rotate | self-steer | xval-stderr | spend | spend-ignore | normal | slow | silent | crash | grandchild | ignore-term | term-spawn | error | recover-429 | fail-429
+// argv[2] = mode: spend-notext | proxy-502 | report-then-502 | spend-big-final | xval-truncate | xval-rotate | self-steer | xval-stderr | spend | spend-ignore | normal | slow | silent | crash | grandchild | ignore-term | term-spawn | error | recover-429 | fail-429
 import { spawn } from "node:child_process";
 import { appendFileSync, existsSync, renameSync, truncateSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -91,6 +91,13 @@ if (mode === "spend-big-final") {
       out({ type: "agent_end" }); await sleep(1000); out({ type: "agent_settled" }); process.exit(0);
     }
     out({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: `step ${i}` }], usage: { input: 10, output: 5, cost: { total: 0.1 } }, stopReason: "toolUse" } });
+    await sleep(150);
+  }
+}
+// spend-notext: like spend-ignore, but no assistant text at all (tool calls only).
+if (mode === "spend-notext") {
+  for (;;) {
+    out({ type: "message_end", message: { role: "assistant", content: [{ type: "toolCall", name: "bash" }], usage: { input: 10, output: 5, cost: { total: 0.1 } }, stopReason: "toolUse" } });
     await sleep(150);
   }
 }

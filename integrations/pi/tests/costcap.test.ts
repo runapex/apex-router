@@ -177,6 +177,49 @@ test("ignoring child: runs past max_cost into the salvage budget, killed(cost) o
 	assert.ok(existsSync(join(root, j.id, "steer.json")));
 });
 
+// ---- P2: a killed(cost) job keeps a usable result.md -----------------------------------------------------------
+test("killed(cost): result.md says PARTIAL on line 1, keeps the last assistant text and the resume command", async () => {
+	const { m, root } = mgr();
+	const j = m.spawn({ task: "spend-ignore", max_cost: 0.5 });
+	const [r] = await m.wait([j.id], 20_000);
+	m.stop();
+	assert.equal(r!.state, "killed(cost)");
+	const text = readFileSync(join(root, j.id, "result.md"), "utf8");
+	const lines = text.split("\n");
+	assert.match(lines[0]!, new RegExp(`^# job ${j.id} — killed\\(cost\\) \\(PARTIAL: killed on cost at \\$0\\.\\d\\d of max \\$0\\.50; no final report\\)$`));
+	assert.match(text, /^resume: cd .* && pi --session-id apexjob-/m);
+	const turns = r!.usage.turns;
+	assert.match(text, new RegExp(`last assistant text \\(turn ${turns} of ${turns}\\)\\. It is not a final report`));
+	assert.match(text, new RegExp(`^step ${turns - 1}$`, "m"), "the last text of the job");
+	assert.doesNotMatch(text, /\(no final answer\)/);
+});
+
+test("killed(cost) with no assistant text: result.md still says PARTIAL and gives the resume command", async () => {
+	const { m, root } = mgr();
+	const j = m.spawn({ task: "spend-notext", max_cost: 0.5 });
+	const [r] = await m.wait([j.id], 20_000);
+	m.stop();
+	assert.equal(r!.state, "killed(cost)");
+	const text = readFileSync(join(root, j.id, "result.md"), "utf8");
+	assert.match(text.split("\n")[0]!, /PARTIAL: killed on cost/);
+	assert.match(text, /The job wrote no assistant text\. Continue the work with the resume command\./);
+	assert.match(text, /^resume: /m);
+});
+
+test("killed(cost) after the final report (A2 grace passed): line 1 says so; other states keep the old head", () => {
+	const { m } = mgr();
+	const base: Meta = { id: "x1", state: "killed(cost)", reason: "killed(cost)", agent: "worker", kind: "pi", task: "t", cwd: "/", argv: [], created: 0, started: 0, ended: 1000,
+		timeout_s: 60, idle_s: 60, max_cost: 1, session_id: "s", resume: "cd / && pi --session-id s", usage: { turns: 3, input: 0, output: 0, cost: 1.2 } };
+	const after = (m as any).renderResult({ ...base, final_turn_at: 500 }) as string;
+	assert.match(after.split("\n")[0]!, /^# job x1 — killed\(cost\) \(KILLED ON COST after its final report \(\$1\.20 of max \$1\.00\)\)$/);
+	assert.match(after, /The text below is the final report\./);
+	const failed = (m as any).renderResult({ ...base, state: "failed", reason: "exit code 1" }) as string;
+	assert.equal(failed.split("\n")[0], "# job x1 — failed (exit code 1)");
+	assert.match(failed, /\(no final answer\)/);
+	assert.doesNotMatch(failed, /PARTIAL/);
+	m.stop();
+});
+
 test("A2: a final report after the soft cap that passes 110 % in one message ends done + capped, not killed(cost)", async () => {
 	const { m } = mgr();
 	const j = m.spawn({ task: "spend-big-final", max_cost: 0.5 });

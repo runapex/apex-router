@@ -837,13 +837,20 @@ export class JobManager {
 	}
 
 	finalText(m: Meta): string {
+		return this.lastText(m).text;
+	}
+
+	/** The last assistant text of a pi job and its turn number (1-based; 0 = no text). kind != "pi": the stdout tail. */
+	private lastText(m: Meta): { text: string; turn: number } {
 		const dir = this.dir(m.id);
 		if (m.kind !== "pi") {
 			const p = join(dir, "events.jsonl");
 			const t = existsSync(p) ? readFileSync(p, "utf8") : "";
-			return t.slice(-RESULT_CAP);
+			return { text: t.slice(-RESULT_CAP), turn: 0 };
 		}
 		let last = "";
+		let turn = 0;
+		let n = 0;
 		const p = join(dir, "events.jsonl");
 		if (existsSync(p)) {
 			for (const line of readFileSync(p, "utf8").split("\n")) {
@@ -851,26 +858,48 @@ export class JobManager {
 				try {
 					const e = JSON.parse(line);
 					if (e.message?.role !== "assistant") continue;
+					n++;
 					const t = (e.message.content ?? []).filter((b: any) => b?.type === "text").map((b: any) => b.text).join("\n").trim();
-					if (t) last = t;
+					if (t) {
+						last = t;
+						turn = n;
+					}
 				} catch {
 					/* partial line */
 				}
 			}
 		}
-		return last.length > RESULT_CAP ? `${last.slice(0, RESULT_CAP)}\n[truncated: full text in ${p}]` : last;
+		return { text: last.length > RESULT_CAP ? `${last.slice(0, RESULT_CAP)}\n[truncated: full text in ${p}]` : last, turn };
+	}
+
+	/** P2: the head line and body note of a killed(cost) job. Measured: 43 of 47 killed(cost) jobs had only a short
+	 *  status line ("Now let me check ...") as their last text, and result.md did not say that it was not a report. */
+	private costNote(m: Meta, turn: number): { head: string; note: string } {
+		const cap = m.max_cost !== undefined ? ` of max $${m.max_cost.toFixed(2)}` : "";
+		if (m.final_turn_at !== undefined)
+			return { head: `KILLED ON COST after its final report ($${m.usage.cost.toFixed(2)}${cap})`, note: "The text below is the final report. The job did not exit in time after it." };
+		return {
+			head: `PARTIAL: killed on cost at $${m.usage.cost.toFixed(2)}${cap}; no final report`,
+			note: turn > 0
+				? `The text below is the last assistant text (turn ${turn} of ${m.usage.turns}). It is not a final report. Continue the work with the resume command.`
+				: "The job wrote no assistant text. Continue the work with the resume command.",
+		};
 	}
 
 	private renderResult(m: Meta): string {
 		const err = existsSync(join(this.dir(m.id), "stderr.log")) ? readFileSync(join(this.dir(m.id), "stderr.log"), "utf8").slice(-1500).trim() : "";
 		const secs = Math.round(((m.ended ?? this.o.now()) - (m.started ?? m.created)) / 1000);
+		const last = this.lastText(m);
+		const cost = m.state === "killed(cost)" ? this.costNote(m, last.turn) : undefined;
 		return [
-			`# job ${m.id} — ${m.state}${m.reason ? ` (${m.reason})` : ""}`,
+			// the head keeps the "# job <id> — <state>" form: agent_runs.py and agent_inbox.py skip it by that pattern
+			`# job ${m.id} — ${m.state}${cost ? ` (${cost.head})` : m.reason ? ` (${m.reason})` : ""}`,
 			`agent ${m.agent} · ${secs} s · ${m.usage.turns} turns · $${m.usage.cost.toFixed(4)}${m.last_tool ? ` · last tool ${m.last_tool}` : ""}`,
 			m.resume ? `resume: ${m.resume}` : "",
 			m.resumes ? `resumed ${m.resumes}x in the same session${m.resume_cause ? ` (cause ${m.resume_cause})` : ""} after: ${m.resumed_from ?? "a temporary error"}` : "",
 			"",
-			this.finalText(m) || "(no final answer)",
+			cost ? `${cost.note}\n` : "",
+			last.text || (cost ? "" : "(no final answer)"),
 			m.state !== "done" && err ? `\n## stderr (tail)\n${err}` : "",
 		].filter(x => x !== "").join("\n");
 	}
