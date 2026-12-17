@@ -24,12 +24,13 @@ import { matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tu
 import { loadAgents, THINKING, type AgentDef } from "./lib/agentdefs.ts";
 import { childCostCap, childSelfSteer, codeHash, costAdviceLine, effectiveMaxCost, FINAL, JobManager, softCapGate, spawnGate, STALE_CODE_NOTE, withEvidence, withPolicy, XCLASS_HELP, type Meta } from "./lib/agents.ts";
 import { InboxOverlay, InboxStore, makeCliRunner, overlayOptionsFor, REFRESH_MS, startPoller, TOGGLE_KEY, widgetLine, widgetText, type TuiFns } from "./lib/inbox.ts";
+import { legacyRoute, pickRouteArm, routeNote, type RouteInput, type RouteResult } from "./lib/routearm.ts";
 import { briefText, rulesText, steEnabled } from "./lib/ste.ts";
 
 const MAX_WAIT_S = 600;
 // C1b: pi loads an extension once per session. Hash the code at load; agent_spawn warns when the files changed.
 const HERE = dirname(fileURLToPath(import.meta.url));
-const CODE_FILES = [join(HERE, "apex-agents.ts"), join(HERE, "lib", "agents.ts")];
+const CODE_FILES = [join(HERE, "apex-agents.ts"), join(HERE, "lib", "agents.ts"), join(HERE, "lib", "routearm.ts")];
 const LOAD_HASH = codeHash(CODE_FILES);
 // A bad depth value (junk, NaN, negative, fraction) counts as "at the ceiling": it can never spawn.
 const depth = () => {
@@ -191,21 +192,41 @@ export default function (pi: ExtensionAPI) {
 			}
 			const place = gate.head; // xval: record the branch the gate counted (also with worktree), so rounds add up
 			const budget = effectiveMaxCost(kind, p.max_cost); // M1: no silent budget on xval
+			// Route arm (A/B test, lib/routearm.ts). D8: a failure never stops the spawn; it gives the old behaviour.
+			const routeIn: RouteInput = {
+				agent: def.name, kind, callerModel: p.model, callerProvider: p.provider, callerThinking: p.thinking,
+				defModel: def.model, defProvider: def.provider, defThinking: def.thinking,
+				parentModel: ctx.model?.id, parentProvider: ctx.model?.provider, parentThinking: ctx.thinkingLevel,
+				task: p.task, random: Math.random(), env: process.env,
+			};
+			let route: RouteResult;
+			let legacyModel: string | undefined;
+			try {
+				route = pickRouteArm(routeIn);
+				legacyModel = legacyRoute(routeIn).model;
+			} catch {
+				legacyModel = p.model ?? def.model ?? (kind === "xval" ? undefined : ctx.model?.id);
+				route = {
+					arm: "error", eligible: false, model: legacyModel,
+					provider: p.provider ?? def.provider ?? (kind === "xval" ? undefined : ctx.model?.provider),
+					thinking: kind === "xval" ? undefined : (p.thinking ?? def.thinking ?? ctx.thinkingLevel),
+				};
+			}
 			const m = manager().spawn({
 				task: kind === "xval" ? withPolicy(withEvidence(p.task), xclass) : p.task, agent: def.name, kind, cwd,
 				gate_override: gate.override,
 				...(xclass ? { xclass } : {}),
 				...(kind === "xval" && place ? { repo: place.repo, branch: place.branch, head: place.head } : {}),
-				model: p.model ?? def.model ?? (def.kind === "xval" ? undefined : ctx.model?.id),
-				provider: p.provider ?? def.provider ?? (def.kind === "xval" ? undefined : ctx.model?.provider),
-				thinking: def.kind === "xval" ? undefined : (p.thinking ?? def.thinking ?? ctx.thinkingLevel),
+				model: route.model, provider: route.provider, thinking: route.thinking,
+				route_arm: route.arm, route_eligible: route.eligible, parent_model: ctx.model?.id,
 				maxDepth: def.kind === "xval" ? undefined : def.max_depth,
 				tools: def.tools, systemPrompt: def.kind === "xval" ? undefined : systemPrompt(def),
 				timeout_s: p.timeout_s, idle_s: p.idle_s, max_cost: budget.maxCost,
 			});
 			const advice0 = m.kind === "pi" ? costAdviceLine(m.max_cost, m.agent, argOf(m.argv, "--model"), argOf(m.argv, "--thinking")) : "";
 			const stale = codeHash(CODE_FILES) !== LOAD_HASH ? STALE_CODE_NOTE : ""; // C1b: warn only; no reload, no block
-			const advice = [advice0, budget.note, stale, ...gate.warnings].filter(Boolean).join("\n");
+			const routeLine = routeNote(route, legacyModel); // D7: only when the arm changed the model
+			const advice = [routeLine, advice0, budget.note, stale, ...gate.warnings].filter(Boolean).join("\n");
 			const wait = Math.min(Math.max(p.wait_s ?? 0, 0), MAX_WAIT_S);
 			if (wait > 0) {
 				const [r] = await holdWait([m.id], () => manager().wait([m.id], wait * 1000, "all", signal));

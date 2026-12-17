@@ -49,6 +49,10 @@ export type Spec = {
 	repo?: string;
 	branch?: string;
 	head?: string;
+	/** Route arm of the A/B test (lib/routearm.ts), the test-command flag, and the parent model id. */
+	route_arm?: string;
+	route_eligible?: boolean;
+	parent_model?: string;
 };
 
 export type Usage = { turns: number; input: number; output: number; cost: number };
@@ -120,6 +124,10 @@ export type Meta = {
 	repo?: string;
 	branch?: string;
 	head?: string;
+	/** Route arm of the A/B test (lib/routearm.ts), the test-command flag, and the parent model id at spawn. */
+	route_arm?: string;
+	route_eligible?: boolean;
+	parent_model?: string;
 };
 
 /** Fraction of max_cost that sends the "write the final report now" message. */
@@ -543,6 +551,9 @@ export class JobManager {
 			...(spec.repo !== undefined ? { repo: spec.repo } : {}),
 			...(spec.branch !== undefined ? { branch: spec.branch } : {}),
 			...(spec.head !== undefined ? { head: spec.head } : {}),
+			...(spec.route_arm !== undefined ? { route_arm: spec.route_arm } : {}),
+			...(spec.route_eligible !== undefined ? { route_eligible: spec.route_eligible } : {}),
+			...(spec.parent_model !== undefined ? { parent_model: spec.parent_model } : {}),
 		};
 		m.argv = this.o.argv(spec, m, dir);
 		if (m.kind === "pi") m.resume = `cd ${JSON.stringify(m.cwd)} && pi --session-id ${m.session_id}`;

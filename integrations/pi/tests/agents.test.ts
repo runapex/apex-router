@@ -606,3 +606,17 @@ test("result(): a job that agent-runs collect moved to <root>-archive is still f
 	assert.deepEqual(m.list(), []); // the archive is not listed (that is the point of it)
 	assert.equal(m.result("nope"), null);
 });
+
+test("spawn(): meta.json records route_arm, route_eligible and parent_model (route A/B); absent when not given", async () => {
+	const { m, root } = mgr();
+	const j = m.spawn({ task: "mode:normal", agent: "worker", route_arm: "worker-opus", route_eligible: true, parent_model: "it-entra-claude-fable-5-2" });
+	const disk = JSON.parse(readFileSync(join(root, j.id, "meta.json"), "utf8")) as Meta;
+	assert.equal(disk.route_arm, "worker-opus");
+	assert.equal(disk.route_eligible, true);
+	assert.equal(disk.parent_model, "it-entra-claude-fable-5-2");
+	const k = m.spawn({ task: "mode:normal" });
+	const disk2 = JSON.parse(readFileSync(join(root, k.id, "meta.json"), "utf8")) as Record<string, unknown>;
+	assert.ok(!("route_arm" in disk2) && !("route_eligible" in disk2) && !("parent_model" in disk2));
+	await m.wait([j.id, k.id], 10_000);
+	m.stop();
+});

@@ -329,6 +329,44 @@ Sub-agents:
 
 After an install or an update, run `/reload` in each open pi session.
 
+### Route arms (A/B)
+
+The owner approved an A/B test of the child model. `agent_spawn` picks a route arm before it starts the job.
+The code is in `integrations/pi/lib/routearm.ts`. Price ratio classes: sonnet 1, opus 2, fable 4 (cache read: 1, 2, 2).
+
+Rules (the first rule that matches applies):
+
+| Rule | Condition | Arm | Model |
+|---|---|---|---|
+| a | agent kind is `xval` | `none` | no change |
+| b | `APEX_ROUTE_AB=0` | `off` | no change |
+| c | the caller or the agent definition sets `model` or `provider` | `explicit` | no change |
+| d | the parent provider is not `foundry` | `inherit-other` | no change |
+| e | agent `scout` | `scout-sonnet` (50 %) or `scout-inherit` | `it-entra-claude-sonnet-5-5`, thinking `medium` unless the caller sets it |
+| f | agent `worker` and the task names a test command | `worker-sonnet-test` (20 %) | `it-entra-claude-sonnet-5-5`, thinking unchanged |
+| g | agent `worker` or `reviewer` and the parent model is fable | `<agent>-opus` (50 %) or `<agent>-inherit` | `it-entra-claude-opus-5-5`, thinking unchanged |
+| h | all other cases | `inherit` | no change |
+
+Test commands: `pytest`, `rspec`, `jest`, `vitest`, `npm test`, `npm run test`, `node --test`, `go test`, `cargo test`, `make test`, `bundle exec`, `unittest`, `scripts/test.sh`.
+Rules f and g use one random number. An eligible worker that is not in rule f uses `(r - 0.2) / 0.8` for rule g.
+An error in the arm choice never stops a spawn. The job then gets the old model and the arm `error`.
+
+Fields in `meta.json`:
+
+| Field | Value |
+|---|---|
+| `route_arm` | the arm name |
+| `route_eligible` | `true` when the agent is `worker` and the task names a test command |
+| `parent_model` | the model id of the parent at spawn |
+
+When the arm changes the model, the `agent_spawn` text has one more line: `route arm <arm>: model <id> (A/B test; …)`.
+
+Procedure:
+
+1. To set the model for one job, set `model` in `agent_spawn`.
+2. To stop the test, set `APEX_ROUTE_AB=0` in the environment of the parent pi.
+3. Run `/reload` or start pi again after a change of the code.
+
 ## 4. Test
 
 ```bash
