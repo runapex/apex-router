@@ -351,6 +351,36 @@ Test commands: `pytest`, `rspec`, `jest`, `vitest`, `npm test`, `npm run test`, 
 Rules f and g use one random number. An eligible worker that is not in rule f uses `(r - 0.5) / 0.5` for rule g.
 An error in the arm choice never stops a spawn. The job then gets the old model and the arm `error`.
 
+Thinking arm (after the model arm, with a second, independent random number):
+
+| Condition | Arm | Thinking |
+|---|---|---|
+| agent `worker`, kind `pi`, the caller sets no `thinking`, the thinking after the model arm is `high`, `xhigh` or `max`, random < 0.5 | `think-medium` | `medium` |
+| the same condition, random ≥ 0.5 | `think-keep` | no change |
+| `APEX_ROUTE_AB=0`, or all other spawns | `none` | no change |
+| an error in the choice | `error` | no change |
+
+Measured: opus workers at thinking `medium` and `high` had the same success (0.40 and 0.42). The cost for each success at `medium` was half.
+
+Route table: the model ids and the probabilities are data. The built-in table is `DEFAULT_ROUTE_TABLE` in `lib/routearm.ts`. It is equal to `route_arms` in `src/apex_router/model_registry.py` (`DEFAULTS`). A node test makes sure that the two are equal.
+`lib/routetable.ts` reads `route_arms` from `~/.apex-router/models.json` (`APEX_MODEL_REGISTRY` moves the file) at each spawn.
+
+| Key | Default | Use |
+|---|---|---|
+| `model_sonnet` | `it-entra-claude-sonnet-5-5` | model of rules e and f |
+| `model_opus` | `it-entra-claude-opus-5-5` | model of rule g |
+| `model_fable` | `it-entra-claude-fable-5-2` | a parent with this id (or an id that contains `fable`) is fable in rule g |
+| `scout_sonnet` | 0.5 | probability of rule e |
+| `worker_sonnet_test` | 0.5 | probability of rule f |
+| `heavy_opus` | 0.5 | probability of rule g |
+| `worker_think_medium` | 0.5 | probability of `think-medium` |
+
+A probability must be a number from 0 to 1. A model id must be a string that is not empty. Each bad or missing key gets the built-in value. A file that is missing or bad gives the built-in table.
+
+Brief size: for a `pi` job of agent `worker` or `coordinator`, `agent_spawn` counts the numbered steps and the characters of the task. A numbered step is a line that starts with a number and `.` or `)`.
+When the steps are more than 10 or the characters are more than 5,000, the `agent_spawn` text has one advice line. The advice never stops a spawn.
+Measured on 818 worker jobs: 11 or more steps had success 0.33 (4 to 6 steps: 0.49). Above 5,000 characters had success 0.28 (1,500 to 3,000 characters: 0.55).
+
 Fields in `meta.json`:
 
 | Field | Value |
@@ -358,14 +388,21 @@ Fields in `meta.json`:
 | `route_arm` | the arm name |
 | `route_eligible` | `true` when the agent is `worker` and the task names a test command |
 | `parent_model` | the model id of the parent at spawn |
+| `think_arm` | `think-medium`, `think-keep`, `none` or `error` |
+| `brief_steps` | the number of numbered steps in the task (`pi` jobs) |
+| `brief_chars` | the number of characters in the task (`pi` jobs) |
 
 When the arm changes the model, the `agent_spawn` text has one more line: `route arm <arm>: model <id> (A/B test; …)`.
+When the thinking arm is `think-medium`, the text has the line `think arm think-medium: thinking medium (A/B test; …)`.
+`scripts/route_ab_report.py` compares the pairs. The thinking pair is `think-medium` against `think-keep`.
 
 Procedure:
 
 1. To set the model for one job, set `model` in `agent_spawn`.
-2. To stop the test, set `APEX_ROUTE_AB=0` in the environment of the parent pi.
-3. Run `/reload` or start pi again after a change of the code.
+2. To set the thinking for one job, set `thinking` in `agent_spawn`.
+3. To change a probability or a model id, set the key under `route_arms` in `~/.apex-router/models.json`.
+4. To stop the test, set `APEX_ROUTE_AB=0` in the environment of the parent pi.
+5. Run `/reload` or start pi again after a change of the code.
 
 ### Job end: resume, partial result, git head
 

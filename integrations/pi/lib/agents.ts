@@ -53,6 +53,11 @@ export type Spec = {
 	route_arm?: string;
 	route_eligible?: boolean;
 	parent_model?: string;
+	/** Brief size (lib/briefsize.ts): numbered steps and characters of the task (pi jobs). */
+	brief_steps?: number;
+	brief_chars?: number;
+	/** Thinking arm of the A/B test (lib/routearm.ts pickThinkArm). */
+	think_arm?: string;
 };
 
 export type Usage = { turns: number; input: number; output: number; cost: number };
@@ -140,6 +145,11 @@ export type Meta = {
 	git_branch?: string;
 	git_head_start?: string;
 	git_head_end?: string;
+	/** Brief size (lib/briefsize.ts): numbered steps and characters of the task (pi jobs). */
+	brief_steps?: number;
+	brief_chars?: number;
+	/** Thinking arm of the A/B test (lib/routearm.ts pickThinkArm). */
+	think_arm?: string;
 };
 
 /** G1: time limit of each git call for the git_* fields. */
@@ -608,6 +618,9 @@ export class JobManager {
 			...(spec.route_arm !== undefined ? { route_arm: spec.route_arm } : {}),
 			...(spec.route_eligible !== undefined ? { route_eligible: spec.route_eligible } : {}),
 			...(spec.parent_model !== undefined ? { parent_model: spec.parent_model } : {}),
+			...(spec.brief_steps !== undefined ? { brief_steps: spec.brief_steps } : {}),
+			...(spec.brief_chars !== undefined ? { brief_chars: spec.brief_chars } : {}),
+			...(spec.think_arm !== undefined ? { think_arm: spec.think_arm } : {}),
 		};
 		m.argv = this.o.argv(spec, m, dir);
 		if (m.kind === "pi") m.resume = `cd ${JSON.stringify(m.cwd)} && pi --session-id ${m.session_id}`;

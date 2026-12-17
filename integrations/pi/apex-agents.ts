@@ -23,14 +23,16 @@ import { matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tu
 
 import { loadAgents, THINKING, type AgentDef } from "./lib/agentdefs.ts";
 import { childCostCap, childSelfSteer, codeHash, costAdviceLine, effectiveMaxCost, FINAL, JobManager, softCapGate, spawnGate, STALE_CODE_NOTE, withEvidence, withPolicy, XCLASS_HELP, type Meta } from "./lib/agents.ts";
+import { briefAdvice, briefSize, type BriefSize } from "./lib/briefsize.ts";
 import { InboxOverlay, InboxStore, makeCliRunner, overlayOptionsFor, REFRESH_MS, startPoller, TOGGLE_KEY, widgetLine, widgetText, type TuiFns } from "./lib/inbox.ts";
-import { legacyRoute, pickRouteArm, routeNote, type RouteInput, type RouteResult } from "./lib/routearm.ts";
+import { DEFAULT_ROUTE_TABLE, legacyRoute, pickRouteArm, pickThinkArm, routeNote, thinkNote, type RouteInput, type RouteResult, type RouteTable, type ThinkResult } from "./lib/routearm.ts";
+import { loadRouteTable } from "./lib/routetable.ts";
 import { briefText, rulesText, steEnabled } from "./lib/ste.ts";
 
 const MAX_WAIT_S = 600;
 // C1b: pi loads an extension once per session. Hash the code at load; agent_spawn warns when the files changed.
 const HERE = dirname(fileURLToPath(import.meta.url));
-const CODE_FILES = [join(HERE, "apex-agents.ts"), join(HERE, "lib", "agents.ts"), join(HERE, "lib", "routearm.ts")];
+const CODE_FILES = [join(HERE, "apex-agents.ts"), join(HERE, "lib", "agents.ts"), join(HERE, "lib", "routearm.ts"), join(HERE, "lib", "briefsize.ts"), join(HERE, "lib", "routetable.ts")];
 const LOAD_HASH = codeHash(CODE_FILES);
 // A bad depth value (junk, NaN, negative, fraction) counts as "at the ceiling": it can never spawn.
 const depth = () => {
@@ -199,10 +201,16 @@ export default function (pi: ExtensionAPI) {
 				parentModel: ctx.model?.id, parentProvider: ctx.model?.provider, parentThinking: ctx.thinkingLevel,
 				task: p.task, random: Math.random(), env: process.env,
 			};
+			let table: RouteTable = DEFAULT_ROUTE_TABLE; // route_arms in ~/.apex-router/models.json; a failure gives the built-in table
+			try {
+				table = loadRouteTable();
+			} catch {
+				table = DEFAULT_ROUTE_TABLE;
+			}
 			let route: RouteResult;
 			let legacyModel: string | undefined;
 			try {
-				route = pickRouteArm(routeIn);
+				route = pickRouteArm(routeIn, table);
 				legacyModel = legacyRoute(routeIn).model;
 			} catch {
 				legacyModel = p.model ?? def.model ?? (kind === "xval" ? undefined : ctx.model?.id);
@@ -212,13 +220,28 @@ export default function (pi: ExtensionAPI) {
 					thinking: kind === "xval" ? undefined : (p.thinking ?? def.thinking ?? ctx.thinkingLevel),
 				};
 			}
+			// Thinking arm (A/B test, lib/routearm.ts): a second, independent random number. A failure keeps the thinking.
+			let think: ThinkResult;
+			try {
+				think = pickThinkArm({ agent: def.name, kind, callerThinking: p.thinking, thinking: route.thinking, random: Math.random(), env: process.env }, table);
+			} catch {
+				think = { arm: "error", thinking: route.thinking };
+			}
+			// Brief size (lib/briefsize.ts): counts for meta.json and one advice line. A failure never stops the spawn.
+			let brief: BriefSize | undefined;
+			try {
+				if (kind === "pi") brief = briefSize(p.task);
+			} catch {
+				brief = undefined;
+			}
 			const m = manager().spawn({
 				task: kind === "xval" ? withPolicy(withEvidence(p.task), xclass) : p.task, agent: def.name, kind, cwd,
 				gate_override: gate.override,
 				...(xclass ? { xclass } : {}),
 				...(kind === "xval" && place ? { repo: place.repo, branch: place.branch, head: place.head } : {}),
-				model: route.model, provider: route.provider, thinking: route.thinking,
+				model: route.model, provider: route.provider, thinking: think.thinking, think_arm: think.arm,
 				route_arm: route.arm, route_eligible: route.eligible, parent_model: ctx.model?.id,
+				...(brief ? { brief_steps: brief.steps, brief_chars: brief.chars } : {}),
 				maxDepth: def.kind === "xval" ? undefined : def.max_depth,
 				tools: def.tools, systemPrompt: def.kind === "xval" ? undefined : systemPrompt(def),
 				timeout_s: p.timeout_s, idle_s: p.idle_s, max_cost: budget.maxCost,
@@ -226,7 +249,9 @@ export default function (pi: ExtensionAPI) {
 			const advice0 = m.kind === "pi" ? costAdviceLine(m.max_cost, m.agent, argOf(m.argv, "--model"), argOf(m.argv, "--thinking")) : "";
 			const stale = codeHash(CODE_FILES) !== LOAD_HASH ? STALE_CODE_NOTE : ""; // C1b: warn only; no reload, no block
 			const routeLine = routeNote(route, legacyModel); // D7: only when the arm changed the model
-			const advice = [routeLine, advice0, budget.note, stale, ...gate.warnings].filter(Boolean).join("\n");
+			const briefLine = briefAdvice(def.name, kind, brief); // never refuses; "" for a small brief
+			const thinkLine = thinkNote(think);
+			const advice = [routeLine, thinkLine, briefLine, advice0, budget.note, stale, ...gate.warnings].filter(Boolean).join("\n");
 			const wait = Math.min(Math.max(p.wait_s ?? 0, 0), MAX_WAIT_S);
 			if (wait > 0) {
 				const [r] = await holdWait([m.id], () => manager().wait([m.id], wait * 1000, "all", signal));

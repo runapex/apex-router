@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
-	legacyRoute, MODEL_FABLE, MODEL_OPUS, MODEL_SONNET, namesTestCommand, pickRouteArm, routeNote, type RouteInput,
+	legacyRoute, MODEL_FABLE, MODEL_OPUS, MODEL_SONNET, namesTestCommand, pickRouteArm, pickThinkArm, routeNote, thinkNote,
+	type RouteInput, type ThinkInput,
 } from "../lib/routearm.ts";
 
 const BELOW_ONE = 1 - Number.EPSILON / 2; // largest double below 1
@@ -186,4 +187,64 @@ test("routearm xval 3x9v: an inherited thinking level that the new model does no
 	assert.equal(pickRouteArm(inp({ agent: "worker", task: "x", random: 0.1, ...fable, parentThinking: undefined })).thinking, undefined);
 	// scout with a caller level outside the set
 	assert.equal(pickRouteArm(inp({ agent: "scout", task: "x", random: 0.1, ...fable, callerThinking: "max" })).thinking, "high");
+});
+
+function tin(over: Partial<ThinkInput> = {}): ThinkInput {
+	return { agent: "worker", kind: "pi", thinking: "high", random: 0, env: {}, ...over };
+}
+
+test("thinkarm: a worker with high, xhigh or max and no caller thinking splits at 0.5 (boundaries)", () => {
+	for (const lvl of ["high", "xhigh", "max"]) {
+		assert.deepEqual(pickThinkArm(tin({ thinking: lvl, random: 0 })), { arm: "think-medium", thinking: "medium" }, lvl);
+		assert.deepEqual(pickThinkArm(tin({ thinking: lvl, random: 0.4999999 })), { arm: "think-medium", thinking: "medium" }, lvl);
+		assert.deepEqual(pickThinkArm(tin({ thinking: lvl, random: 0.5 })), { arm: "think-keep", thinking: lvl }, lvl);
+		assert.deepEqual(pickThinkArm(tin({ thinking: lvl, random: BELOW_ONE })), { arm: "think-keep", thinking: lvl }, lvl);
+	}
+	const n = 100_000;
+	let med = 0;
+	for (let k = 0; k < n; k++) if (pickThinkArm(tin({ random: (k + 0.5) / n })).arm === "think-medium") med++;
+	assert.equal(med, 50_000);
+});
+
+test("thinkarm: other spawns get arm none and keep the thinking", () => {
+	for (const lvl of [undefined, "off", "minimal", "low", "medium"]) {
+		assert.deepEqual(pickThinkArm(tin({ thinking: lvl })), { arm: "none", thinking: lvl }, String(lvl));
+	}
+	for (const agent of ["scout", "reviewer", "coordinator", "xval", "mine"]) {
+		assert.deepEqual(pickThinkArm(tin({ agent })), { arm: "none", thinking: "high" }, agent);
+	}
+	assert.deepEqual(pickThinkArm(tin({ kind: "xval" })), { arm: "none", thinking: "high" });
+	// the caller set the thinking
+	assert.deepEqual(pickThinkArm(tin({ callerThinking: "high" })), { arm: "none", thinking: "high" });
+	assert.deepEqual(pickThinkArm(tin({ callerThinking: "xhigh", thinking: "xhigh" })), { arm: "none", thinking: "xhigh" });
+	// APEX_ROUTE_AB=0 stops it; other values keep it on
+	assert.deepEqual(pickThinkArm(tin({ env: { APEX_ROUTE_AB: "0" } })), { arm: "none", thinking: "high" });
+	assert.equal(pickThinkArm(tin({ env: { APEX_ROUTE_AB: "1" } })).arm, "think-medium");
+	// a non-eligible spawn does not need a valid random number
+	assert.equal(pickThinkArm(tin({ agent: "scout", random: Number.NaN })).arm, "none");
+});
+
+test("thinkarm: the arm follows the model arm output (an opus or inherit worker under fable max)", () => {
+	const fable = { parentModel: MODEL_FABLE, parentProvider: "foundry", parentThinking: "max", task: "change the file" };
+	const opus = pickRouteArm(inp({ ...fable, random: 0.1 }));
+	assert.equal(opus.thinking, "high");
+	assert.deepEqual(pickThinkArm(tin({ thinking: opus.thinking, random: 0.2 })), { arm: "think-medium", thinking: "medium" });
+	const keep = pickRouteArm(inp({ ...fable, random: 0.9 }));
+	assert.deepEqual(pickThinkArm(tin({ thinking: keep.thinking, random: 0.7 })), { arm: "think-keep", thinking: "max" });
+});
+
+test("thinkarm: an exception gives arm error and keeps the thinking; never throws", () => {
+	for (const random of [Number.NaN, -0.1, 1, 2, "0.1" as unknown as number]) {
+		assert.deepEqual(pickThinkArm(tin({ random })), { arm: "error", thinking: "high" }, String(random));
+	}
+	const env = new Proxy({}, { get() { throw new Error("boom"); } }) as ThinkInput["env"];
+	assert.deepEqual(pickThinkArm(tin({ env })), { arm: "error", thinking: "high" });
+	assert.equal(pickThinkArm(null as unknown as ThinkInput).arm, "error");
+	assert.equal(pickThinkArm(undefined as unknown as ThinkInput).arm, "error");
+});
+
+test("thinkarm: thinkNote only for think-medium", () => {
+	assert.match(thinkNote({ arm: "think-medium", thinking: "medium" }), /^think arm think-medium: thinking medium \(A\/B test; set thinking to override, APEX_ROUTE_AB=0 to stop\)$/);
+	for (const arm of ["think-keep", "none", "error"]) assert.equal(thinkNote({ arm, thinking: "high" }), "", arm);
+	assert.equal(thinkNote(undefined as never), "");
 });

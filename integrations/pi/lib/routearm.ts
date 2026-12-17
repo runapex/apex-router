@@ -24,6 +24,16 @@
  *   So P(f) = 0.5 and P(g-opus | not f) = 0.5 exactly (up to float rounding at the edge).
  *
  * D8: any exception gives the old behaviour (caller ?? definition ?? parent) with arm "error".
+ *
+ * Thinking arm (pickThinkArm, after the model arm; a second, independent random number r2):
+ *   agent "worker", kind "pi", the caller set no thinking, the thinking after the model arm is high, xhigh or max,
+ *   and APEX_ROUTE_AB is not "0": r2 < 0.5 -> thinking "medium", arm "think-medium"; else arm "think-keep".
+ *   All other spawns: arm "none" (thinking unchanged). An exception gives arm "error" (thinking unchanged).
+ *   Measured: opus workers at medium and high had the same success (0.40, 0.42) at half the cost for each success.
+ *
+ * Route table (data): the model ids and the probabilities come from a RouteTable. The built-in constants below are
+ * the defaults (DEFAULT_ROUTE_TABLE, equal to `route_arms` in apex_router.model_registry.DEFAULTS). lib/routetable.ts
+ * reads `route_arms` from ~/.apex-router/models.json. resolveRouteTable uses the default for each bad or missing field.
  */
 
 export const ROUTE_PROVIDER = "foundry";
@@ -34,6 +44,55 @@ export const MODEL_FABLE = "it-entra-claude-fable-5-2";
 export const P_SCOUT_SONNET = 0.5;
 export const P_WORKER_SONNET_TEST = 0.5; // owner decision 2026-12-17: 0.2 -> 0.5 (the test-command regex matches few briefs)
 export const P_OPUS = 0.5;
+export const P_THINK_MEDIUM = 0.5;
+
+/** Model ids and probabilities of the A/B test. Keys are equal to `route_arms` in model_registry.DEFAULTS. */
+export type RouteTable = {
+	model_sonnet: string;
+	model_opus: string;
+	model_fable: string;
+	scout_sonnet: number;
+	worker_sonnet_test: number;
+	heavy_opus: number;
+	worker_think_medium: number;
+};
+
+export const DEFAULT_ROUTE_TABLE: Readonly<RouteTable> = Object.freeze({
+	model_sonnet: MODEL_SONNET,
+	model_opus: MODEL_OPUS,
+	model_fable: MODEL_FABLE,
+	scout_sonnet: P_SCOUT_SONNET,
+	worker_sonnet_test: P_WORKER_SONNET_TEST,
+	heavy_opus: P_OPUS,
+	worker_think_medium: P_THINK_MEDIUM,
+});
+
+const TABLE_MODELS = ["model_sonnet", "model_opus", "model_fable"] as const;
+const TABLE_PROBS = ["scout_sonnet", "worker_sonnet_test", "heavy_opus", "worker_think_medium"] as const;
+
+/** A complete, valid table from any value. A probability is a finite number from 0 to 1; a model id is a non-empty
+ *  string. Each bad or missing field gets the built-in value. Never throws. */
+export function resolveRouteTable(raw: unknown): RouteTable {
+	const out: RouteTable = { ...DEFAULT_ROUTE_TABLE };
+	try {
+		if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return out;
+		const o = raw as Record<string, unknown>;
+		for (const k of TABLE_MODELS) {
+			const v = o[k];
+			if (typeof v === "string" && v.trim() !== "") out[k] = v;
+		}
+		for (const k of TABLE_PROBS) {
+			const v = o[k];
+			if (typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1) out[k] = v;
+		}
+		return out;
+	} catch {
+		return { ...DEFAULT_ROUTE_TABLE };
+	}
+}
+
+/** Thinking levels that take part in the thinking arm. */
+export const THINK_ARM_LEVELS = new Set(["high", "xhigh", "max"]);
 
 /** Test commands (D4). Case-insensitive, word boundaries on both ends. */
 export const TEST_CMD_RE =
@@ -86,7 +145,7 @@ export function legacyRoute(i: RouteInput): Pick<RouteResult, "model" | "provide
 	};
 }
 
-function decide(i: RouteInput): RouteResult {
+function decide(i: RouteInput, t: RouteTable): RouteResult {
 	const base = legacyRoute(i);
 	if (i.kind === "xval") return { arm: "none", ...base, eligible: false };
 	const r = i.random;
@@ -98,23 +157,24 @@ function decide(i: RouteInput): RouteResult {
 	// A replaced model gets only a level that sonnet-5-5 and opus-5-5 accept: an inherited "max" (fable) becomes "high".
 	const to = (arm: string, model: string, thinking = base.thinking): RouteResult => ({ arm, model, provider: ROUTE_PROVIDER, thinking: safeThinking(thinking), eligible });
 	if (i.agent === "scout") {
-		return r < P_SCOUT_SONNET ? to("scout-sonnet", MODEL_SONNET, i.callerThinking ?? "medium") : { arm: "scout-inherit", ...base, eligible };
+		return r < t.scout_sonnet ? to("scout-sonnet", t.model_sonnet, i.callerThinking ?? "medium") : { arm: "scout-inherit", ...base, eligible };
 	}
 	let rg = r;
 	if (i.agent === "worker" && eligible) {
-		if (r < P_WORKER_SONNET_TEST) return to("worker-sonnet-test", MODEL_SONNET);
-		rg = (r - P_WORKER_SONNET_TEST) / (1 - P_WORKER_SONNET_TEST);
+		if (r < t.worker_sonnet_test) return to("worker-sonnet-test", t.model_sonnet);
+		rg = (r - t.worker_sonnet_test) / (1 - t.worker_sonnet_test);
 	}
-	if ((i.agent === "worker" || i.agent === "reviewer") && (i.parentModel ?? "").includes("fable")) {
-		return rg < P_OPUS ? to(`${i.agent}-opus`, MODEL_OPUS) : { arm: `${i.agent}-inherit`, ...base, eligible };
+	const pm = i.parentModel ?? "";
+	if ((i.agent === "worker" || i.agent === "reviewer") && (pm.includes("fable") || pm === t.model_fable)) {
+		return rg < t.heavy_opus ? to(`${i.agent}-opus`, t.model_opus) : { arm: `${i.agent}-inherit`, ...base, eligible };
 	}
 	return { arm: "inherit", ...base, eligible };
 }
 
-/** Pick the route arm. Never throws (D8). */
-export function pickRouteArm(input: RouteInput): RouteResult {
+/** Pick the route arm. Never throws (D8). `table` defaults to DEFAULT_ROUTE_TABLE; bad fields get the default. */
+export function pickRouteArm(input: RouteInput, table?: Partial<RouteTable> | null): RouteResult {
 	try {
-		return decide(input);
+		return decide(input, table == null ? DEFAULT_ROUTE_TABLE : resolveRouteTable(table));
 	} catch {
 		try {
 			return { arm: "error", ...legacyRoute(input), eligible: false };
@@ -122,6 +182,48 @@ export function pickRouteArm(input: RouteInput): RouteResult {
 			return { arm: "error", eligible: false };
 		}
 	}
+}
+
+export type ThinkInput = {
+	agent: string;
+	kind: string;
+	callerThinking?: string;
+	/** The thinking after the model arm (RouteResult.thinking). */
+	thinking?: string;
+	/** Uniform random number in [0,1), independent of RouteInput.random. The caller passes Math.random(). */
+	random: number;
+	env: Record<string, string | undefined>;
+};
+
+export type ThinkResult = { arm: string; thinking?: string };
+
+function decideThink(i: ThinkInput, t: RouteTable): ThinkResult {
+	const keep = { thinking: i.thinking };
+	if (i.kind !== "pi" || i.agent !== "worker") return { arm: "none", ...keep };
+	if (i.env.APEX_ROUTE_AB === "0") return { arm: "none", ...keep };
+	if (i.callerThinking !== undefined && i.callerThinking !== "") return { arm: "none", ...keep };
+	if (i.thinking === undefined || !THINK_ARM_LEVELS.has(i.thinking)) return { arm: "none", ...keep };
+	const r = i.random;
+	if (typeof r !== "number" || !(r >= 0 && r < 1)) throw new RangeError(`random must be in [0,1), got ${r}`);
+	return r < t.worker_think_medium ? { arm: "think-medium", thinking: "medium" } : { arm: "think-keep", ...keep };
+}
+
+/** Pick the thinking arm. Never throws: an exception gives arm "error" and the thinking unchanged. */
+export function pickThinkArm(input: ThinkInput, table?: Partial<RouteTable> | null): ThinkResult {
+	try {
+		return decideThink(input, table == null ? DEFAULT_ROUTE_TABLE : resolveRouteTable(table));
+	} catch {
+		try {
+			return { arm: "error", thinking: input?.thinking };
+		} catch {
+			return { arm: "error" };
+		}
+	}
+}
+
+/** The thinking arm changed the thinking: agent_spawn then adds one line to its text. */
+export function thinkNote(t: ThinkResult): string {
+	return t?.arm === "think-medium" ? "think arm think-medium: thinking medium (A/B test; set thinking to override, APEX_ROUTE_AB=0 to stop)" : "";
 }
 
 /** The model changed against the old behaviour: agent_spawn then adds one line to its text (D7). */
