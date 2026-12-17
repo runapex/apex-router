@@ -362,7 +362,7 @@ test files pass after them.
 
 1. The hand-off for long jobs is not built (7.1: small cost gain; the size advice and the thinking arm come first).
 2. No decision uses the classifier. Compare `job-record report --by pred_test_oracle` with the regex arm first.
-3. The local generation lanes and the local judge are not removed. This needs an owner decision.
+3. The local lanes: see 7.6 (owner order "remove if no longer needed").
 4. A bandit does not replace the fixed 50 % arms. The A/B needs 30 jobs in each arm first.
 5. The owner blind sample (20 jobs each week) is an owner action.
 
@@ -371,3 +371,23 @@ test files pass after them.
 1. `python3 scripts/route_ab_report.py` (model arms and the thinking pair).
 2. `apex-router job-record build`, then `apex-router job-record report --by think_arm --since 14` and `--by git`.
 3. `~/.apex-router/pi-compact/*.jsonl`: `path` must be `p3-replay`, and `p3_cache_read` must be near `tokens_before`.
+
+### 7.6 Local lanes on this machine (owner order: "remove if no longer needed")
+
+Use in the last 30 days, from the lane telemetry, the Ollama log and the pi sessions:
+
+| Part | Use | Consumer of the output | Result |
+|---|---|---|---|
+| Review lane (`post-commit` links in 3 repos, queue, `com.apex.ornith-drain`) | 1,266 jobs since August, 16 in December; 0 gated, all escalated | None | Retired |
+| Daily codeqa questions and offload report (`com.apex.ornith-daily`) | 176 questions, all from the timer; 0 from a person or an agent | A report with numbers that did not change | Retired |
+| Local measure-only proxy, port 8789 (`com.apex.local-qwen-proxy`) | About 9 requests each day, all from the two parts above | None | Retired |
+| Local judge (nightly judge probe, `labels judge`, skill bench) | Probe: skipped, no endpoint. `labels judge`: last run 10-07. Bench: corpus exhausted. | - | Nothing runs; nothing to stop |
+| pi `ollama` provider, `qwen3.8:27b-mlx` | 19 assistant messages in 2 sessions (11-20, 12-09) | The owner | Kept |
+| `nomic-embed-text` | 17,345 embedding calls in December; the brief classifier | Classifier, memory index | Kept |
+| codeqa on demand | 0 questions outside the timer | Skills name it; it uses Ollama directly | Kept (no running part) |
+| Mesh jobs | Active | Other machines of the owner | Kept |
+| Product code `src/apex_router/ornith` | 27 files, 4,161 lines; 16 modules import it; 92 test files | codeqa, mesh, the pi `>>local` family, the install flags of the public package | Kept: parts that stay need it |
+
+The retired parts are in `~/.apex-router/retired/local-lanes-20261217/` with a `README.md` and a `restore.sh`.
+No data was deleted. Task class X1 (reversible, this machine only): no xval; self-check done (no job in launchd,
+port 8789 closed, queue empty, Ollama, the classifier, the main proxy and the mesh jobs still run).
