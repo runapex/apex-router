@@ -1,0 +1,187 @@
+"""job_record: one row for each job, no text in a row, and a git outcome that no model decides."""
+from __future__ import annotations
+
+import importlib
+import json
+import os
+import subprocess
+
+import pytest
+
+SECRET = "SECRET-BRIEF-TEXT /srv/private/repo"
+DAY = 86400
+
+
+@pytest.fixture
+def jr(tmp_path, monkeypatch):
+    monkeypatch.setenv("APEX_HOME", str(tmp_path / "apex"))
+    import apex_router.job_record as mod
+    return importlib.reload(mod)
+
+
+def _git(repo, *args, date=None):
+    env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t",
+           "GIT_COMMITTER_EMAIL": "t@example.com", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
+    if date is not None:
+        env["GIT_AUTHOR_DATE"] = env["GIT_COMMITTER_DATE"] = f"@{int(date)} +0000"
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True, env=env).stdout.strip()
+
+
+def _commit(repo, name, text, msg, date=None):
+    (repo / name).write_text(text)
+    _git(repo, "add", name)
+    _git(repo, "commit", "-q", "-m", msg, date=date)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+@pytest.fixture
+def repo(tmp_path):
+    r = tmp_path / "repo"
+    r.mkdir()
+    _git(r, "init", "-q", "-b", "main")
+    _commit(r, "a.txt", "1\n", "first", date=1_700_000_000)
+    return r
+
+
+def _job(jr, jid, **meta):
+    d = jr.JOB_DIRS[0] / jid
+    d.mkdir(parents=True)
+    m = {"id": jid, "state": "done", "agent": "worker", "kind": "pi", "task": SECRET, "cwd": "/srv/private/repo",
+         "argv": ["pi", "--provider", "foundry", "--model", "m-opus", "--thinking", "high", f"Task: {SECRET}"],
+         "created": "1000000000", "started": "1000000000", "ended": "1000060000", "usage": {"turns": 12, "cost": 2.5},
+         "final_preview": SECRET, "last_tool": f"bash: {SECRET}", "resume": f"cd {SECRET}"}
+    m.update(meta)
+    (d / "meta.json").write_text(json.dumps(m))
+    return m
+
+
+def _rows(jr):
+    return {r["id"]: r for r in map(json.loads, jr.OUT.read_text().splitlines())}
+
+
+def test_build_joins_the_sources_and_copies_no_text(jr):
+    _job(jr, "j1", route_arm="worker-sonnet-test", think_arm="think-medium", parent_model="m-fable", brief_steps=7, brief_chars=2100, xclass="X2")
+    _job(jr, "j2", state="failed", reason=f"API key auth failed for provider foundry {SECRET}")
+    _job(jr, "x1", kind="xval")
+    jr.LABELS.mkdir(parents=True, exist_ok=True)
+    jr.RUNS.write_text(json.dumps({"id": "j1", "model": "m-sonnet", "thinking": "medium", "turns": 14, "tool_calls": 30, "cost_usd": 1.25, "verdict": None}) + "\n")
+    jr.OUTCOMES.write_text(json.dumps({"job": "j1", "outcome": "success", "evidence": "test_pass", "task_type": "debug", "difficulty": "2",
+                                       "xclass": "X2", "has_test_oracle": "yes", "conf": 0.9, "labeler": "judge/v1"}) + "\nnot json\n")
+    res = jr.build()
+    assert res["jobs"] == 2 and res["with_label"] == 1
+    raw = jr.OUT.read_text()
+    assert "SECRET" not in raw and "/srv/" not in raw
+    assert oct(jr.OUT.stat().st_mode & 0o777) == "0o600"
+    rows = _rows(jr)
+    assert "x1" not in rows
+    a = rows["j1"]
+    assert (a["model"], a["thinking"], a["turns"], a["cost_usd"]) == ("m-sonnet", "medium", 14, 1.25)      # the run row wins
+    assert (a["route_arm"], a["think_arm"], a["brief_steps"], a["xclass_spawn"], a["outcome"], a["end"]) == ("worker-sonnet-test", "think-medium", 7, "X2", "success", "ok")
+    b = rows["j2"]
+    assert (b["model"], b["end"], b["cost_usd"], b.get("outcome")) == ("m-opus", "auth", 2.5, None)        # no run row: meta is used
+    assert a["cwd_key"] == b["cwd_key"] and len(a["cwd_key"]) == 10
+
+
+@pytest.mark.parametrize("meta,want", [
+    ({"state": "done"}, "ok"), ({"state": "done", "capped": True}, "capped"), ({"state": "done", "soft_cap_at": 3}, "capped"),
+    ({"state": "killed(cost)"}, "cost_kill"), ({"state": "timed_out(idle)"}, "idle"), ({"state": "timed_out(wall)"}, "wall"),
+    ({"state": "killed", "reason": "cancelled"}, "cancelled"), ({"state": "failed", "reason": "API key auth failed"}, "auth"),
+    ({"state": "failed", "reason": '502 {"error":"apex upstream unreachable"}'}, "upstream"), ({"state": "failed", "reason": "429 rate limit"}, "rate_limit"),
+    ({"state": "failed", "reason": "exit 1"}, "failed"), ({"state": "running"}, "open"), ({}, "open"),
+])
+def test_end_class(jr, meta, want):
+    assert jr.end_class(meta) == want
+
+
+def test_git_outcome_classes(jr, repo):
+    t0 = 1_700_000_000 + 10
+    base = _git(repo, "rev-parse", "HEAD")
+    meta = lambda s, e, ended=t0 + 100: {"git_head_start": s, "git_head_end": e, "cwd": str(repo), "ended": str(ended * 1000)}  # noqa: E731
+    now = t0 + 2 * DAY
+    assert jr.git_outcome(meta(base, base), now)["class"] == "no_commit"
+    # a job on a branch: not merged
+    _git(repo, "checkout", "-q", "-b", "apexjob/x")
+    c1 = _commit(repo, "b.txt", "1\n", "add b", date=t0 + 50)
+    g = jr.git_outcome(meta(base, c1), now)
+    assert (g["class"], g["commits"], g["merged"], g["final"]) == ("not_merged", 1, False, False)
+    # merged, nothing after it: kept
+    _git(repo, "checkout", "-q", "main")
+    _git(repo, "merge", "-q", "--ff-only", "apexjob/x")
+    assert jr.git_outcome(meta(base, c1), now)["class"] == "kept"
+    # a later commit on another file, and a non-fix commit on the same file: still kept
+    _commit(repo, "c.txt", "1\n", "fix: other file", date=t0 + DAY)
+    _commit(repo, "b.txt", "2\n", "extend b", date=t0 + DAY)
+    assert jr.git_outcome(meta(base, c1), now)["class"] == "kept"
+    # a fix on the same file after the follow time: not counted
+    late = _commit(repo, "b.txt", "3\n", "fix: late", date=t0 + 100 + 15 * DAY)
+    g = jr.git_outcome(meta(base, c1), t0 + 30 * DAY)
+    assert (g["class"], g["final"]) == ("kept", True)
+    # a fix on the same file inside the follow time: fixed_later
+    _git(repo, "reset", "-q", "--hard", f"{late}^")
+    _commit(repo, "b.txt", "3\n", "Fix the b parser", date=t0 + 3 * DAY)
+    g = jr.git_outcome(meta(base, c1), now)
+    assert (g["class"], g["fixes_after"]) == ("fixed_later", 1)
+    # a revert of the job commit: reverted wins
+    _commit(repo, "b.txt", "0\n", f'Revert "add b"\n\nThis reverts commit {c1}.', date=t0 + 4 * DAY)
+    assert jr.git_outcome(meta(base, c1), now)["class"] == "reverted"
+
+
+def test_git_outcome_fails_closed(jr, repo, tmp_path):
+    head = _git(repo, "rev-parse", "HEAD")
+    assert jr.git_outcome({"cwd": str(repo)}) is None                                              # no git fields
+    assert jr.git_outcome({"git_head_start": "x; rm -rf /", "git_head_end": head, "cwd": str(repo)}) is None
+    assert jr.git_outcome({"git_head_start": head, "git_head_end": "--upload-pack=x", "cwd": str(repo)}) is None
+    assert jr.git_outcome({"git_head_start": head, "git_head_end": head, "cwd": str(tmp_path / "gone")}) is None
+    assert jr.git_outcome({"git_head_start": head, "git_head_end": "0" * 40, "cwd": str(repo)}) is None   # unknown commit
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    assert jr.git_outcome({"git_head_start": head, "git_head_end": head, "cwd": str(plain)}) is None      # not a repo
+
+
+def test_build_writes_the_git_class_and_keeps_a_final_one(jr, repo):
+    base = _git(repo, "rev-parse", "HEAD")
+    c1 = _commit(repo, "b.txt", "1\n", "add b", date=1_700_000_050)
+    _job(jr, "g1", cwd=str(repo), git_head_start=base, git_head_end=c1, git_branch="main", ended=str(1_700_000_100 * 1000))
+    _job(jr, "g2", cwd=str(repo))
+    assert jr.build(now=1_700_000_100 + 20 * DAY)["with_git"] == 1
+    rows = _rows(jr)
+    assert (rows["g1"]["git"], rows["g1"]["git_commits"], rows["g1"]["git_final"]) == ("kept", 1, True)
+    assert "git" not in rows["g2"] and str(repo) not in jr.OUT.read_text()
+    # the repo goes away: the final class stays
+    meta = json.loads((jr.JOB_DIRS[0] / "g1" / "meta.json").read_text())
+    meta["cwd"] = "/gone"
+    (jr.JOB_DIRS[0] / "g1" / "meta.json").write_text(json.dumps(meta))
+    res = jr.build(now=1_700_000_100 + 21 * DAY)
+    assert res["git_examined"] == 0 and _rows(jr)["g1"]["git"] == "kept"
+
+
+def test_report_groups_by_a_spawn_field(jr):
+    rows = [{"id": f"a{i}", "agent": "worker", "route_arm": "worker-sonnet-test", "outcome": "success" if i < 3 else "fail", "cost_usd": 1.0, "turns": 10, "ts": 5e12,
+             "git": "kept" if i < 2 else "fixed_later" if i == 2 else "no_commit"} for i in range(4)]
+    rows += [{"id": "b0", "agent": "worker", "route_arm": "inherit", "cost_usd": 4.0, "turns": 50, "ts": 5e12}, {"id": "c0", "agent": "scout", "ts": 1}]
+    rep = jr.report("route_arm", rows=rows)
+    g = {(x["agent"], x["route_arm"]): x for x in rep["groups"]}
+    a = g[("worker", "worker-sonnet-test")]
+    assert (a["n"], a["labelled"], a["success"], a["fail"], a["cost_per_success"], a["git_n"], a["git_kept"], a["git_bad"]) == (4, 4, 0.75, 0.25, 1.33, 3, 0.667, 1)
+    assert g[("worker", "inherit")]["success"] is None and g[("scout", "-")]["n"] == 1
+    assert len(jr.report("route_arm", since_days=1, now=5e9 + 10, rows=rows)["groups"]) == 2      # the old scout row is out
+    assert "by route_arm" in jr.format_report(rep)
+    with pytest.raises(ValueError):
+        jr.report("task", rows=rows)
+
+
+def test_cli(jr, capsys):
+    _job(jr, "j1")
+    assert jr.main(["build", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["jobs"] == 1
+    assert jr.main(["report", "--by", "end"]) == 0
+    assert "ok" in capsys.readouterr().out
+
+
+def test_nightly_section_builds_and_never_raises(jr, monkeypatch):
+    from apex_router import nightly
+    _job(jr, "j1", route_arm="scout-sonnet", agent="scout", ended=str(int(__import__("time").time() * 1000)))
+    out = nightly._job_record_section()
+    assert "1 jobs" in out and "by route_arm" in out and "by think_arm" in out and "scout-sonnet" in out and "SECRET" not in out
+    monkeypatch.setattr(jr, "build", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("x")))
+    assert "unavailable" in nightly._job_record_section()

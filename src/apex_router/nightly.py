@@ -258,6 +258,20 @@ def _job_outcomes_section(home: Path | None = None) -> str:
         return f"  (unavailable: {type(e).__name__})"
 
 
+def _job_record_section() -> str:
+    """Build the job record (one row for each pi job: spawn arm, run, outcome label, git outcome) and show the
+    outcome by route arm and by thinking arm for the last 30 days. No model call, no text. Never raises."""
+    try:
+        from . import job_record
+        res = job_record.build()
+        lines = [f"{res['jobs']} jobs, {res['with_label']} with an outcome label, {res['with_git']} with a git outcome"]
+        for by in ("route_arm", "think_arm"):
+            lines.append(job_record.format_report(job_record.report(by, since_days=30)))
+        return "```\n" + "\n\n".join(lines) + "\n```"
+    except Exception as e:  # noqa: BLE001
+        return f"  (unavailable: {type(e).__name__})"
+
+
 def run(*, now: float | None = None) -> str:
     """Run all nightly steps; return the Markdown digest section. Never raises."""
     now = time.time() if now is None else now
@@ -299,6 +313,9 @@ def run(*, now: float | None = None) -> str:
 
     parts.append("### job outcome labels (pi sub-agent jobs)")
     parts.append(_job_outcomes_section())
+
+    parts.append("### job record (outcome by route arm and thinking arm, 30 days)")
+    parts.append(_job_record_section())
 
     parts.append("### judge drift probe")
     if not (os.environ.get("CODEQA_JUDGE_BASE") or os.environ.get("CHAIN_JUDGE_URL")):

@@ -1,0 +1,365 @@
+"""One record for each pi sub-agent job, and an outcome that no model decides.
+
+Before this module the facts of one job were in separate files with no shared reader: the run row
+(``labels/agent_runs.jsonl``), the spawn decision (``meta.json``: route arm, thinking arm, task class), the
+outcome label of the judge model (``labels/job_outcomes.jsonl``) and the git history. ``build`` joins them
+by job id and writes ``labels/job_record.jsonl``. The file is a VIEW: each build makes it again, so a new
+field needs no migration.
+
+Git outcome (no model call): for a job that recorded ``git_head_start`` and ``git_head_end``, the class is
+  no_commit    the job made no commit
+  not_merged   the commits are not in the main branch (a squash merge is not found: it shows as not_merged)
+  reverted     a later commit in the main branch reverts one of the commits
+  fixed_later  a later commit in the main branch, 14 days or less after the job, changes a file of the job
+               and its subject line starts a fix (fix, revert, hotfix, regression)
+  kept         merged, not reverted, no fix after it
+A class is final when the job ended more than FOLLOW_DAYS ago; before that, each build computes it again.
+
+Privacy: a row holds ids, enums, counts and numbers. No brief, answer, path, commit subject or file name.
+The folder of a job is stored as a short hash (``cwd_key``), for grouping only.
+
+Usage:  apex-router job-record build  [--json]
+        apex-router job-record report [--by route_arm|think_arm|model|agent|xclass|end|git] [--since DAYS] [--json]
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HOME = Path(os.environ.get("APEX_HOME", Path.home() / ".apex-router"))
+JOB_DIRS = (HOME / "pi-jobs", HOME / "pi-jobs-archive")
+LABELS = HOME / "labels"
+RUNS = LABELS / "agent_runs.jsonl"
+OUTCOMES = LABELS / "job_outcomes.jsonl"
+OUT = LABELS / "job_record.jsonl"
+
+SCHEMA = 1
+FOLLOW_DAYS = 14
+GIT_TIMEOUT_S = 5
+MAX_JOB_COMMITS = 30
+MAX_FOLLOW_COMMITS = 200
+MAX_GIT_JOBS = 400                 # one build examines at most this many jobs in git (newest first)
+FIX_RE = re.compile(r"^\s*(?:fix|bugfix|hotfix|revert)\b|\bregression\b|^\s*Revert \"", re.I)
+REVERTS_RE = re.compile(r"This reverts commit ([0-9a-f]{7,40})")
+SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
+GIT_CLASSES = ("no_commit", "not_merged", "reverted", "fixed_later", "kept")
+BY = ("route_arm", "think_arm", "model", "agent", "xclass", "end", "git")
+
+# meta.json fields copied as they are (enums, numbers and ids only)
+META_FIELDS = ("route_arm", "route_eligible", "think_arm", "parent_model", "brief_steps", "brief_chars",
+               "resumes", "resume_cause", "handoff_of", "handoff_n")
+
+
+def _read_jsonl(path: Path) -> list[dict]:
+    rows: list[dict] = []
+    try:
+        with path.open(errors="replace") as f:
+            for line in f:
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(r, dict):
+                    rows.append(r)
+    except OSError:
+        pass
+    return rows
+
+
+def _num(v):
+    """meta.json holds numbers as numbers or as strings."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return v
+    try:
+        return float(v) if v is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def end_class(meta: dict) -> str:
+    """Why the job ended, as an enum. The reason text is read here and never stored."""
+    state = str(meta.get("state") or "")
+    reason = str(meta.get("reason") or "")
+    if state == "done":
+        return "capped" if (meta.get("capped") or meta.get("soft_cap_at") is not None) else "ok"
+    if state == "killed(cost)":
+        return "cost_kill"
+    if state == "timed_out(idle)":
+        return "idle"
+    if state == "timed_out(wall)":
+        return "wall"
+    if state == "killed":
+        return "cancelled"
+    if state == "failed":
+        if re.search(r"auth|API key|401|403", reason, re.I):
+            return "auth"
+        if re.search(r"\b429\b|rate.?limit|overloaded", reason, re.I):
+            return "rate_limit"
+        if re.search(r"\b50[0-9]\b|upstream|unreachable|ECONN|connection", reason, re.I):
+            return "upstream"
+        return "failed"
+    return "open"
+
+
+def _argv_opt(argv: list, name: str):
+    for i, a in enumerate(argv[:-1]):
+        if a == name:
+            return str(argv[i + 1])
+    return None
+
+
+# ---- git outcome ---------------------------------------------------------------------------------------
+
+def _git(root: str, *args: str) -> tuple[int, str]:
+    try:
+        p = subprocess.run(["git", "-C", root, *args], capture_output=True, text=True, timeout=GIT_TIMEOUT_S,
+                           stdin=subprocess.DEVNULL, env={**os.environ, "GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C"})
+        return p.returncode, p.stdout
+    except (OSError, subprocess.SubprocessError):
+        return 1, ""
+
+
+def _main_ref(root: str) -> str | None:
+    rc, out = _git(root, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD")
+    cands = [out.strip()] if rc == 0 and out.strip() else []
+    cands += ["main", "master", "origin/main", "origin/master"]
+    for c in cands:
+        if _git(root, "rev-parse", "-q", "--verify", f"{c}^{{commit}}")[0] == 0:
+            return c
+    return None
+
+
+def git_outcome(meta: dict, now: float | None = None) -> dict | None:
+    """The git outcome of one job, or None when the job has no git fields or the repo is gone."""
+    start, end = str(meta.get("git_head_start") or ""), str(meta.get("git_head_end") or "")
+    if not SHA_RE.match(start) or not SHA_RE.match(end):
+        return None
+    root = next((r for r in (meta.get("git_root"), meta.get("cwd")) if isinstance(r, str) and os.path.isdir(r)), None)
+    if root is None or _git(root, "rev-parse", "-q", "--verify", f"{end}^{{commit}}")[0] != 0:
+        return None
+    now = time.time() if now is None else now
+    ended = (_num(meta.get("ended")) or 0) / 1000
+    final = bool(ended) and now - ended > FOLLOW_DAYS * 86400
+    out = {"commits": 0, "class": "no_commit", "merged": False, "reverted": False, "fixes_after": 0, "final": final}
+    if start == end:
+        return out
+    rc, revs = _git(root, "rev-list", f"--max-count={MAX_JOB_COMMITS}", f"{start}..{end}")
+    commits = [c for c in revs.split() if SHA_RE.match(c)] if rc == 0 else []
+    if not commits:
+        return out
+    out["commits"] = len(commits)
+    main = _main_ref(root)
+    if main is None or _git(root, "merge-base", "--is-ancestor", end, main)[0] != 0:
+        out["class"] = "not_merged"
+        return out
+    out["merged"] = True
+    rc, names = _git(root, "diff", "--name-only", "-z", start, end)
+    files = {n for n in names.split("\0") if n} if rc == 0 else set()
+    until = f"--until={int(ended + FOLLOW_DAYS * 86400)}" if ended else "--until=now"
+    # later commits of the main branch that are not commits of the job
+    rc, log = _git(root, "log", f"--max-count={MAX_FOLLOW_COMMITS}", until, "--format=%x01%H%x02%s%x02%b%x03", "--name-only",
+                   f"{end}..{main}")
+    own = set(commits)
+    for block in log.split("\x01")[1:] if rc == 0 else []:
+        head, _, tail = block.partition("\x03")
+        parts = head.split("\x02")
+        if len(parts) < 3 or parts[0] in own:
+            continue
+        subject, body = parts[1], parts[2]
+        if any(any(c.startswith(m) or m.startswith(c) for c in own) for m in REVERTS_RE.findall(body)):
+            out["reverted"] = True
+            continue
+        touched = {n for n in tail.split("\n") if n.strip()}
+        if FIX_RE.search(subject) and files & touched:
+            out["fixes_after"] += 1
+    out["class"] = "reverted" if out["reverted"] else ("fixed_later" if out["fixes_after"] else "kept")
+    return out
+
+
+# ---- build ---------------------------------------------------------------------------------------------
+
+def _metas() -> dict[str, dict]:
+    out: dict[str, dict] = {}
+    for base in JOB_DIRS:
+        try:
+            dirs = [d for d in base.iterdir() if d.is_dir()]
+        except OSError:
+            continue
+        for d in dirs:
+            try:
+                m = json.loads((d / "meta.json").read_text(errors="replace"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(m, dict):
+                out.setdefault(str(m.get("id") or d.name), m)
+    return out
+
+
+def record(meta: dict, run: dict | None, label: dict | None, git: dict | None) -> dict:
+    argv = [str(a) for a in meta.get("argv") or []]
+    usage = meta.get("usage") if isinstance(meta.get("usage"), dict) else {}
+    started, ended = _num(meta.get("started")), _num(meta.get("ended"))
+    cwd = str(meta.get("cwd") or "")
+    row = {
+        "schema": SCHEMA,
+        "id": str(meta.get("id") or ""),
+        "ts": ended or started or _num(meta.get("created")),
+        "agent": meta.get("agent"),
+        "kind": meta.get("kind"),
+        "model": (run or {}).get("model") or _argv_opt(argv, "--model"),
+        "thinking": (run or {}).get("thinking") or _argv_opt(argv, "--thinking"),
+        "state": meta.get("state"),
+        "end": end_class(meta),
+        "turns": (run or {}).get("turns") if run else usage.get("turns"),
+        "tool_calls": (run or {}).get("tool_calls"),
+        "cost_usd": (run or {}).get("cost_usd") if run else (_num(usage.get("cost")) or None),
+        "max_cost": _num(meta.get("max_cost")),
+        "wall_s": round((ended - started) / 1000, 1) if started and ended else None,
+        "xclass_spawn": meta.get("xclass"),
+        "worktree": "/pi-jobs-wt/" in cwd,
+        "cwd_key": hashlib.sha256(cwd.encode()).hexdigest()[:10] if cwd else None,
+        "verdict": (run or {}).get("verdict"),
+    }
+    for k in META_FIELDS:
+        v = meta.get(k)
+        if isinstance(v, (str, int, float, bool)) and (not isinstance(v, str) or len(v) <= 80):
+            row[k] = v
+    if label:
+        for k in ("outcome", "evidence", "task_type", "difficulty", "xclass", "has_test_oracle", "conf", "labeler"):
+            row[k] = label.get(k)
+    if git:
+        row["git"] = git["class"]
+        row["git_commits"] = git["commits"]
+        row["git_fixes_after"] = git["fixes_after"]
+        row["git_final"] = git["final"]
+    return row
+
+
+def build(now: float | None = None) -> dict:
+    """Join the sources and write the view. Returns the counts."""
+    now = time.time() if now is None else now
+    runs = {str(r.get("id")): r for r in _read_jsonl(RUNS)}
+    labels = {str(r.get("job")): r for r in _read_jsonl(OUTCOMES)}
+    old = {str(r.get("id")): r for r in _read_jsonl(OUT)}
+    metas = _metas()
+    rows: list[dict] = []
+    examined = 0
+    for jid, meta in sorted(metas.items(), key=lambda kv: -(_num(kv[1].get("created")) or 0)):
+        if meta.get("kind") != "pi":
+            continue
+        git = None
+        prev = old.get(jid) or {}
+        if prev.get("git_final") and prev.get("git") in GIT_CLASSES:      # a final class is not computed again
+            git = {"class": prev["git"], "commits": prev.get("git_commits") or 0, "fixes_after": prev.get("git_fixes_after") or 0, "final": True}
+        elif meta.get("git_head_start") and examined < MAX_GIT_JOBS:
+            examined += 1
+            try:
+                git = git_outcome(meta, now)
+            except Exception:  # noqa: BLE001 — one repo in a bad state must not stop the build
+                git = None
+        rows.append(record(meta, runs.get(jid), labels.get(jid), git))
+    rows.sort(key=lambda r: (r.get("ts") or 0, r["id"]))
+    LABELS.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".job_record.", dir=str(LABELS))
+    try:
+        with os.fdopen(fd, "w") as f:
+            for r in rows:
+                f.write(json.dumps(r, sort_keys=True) + "\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, OUT)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return {"jobs": len(rows), "with_label": sum(1 for r in rows if r.get("outcome")), "with_git": sum(1 for r in rows if r.get("git")),
+            "git_examined": examined, "path": str(OUT)}
+
+
+# ---- report --------------------------------------------------------------------------------------------
+
+def _median(xs: list[float]) -> float | None:
+    xs = sorted(xs)
+    if not xs:
+        return None
+    m = len(xs) // 2
+    return xs[m] if len(xs) % 2 else (xs[m - 1] + xs[m]) / 2
+
+
+def report(by: str = "route_arm", since_days: float | None = None, now: float | None = None, rows: list[dict] | None = None) -> dict:
+    if by not in BY:
+        raise ValueError(f"--by must be one of {', '.join(BY)}")
+    now = time.time() if now is None else now
+    rows = _read_jsonl(OUT) if rows is None else rows
+    if since_days is not None:
+        rows = [r for r in rows if (r.get("ts") or 0) / 1000 >= now - since_days * 86400]
+    groups: dict[tuple, list[dict]] = {}
+    for r in rows:
+        groups.setdefault((str(r.get("agent")), str(r.get(by) if r.get(by) is not None else "-")), []).append(r)
+    out = []
+    for (agent, key), rs in sorted(groups.items()):
+        lab = [r for r in rs if r.get("outcome") in ("success", "partial", "fail")]
+        git = [r for r in rs if r.get("git") in GIT_CLASSES and r.get("git") != "no_commit"]
+        cost = [r["cost_usd"] for r in rs if isinstance(r.get("cost_usd"), (int, float))]
+        ok = sum(1 for r in lab if r["outcome"] == "success")
+        lab_cost = sum(r["cost_usd"] for r in lab if isinstance(r.get("cost_usd"), (int, float)))
+        out.append({
+            "agent": agent, by: key, "n": len(rs), "labelled": len(lab),
+            "success": round(ok / len(lab), 3) if lab else None,
+            "partial": round(sum(1 for r in lab if r["outcome"] == "partial") / len(lab), 3) if lab else None,
+            "fail": round(sum(1 for r in lab if r["outcome"] == "fail") / len(lab), 3) if lab else None,
+            "cost_median": round(_median(cost), 3) if cost else None,
+            "cost_per_success": round(lab_cost / ok, 2) if ok else None,
+            "turns_median": _median([r["turns"] for r in rs if isinstance(r.get("turns"), (int, float))]),
+            "git_n": len(git),
+            "git_kept": round(sum(1 for r in git if r["git"] == "kept") / len(git), 3) if git else None,
+            "git_bad": sum(1 for r in git if r["git"] in ("reverted", "fixed_later")),
+        })
+    return {"by": by, "since_days": since_days, "jobs": len(rows), "groups": out}
+
+
+def format_report(rep: dict) -> str:
+    by = rep["by"]
+    f = lambda v, spec="%.2f": "-" if v is None else spec % v   # noqa: E731
+    lines = [f"job record: {rep['jobs']} jobs" + (f", last {rep['since_days']:g} days" if rep["since_days"] is not None else "") + f", by {by}",
+             f"{'agent':<12}{by:<30}{'n':>5}{'lab':>5}{'succ':>6}{'part':>6}{'fail':>6}{'$med':>8}{'$/succ':>8}{'turns':>6}{'git n':>6}{'kept':>6}{'bad':>4}"]
+    for g in rep["groups"]:
+        lines.append(f"{g['agent'][:11]:<12}{str(g[by])[:29]:<30}{g['n']:>5}{g['labelled']:>5}{f(g['success']):>6}{f(g['partial']):>6}{f(g['fail']):>6}"
+                     f"{f(g['cost_median']):>8}{f(g['cost_per_success']):>8}{f(g['turns_median'], '%.0f'):>6}{g['git_n']:>6}{f(g['git_kept']):>6}{g['git_bad']:>4}")
+    lines.append("succ/part/fail: share of the labelled jobs (judge model). git: commits of the job in the main branch; "
+                 "bad = reverted or fixed later (no model). A group below 30 jobs is not evidence.")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="apex-router job-record", description="One record for each pi sub-agent job (no text).")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    b = sub.add_parser("build", help="join the sources and write labels/job_record.jsonl")
+    b.add_argument("--json", action="store_true")
+    r = sub.add_parser("report", help="outcome by a spawn field")
+    r.add_argument("--by", default="route_arm", choices=BY)
+    r.add_argument("--since", type=float, default=None, metavar="DAYS")
+    r.add_argument("--json", action="store_true")
+    a = ap.parse_args(argv)
+    if a.cmd == "build":
+        res = build()
+        print(json.dumps(res) if a.json else f"job record: {res['jobs']} jobs ({res['with_label']} with an outcome label, {res['with_git']} with a git outcome) -> {res['path']}")
+        return 0
+    rep = report(a.by, a.since)
+    print(json.dumps(rep) if a.json else format_report(rep))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

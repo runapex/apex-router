@@ -142,6 +142,10 @@ def main(argv=None) -> int:
         # Routing and band-alert data from this machine (no text). Own subcommands.
         from .agent_runs import main as _agent_runs
         return _agent_runs(raw[1:])
+    if raw[:1] == ["job-record"]:
+        # One record for each pi sub-agent job (spawn decision, run, outcome label, git outcome; no text).
+        from .job_record import main as _job_record
+        return _job_record(raw[1:])
     if raw[:1] == ["preflight"]:
         # Pre-analysis before a build: earlier fault types, jobs and review rounds for the files. Read only.
         from .preflight import main as _preflight
@@ -355,6 +359,8 @@ def main(argv=None) -> int:
                                   "`agents resolve <id> [<key>|--all|--undo]`", add_help=False)
     sub.add_parser("preflight", help="pre-analysis before a build: earlier fault types, jobs, review rounds "
                                      "and tests to write first for the given files (read only)", add_help=False)
+    sub.add_parser("job-record", help="one record for each pi sub-agent job (spawn arm, run, outcome label, git outcome), "
+                                      "no text; `job-record build|report [--by FIELD] [--since DAYS] [--json]`", add_help=False)
     sub.add_parser("review-gate", help="advisory review gate (ACCEPT/HOLD) + review-loop records, no text; "
                                        "`review-gate record|tests|regress|post-go|check|report`", add_help=False)
     sub.add_parser("telemetry-reservoir", help="stratified sample of proxy telemetry kept before "
