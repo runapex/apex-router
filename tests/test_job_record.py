@@ -133,6 +133,9 @@ def test_git_outcome_fails_closed(jr, repo, tmp_path):
     assert jr.git_outcome({"git_head_start": head, "git_head_end": "--upload-pack=x", "cwd": str(repo)}) is None
     assert jr.git_outcome({"git_head_start": head, "git_head_end": head, "cwd": str(tmp_path / "gone")}) is None
     assert jr.git_outcome({"git_head_start": head, "git_head_end": "0" * 40, "cwd": str(repo)}) is None   # unknown commit
+    # the worktree folder is gone: the common git dir still gives the class
+    assert jr.git_outcome({"git_head_start": head, "git_head_end": head, "cwd": str(tmp_path / "gone"), "git_dir": str(repo / ".git")})["class"] == "no_commit"
+    assert jr.git_outcome({"git_head_start": head, "git_head_end": head, "cwd": str(tmp_path / "gone"), "git_dir": "relative/.git"}) is None
     plain = tmp_path / "plain"
     plain.mkdir()
     assert jr.git_outcome({"git_head_start": head, "git_head_end": head, "cwd": str(plain)}) is None      # not a repo

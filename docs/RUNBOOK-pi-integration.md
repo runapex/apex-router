@@ -478,3 +478,26 @@ should show the frontier turns that went through the proxy.
   (this extension).
 - apex-router owns **measurement and routing underneath** a stable API surface —
   so you can change routing policy without touching pi config.
+
+## Local brief classifier (shadow mode)
+
+`agent_spawn` gets three classes for each pi job from a local model and writes them to `meta.json`:
+`pred_xclass` (X0 or X2), `pred_test_oracle` (yes or no) and `pred_task_type`. The classes change no model,
+no thinking and no gate. They are data for a later decision.
+
+| Item | Value |
+|---|---|
+| Code | `integrations/pi/lib/routeclassifier.ts` |
+| Weights | `~/.apex-router/route_classifier/model.json` (no brief text; mode 0600) |
+| Embedding | `nomic-embed-text` from the local Ollama, `http://127.0.0.1:11434/api/embeddings` |
+| Time limit | 400 ms (`APEX_CLASSIFIER_TIMEOUT_MS`); measured 22 to 70 ms with a warm model |
+| Measured accuracy | xclass 0.89, test oracle 0.94, task type 0.77 (5 folds grouped by folder, 300 labelled briefs) |
+| Off | `APEX_CLASSIFIER=0` |
+
+1. Train the weights again: `.venv/bin/python scripts/train_route_classifier.py`.
+2. Show one result: `.venv/bin/python scripts/train_route_classifier.py --predict "<text>" --agent worker`.
+3. Compare the classes with the outcome labels: `apex-router job-record build`, then
+   `apex-router job-record report --by pred_test_oracle`.
+
+The brief goes only to a loopback URL. A URL that is not loopback gives no call. With no model file, with
+Ollama stopped, or after the time limit, the job gets no `pred_*` fields and starts as usual.

@@ -27,12 +27,13 @@ import { briefAdvice, briefSize, type BriefSize } from "./lib/briefsize.ts";
 import { InboxOverlay, InboxStore, makeCliRunner, overlayOptionsFor, REFRESH_MS, startPoller, TOGGLE_KEY, widgetLine, widgetText, type TuiFns } from "./lib/inbox.ts";
 import { DEFAULT_ROUTE_TABLE, legacyRoute, pickRouteArm, pickThinkArm, routeNote, thinkNote, type RouteInput, type RouteResult, type RouteTable, type ThinkResult } from "./lib/routearm.ts";
 import { loadRouteTable } from "./lib/routetable.ts";
+import { predictBrief, type Prediction } from "./lib/routeclassifier.ts";
 import { briefText, rulesText, steEnabled } from "./lib/ste.ts";
 
 const MAX_WAIT_S = 600;
 // C1b: pi loads an extension once per session. Hash the code at load; agent_spawn warns when the files changed.
 const HERE = dirname(fileURLToPath(import.meta.url));
-const CODE_FILES = [join(HERE, "apex-agents.ts"), join(HERE, "lib", "agents.ts"), join(HERE, "lib", "routearm.ts"), join(HERE, "lib", "briefsize.ts"), join(HERE, "lib", "routetable.ts")];
+const CODE_FILES = [join(HERE, "apex-agents.ts"), join(HERE, "lib", "agents.ts"), join(HERE, "lib", "routearm.ts"), join(HERE, "lib", "briefsize.ts"), join(HERE, "lib", "routetable.ts"), join(HERE, "lib", "routeclassifier.ts")];
 const LOAD_HASH = codeHash(CODE_FILES);
 // A bad depth value (junk, NaN, negative, fraction) counts as "at the ceiling": it can never spawn.
 const depth = () => {
@@ -234,6 +235,14 @@ export default function (pi: ExtensionAPI) {
 			} catch {
 				brief = undefined;
 			}
+			// Local brief classifier (lib/routeclassifier.ts), SHADOW MODE: recorded in meta.json, used by no decision.
+			// Loopback only, 400 ms limit. A failure gives no fields and never stops the spawn.
+			let pred: Prediction | null = null;
+			try {
+				if (kind === "pi") pred = await predictBrief(def.name, p.task);
+			} catch {
+				pred = null;
+			}
 			const m = manager().spawn({
 				task: kind === "xval" ? withPolicy(withEvidence(p.task), xclass) : p.task, agent: def.name, kind, cwd,
 				gate_override: gate.override,
@@ -242,6 +251,7 @@ export default function (pi: ExtensionAPI) {
 				model: route.model, provider: route.provider, thinking: think.thinking, think_arm: think.arm,
 				route_arm: route.arm, route_eligible: route.eligible, parent_model: ctx.model?.id,
 				...(brief ? { brief_steps: brief.steps, brief_chars: brief.chars } : {}),
+				...(pred ?? {}),
 				maxDepth: def.kind === "xval" ? undefined : def.max_depth,
 				tools: def.tools, systemPrompt: def.kind === "xval" ? undefined : systemPrompt(def),
 				timeout_s: p.timeout_s, idle_s: p.idle_s, max_cost: budget.maxCost,

@@ -19,7 +19,8 @@ Privacy: a row holds ids, enums, counts and numbers. No brief, answer, path, com
 The folder of a job is stored as a short hash (``cwd_key``), for grouping only.
 
 Usage:  apex-router job-record build  [--json]
-        apex-router job-record report [--by route_arm|think_arm|model|agent|xclass|end|git] [--since DAYS] [--json]
+        apex-router job-record report [--by route_arm|think_arm|model|agent|xclass|end|git|pred_test_oracle|pred_xclass]
+                                       [--since DAYS] [--json]
 """
 from __future__ import annotations
 
@@ -51,11 +52,11 @@ FIX_RE = re.compile(r"^\s*(?:fix|bugfix|hotfix|revert)\b|\bregression\b|^\s*Reve
 REVERTS_RE = re.compile(r"This reverts commit ([0-9a-f]{7,40})")
 SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
 GIT_CLASSES = ("no_commit", "not_merged", "reverted", "fixed_later", "kept")
-BY = ("route_arm", "think_arm", "model", "agent", "xclass", "end", "git")
+BY = ("route_arm", "think_arm", "model", "agent", "xclass", "end", "git", "pred_test_oracle", "pred_xclass")
 
 # meta.json fields copied as they are (enums, numbers and ids only)
 META_FIELDS = ("route_arm", "route_eligible", "think_arm", "parent_model", "brief_steps", "brief_chars",
-               "resumes", "resume_cause", "handoff_of", "handoff_n")
+               "resumes", "resume_cause", "no_resume", "pred_xclass", "pred_test_oracle", "pred_task_type")
 
 
 def _read_jsonl(path: Path) -> list[dict]:
@@ -144,7 +145,8 @@ def git_outcome(meta: dict, now: float | None = None) -> dict | None:
     start, end = str(meta.get("git_head_start") or ""), str(meta.get("git_head_end") or "")
     if not SHA_RE.match(start) or not SHA_RE.match(end):
         return None
-    root = next((r for r in (meta.get("git_root"), meta.get("cwd")) if isinstance(r, str) and os.path.isdir(r)), None)
+    # cwd first; git_dir (the common git dir of the repo) when the worktree folder is gone
+    root = next((r for r in (meta.get("cwd"), meta.get("git_dir")) if isinstance(r, str) and os.path.isabs(r) and os.path.isdir(r)), None)
     if root is None or _git(root, "rev-parse", "-q", "--verify", f"{end}^{{commit}}")[0] != 0:
         return None
     now = time.time() if now is None else now

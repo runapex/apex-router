@@ -1,0 +1,154 @@
+/**
+ * routeclassifier — a local class for a sub-agent brief before the spawn: task class (xclass), test oracle, task type.
+ *
+ * SHADOW MODE: agent_spawn writes the result to meta.json (pred_xclass, pred_test_oracle, pred_task_type). It
+ * changes no model, no thinking and no gate. The job record then compares the classes with the outcome labels.
+ *
+ * Method (scripts/train_route_classifier.py): text = "role: <agent>\n" + the first 2,000 characters of the brief;
+ * e = the nomic-embed-text embedding of "classification: " + text from the local Ollama; for each head the
+ * class with the highest score of W·e + b. Measured (5 folds grouped by folder, reference "sonnet and gpt
+ * agree"): xclass 0.89, test oracle 0.94, task type 0.77; 46 ms for one brief with a warm model.
+ *
+ * Privacy: the brief goes only to a loopback URL. Any other URL gives no call. Time limit: 400 ms; the first
+ * call after the model was unloaded is slower and gives no result (the request goes on and loads the model).
+ * Never throws: each failure gives null. Off: APEX_CLASSIFIER=0.
+ */
+import { readFileSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
+export const CLASSIFIER_VERSION = 1;
+export const DEFAULT_EMBED_URL = "http://127.0.0.1:11434/api/embeddings";
+export const DEFAULT_TIMEOUT_MS = 400;
+export const MAX_MODEL_BYTES = 4 * 1024 * 1024;
+export const MAX_REPLY_BYTES = 256 * 1024;
+const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]"]);
+
+export type Head = { classes: string[]; W: number[][]; b: number[] };
+export type Classifier = { version: number; embedding_model: string; prompt_prefix: string; text_max_chars: number; dim: number; heads: Record<string, Head> };
+export type Prediction = { pred_xclass?: string; pred_test_oracle?: string; pred_task_type?: string };
+export type FetchLike = (url: string, init: { method: string; headers: Record<string, string>; body: string; redirect: "error" }) => Promise<{ ok: boolean; text: () => Promise<string> }>;
+
+export const modelPath = (env: Record<string, string | undefined> = process.env): string =>
+	env.APEX_CLASSIFIER_MODEL || join(homedir(), ".apex-router", "route_classifier", "model.json");
+
+const finite = (x: unknown): x is number => typeof x === "number" && Number.isFinite(x);
+
+/** Check the model file content. A bad file gives null (no class is better than a wrong class). */
+export function parseClassifier(raw: unknown): Classifier | null {
+	try {
+		if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
+		const m = raw as Record<string, unknown>;
+		const dim = m.dim;
+		if (m.version !== CLASSIFIER_VERSION || !Number.isInteger(dim) || (dim as number) < 1 || (dim as number) > 8192) return null;
+		if (typeof m.embedding_model !== "string" || !/^[\w.:\/-]{1,80}$/.test(m.embedding_model)) return null;
+		if (typeof m.prompt_prefix !== "string" || m.prompt_prefix.length > 80) return null;
+		const max = m.text_max_chars;
+		if (!Number.isInteger(max) || (max as number) < 1 || (max as number) > 20_000) return null;
+		if (m.heads === null || typeof m.heads !== "object" || Array.isArray(m.heads)) return null;
+		const heads: Record<string, Head> = {};
+		for (const [name, h0] of Object.entries(m.heads as Record<string, unknown>)) {
+			const h = h0 as { classes?: unknown; W?: unknown; b?: unknown };
+			if (!h || !Array.isArray(h.classes) || !Array.isArray(h.W) || !Array.isArray(h.b)) return null;
+			const k = h.classes.length;
+			if (k < 2 || k > 32 || h.W.length !== k || h.b.length !== k) return null;
+			if (!h.classes.every(c => typeof c === "string" && /^[\w.-]{1,32}$/.test(c))) return null;
+			if (!h.b.every(finite)) return null;
+			for (const row of h.W) if (!Array.isArray(row) || row.length !== dim || !row.every(finite)) return null;
+			heads[name] = { classes: h.classes as string[], W: h.W as number[][], b: h.b as number[] };
+		}
+		if (Object.keys(heads).length === 0) return null;
+		return { version: CLASSIFIER_VERSION, embedding_model: m.embedding_model, prompt_prefix: m.prompt_prefix, text_max_chars: max as number, dim: dim as number, heads };
+	} catch {
+		return null;
+	}
+}
+
+let cache: { path: string; mtimeMs: number; size: number; model: Classifier | null } | undefined;
+/** The model from the file, cached by path, mtime and size. Null when the file is absent, too large or bad. */
+export function loadClassifier(path: string = modelPath()): Classifier | null {
+	try {
+		const st = statSync(path);
+		if (cache && cache.path === path && cache.mtimeMs === st.mtimeMs && cache.size === st.size) return cache.model;
+		const model = st.size > MAX_MODEL_BYTES ? null : parseClassifier(JSON.parse(readFileSync(path, "utf8")));
+		cache = { path, mtimeMs: st.mtimeMs, size: st.size, model };
+		return model;
+	} catch {
+		return null;
+	}
+}
+
+/** The same text rule as scripts/train_route_classifier.py make_text. */
+export const classifierText = (agent: string, task: string, maxChars: number): string => `role: ${agent}\n` + String(task).slice(0, maxChars);
+
+/** The class with the highest score for each head. A wrong embedding size gives null. */
+export function classify(model: Classifier, embedding: unknown): Record<string, string> | null {
+	if (!Array.isArray(embedding) || embedding.length !== model.dim || !embedding.every(finite)) return null;
+	const out: Record<string, string> = {};
+	for (const [name, h] of Object.entries(model.heads)) {
+		let best = 0;
+		let bestScore = Number.NEGATIVE_INFINITY;
+		for (let k = 0; k < h.classes.length; k++) {
+			const w = h.W[k]!;
+			let s = h.b[k]!;
+			for (let i = 0; i < w.length; i++) s += w[i]! * (embedding[i] as number);
+			if (s > bestScore) {
+				bestScore = s;
+				best = k;
+			}
+		}
+		out[name] = h.classes[best]!;
+	}
+	return out;
+}
+
+/** True only for http://127.0.0.1, http://localhost or http://[::1] with no user info. */
+export function isLoopbackUrl(url: string): boolean {
+	try {
+		const u = new URL(url);
+		return u.protocol === "http:" && LOOPBACK.has(u.hostname) && u.username === "" && u.password === "";
+	} catch {
+		return false;
+	}
+}
+
+export type PredictDeps = { env?: Record<string, string | undefined>; fetch?: FetchLike; load?: () => Classifier | null; timeoutMs?: number };
+
+/** Classes for one brief, or null (off, no model file, not a loopback URL, time limit, bad reply). Never throws. */
+export async function predictBrief(agent: string, task: string, deps: PredictDeps = {}): Promise<Prediction | null> {
+	try {
+		const env = deps.env ?? process.env;
+		if (env.APEX_CLASSIFIER === "0") return null;
+		const url = env.APEX_CLASSIFIER_URL || DEFAULT_EMBED_URL;
+		if (!isLoopbackUrl(url)) return null;
+		const model = (deps.load ?? (() => loadClassifier(modelPath(env))))();
+		if (!model) return null;
+		const f = deps.fetch ?? (globalThis.fetch as unknown as FetchLike);
+		if (typeof f !== "function") return null;
+		const ms0 = Number(env.APEX_CLASSIFIER_TIMEOUT_MS);
+		const ms = deps.timeoutMs ?? (Number.isFinite(ms0) && ms0 >= 1 && ms0 <= 10_000 ? ms0 : DEFAULT_TIMEOUT_MS);
+		const body = JSON.stringify({ model: model.embedding_model, prompt: model.prompt_prefix + classifierText(agent, task, model.text_max_chars) });
+		const call = (async () => {
+			const r = await f(url, { method: "POST", headers: { "content-type": "application/json" }, body, redirect: "error" });
+			if (!r.ok) return null;
+			const text = await r.text();
+			if (text.length > MAX_REPLY_BYTES) return null;
+			return classify(model, (JSON.parse(text) as { embedding?: unknown }).embedding);
+		})();
+		call.catch(() => {}); // a late failure after the time limit must not be unhandled
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const limit = new Promise<null>(resolve => {
+			timer = setTimeout(() => resolve(null), ms);
+		});
+		// The request is not aborted at the limit: a cold Ollama then still loads the model for the next spawn.
+		const got = await Promise.race([call, limit]).finally(() => timer && clearTimeout(timer));
+		if (!got) return null;
+		return {
+			...(got.xclass ? { pred_xclass: got.xclass } : {}),
+			...(got.has_test_oracle ? { pred_test_oracle: got.has_test_oracle } : {}),
+			...(got.task_type ? { pred_task_type: got.task_type } : {}),
+		};
+	} catch {
+		return null;
+	}
+}

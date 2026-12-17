@@ -58,6 +58,10 @@ export type Spec = {
 	brief_chars?: number;
 	/** Thinking arm of the A/B test (lib/routearm.ts pickThinkArm). */
 	think_arm?: string;
+	/** Local brief classifier, shadow mode (lib/routeclassifier.ts): recorded, used by no decision. */
+	pred_xclass?: string;
+	pred_test_oracle?: string;
+	pred_task_type?: string;
 };
 
 export type Usage = { turns: number; input: number; output: number; cost: number };
@@ -152,6 +156,10 @@ export type Meta = {
 	brief_chars?: number;
 	/** Thinking arm of the A/B test (lib/routearm.ts pickThinkArm). */
 	think_arm?: string;
+	/** Local brief classifier, shadow mode (lib/routeclassifier.ts): recorded, used by no decision. */
+	pred_xclass?: string;
+	pred_test_oracle?: string;
+	pred_task_type?: string;
 };
 
 /** G1: time limit of each git call for the git_* fields. */
@@ -623,6 +631,9 @@ export class JobManager {
 			...(spec.brief_steps !== undefined ? { brief_steps: spec.brief_steps } : {}),
 			...(spec.brief_chars !== undefined ? { brief_chars: spec.brief_chars } : {}),
 			...(spec.think_arm !== undefined ? { think_arm: spec.think_arm } : {}),
+			...(spec.pred_xclass !== undefined ? { pred_xclass: spec.pred_xclass } : {}),
+			...(spec.pred_test_oracle !== undefined ? { pred_test_oracle: spec.pred_test_oracle } : {}),
+			...(spec.pred_task_type !== undefined ? { pred_task_type: spec.pred_task_type } : {}),
 		};
 		m.argv = this.o.argv(spec, m, dir);
 		if (m.kind === "pi") m.resume = `cd ${JSON.stringify(m.cwd)} && pi --session-id ${m.session_id}`;
