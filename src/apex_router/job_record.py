@@ -61,13 +61,19 @@ ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:\-]{0,63}(?:/[A-Za-z0-9][A-Za-z0-9
 OUTCOME_VALUES = ("success", "partial", "fail")
 
 
+FILE_NAME_RE = re.compile(r"\.[A-Za-z]{1,5}\Z")      # customer.txt, notes.md: a file name, not an id (gpt-6.1-sol passes)
+
+
 def _token(v, pattern: re.Pattern = TOKEN_RE):
-    """v when it is an enum word, an id, a number or a bool; else None."""
+    """v when it is an enum word, an id, a number or a bool; else None. The full string must match (a newline at
+    the end does not pass), and no part of it may have the form of a file name (xval 9l50)."""
     if isinstance(v, bool) or v is None:
         return v
     if isinstance(v, (int, float)):
         return v
-    return v if isinstance(v, str) and pattern.match(v) else None
+    if not isinstance(v, str) or not pattern.fullmatch(v):
+        return None
+    return None if any(FILE_NAME_RE.search(part) for part in v.split("/")) else v
 
 
 # meta.json fields copied when they pass _token (enums, numbers and ids only)

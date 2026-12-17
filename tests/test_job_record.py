@@ -219,3 +219,19 @@ def test_text_in_a_meta_field_or_a_label_field_never_reaches_a_row(jr):
     assert (b["outcome"], b["evidence"], b["labeler"], b["conf"]) == ("partial", "self_claim", "it-entra-claude-haiku-5-5/guide-v1", 0.7)
     for k in ("model", "thinking", "turns", "tool_calls", "cost_usd", "verdict"):
         assert b[k] is None, k
+
+
+@pytest.mark.parametrize("v,keep", [
+    ("timed_out(idle)", True), ("it-entra-gpt-6.1-sol", True), ("qwen3.8:27b-mlx", True), ("worker-sonnet-test", True), ("X2", True), ("killed(cost)", True),
+    ("done\n", False), ("customer.txt", False), ("notes.md", False), ("a b", False), ("/srv/x", False), ("private/secret", False), ("", False), ("x" * 65, False),
+])
+def test_token_form(jr, v, keep):
+    assert jr._token(v) == (v if keep else None)
+
+
+@pytest.mark.parametrize("v,keep", [
+    ("it-entra-claude-haiku-5-5/guide-v1", True), ("foundry/it-entra-claude-fable-5-2", True), ("it-entra-gpt-6.1-sol", True),
+    ("private/secret.txt", False), ("customer.txt", False), ("report.md/x", False), ("a/b/c", False), ("/abs/path", False), ("model\n", False), ("a b/c", False),
+])
+def test_id_form(jr, v, keep):
+    assert jr._token(v, jr.ID_RE) == (v if keep else None)
