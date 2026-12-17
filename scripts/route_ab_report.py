@@ -4,7 +4,8 @@
 Reads meta.json of the pi jobs (route_arm, route_eligible, parent_model) and the token usage of each job's
 session file. Cost is in list-price units computed from tokens (not the pi `usage.cost`), so arms on
 different models compare on one scale. Pairs: scout-sonnet vs scout-inherit, worker-opus vs worker-inherit,
-reviewer-opus vs reviewer-inherit, worker-sonnet-test vs the eligible workers on the other arms.
+reviewer-opus vs reviewer-inherit, worker-sonnet-test vs the eligible workers on the other arms, and the thinking
+arm think-medium vs think-keep (meta.json think_arm; independent of the route arm).
 
 Usage: python3 scripts/route_ab_report.py [--json] [--since YYYY-MM-DD]
 """
@@ -96,7 +97,7 @@ def load(since: float) -> list[dict]:
             if tok and p:
                 cost = (tok["input"] * p[0] + tok["read"] * p[1] + tok["write"] * p[2] + tok["output"] * p[3]) / 1e6
             rows.append({
-                "arm": arm, "eligible": bool(m.get("route_eligible")), "agent": m.get("agent"), "model": model,
+                "arm": arm, "think_arm": m.get("think_arm"), "eligible": bool(m.get("route_eligible")), "agent": m.get("agent"), "model": model,
                 "done": m.get("state") == "done", "capped": bool(m.get("capped")),
                 "clean": m.get("state") == "done" and not m.get("capped"),
                 "turns": (m.get("usage") or {}).get("turns", 0), "cost": cost,
@@ -131,6 +132,12 @@ def main() -> int:
     pairs = [(x, y, arms.get(x, []), arms.get(y, [])) for x, y in PAIRS]
     elig_other = [r for r in rows if r["eligible"] and r["agent"] == "worker" and r["arm"] != "worker-sonnet-test" and r["arm"] not in ("explicit", "off", "error")]
     pairs.append(("worker-sonnet-test", "eligible workers, other arms", arms.get("worker-sonnet-test", []), elig_other))
+    think: dict[str, list[dict]] = {}
+    for r in rows:
+        if r["think_arm"]:
+            think.setdefault(r["think_arm"], []).append(r)
+    out["think_arms"] = {k: summary(v) for k, v in sorted(think.items())}
+    pairs.append(("think-medium", "think-keep", think.get("think-medium", []), think.get("think-keep", [])))
     for x, y, rx, ry in pairs:
         sx, sy = summary(rx), summary(ry)
         verdict = "INCONCLUSIVE (needs 30 jobs in each arm)"
@@ -152,6 +159,8 @@ def main() -> int:
         ci = f"[{s['clean_ci'][0]:.2f},{s['clean_ci'][1]:.2f}]"
         print(f"{k:24s} {s['n']:4d} {s['clean_rate'] if s['clean_rate'] is not None else 0:6.2f} {ci:>14s} {s['capped']:6d} {s['not_done']:7d} "
               f"{s['turns_median'] or 0:6.0f} {s['cost_median'] if s['cost_median'] is not None else float('nan'):9.3f} {s['cost_sum'] if s['cost_sum'] is not None else float('nan'):9.2f}")
+    for k, s in out["think_arms"].items():
+        print(f"think arm {k}: n={s['n']} clean={s['clean_rate']} ci={s['clean_ci']} cost med={s['cost_median']} cost sum={s['cost_sum']}")
     for p in out["pairs"]:
         print(f"{p['a']} (n={p['a_stats']['n']}) vs {p['b']} (n={p['b_stats']['n']}): {p['verdict']}")
     return 0
