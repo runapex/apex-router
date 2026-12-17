@@ -697,6 +697,7 @@ test("spawn(): meta.json records route_arm, route_eligible and parent_model (rou
 
 // ---- G1: git_branch, git_head_start, git_head_end of a pi job ------------------------------------------------------
 import { GIT_META_TIMEOUT_MS, gitPlace, runGit } from "../lib/agents.ts";
+import { realpathSync } from "node:fs";
 
 function gitRepo(): { dir: string; head: string } {
 	const dir = mkdtempSync(join(tmpdir(), "apexgit-"));
@@ -769,6 +770,21 @@ test("gitPlace: detached HEAD has no branch; bad output or a throw gives {}", ()
 	assert.deepEqual(gitPlace("/x", () => `${h}\nHEAD\n`), { head: h });
 	assert.deepEqual(gitPlace("/x", () => "fatal: x\n"), {});
 	assert.deepEqual(gitPlace("/x", () => { throw new Error("timeout"); }), {});
+	assert.deepEqual(gitPlace("/x", () => `${h}\nmain\n/r/.git\n`), { head: h, branch: "main", dir: "/r/.git" });
+	assert.deepEqual(gitPlace("/x", () => `${h}\nmain\n.git\n`), { head: h, branch: "main" }, "a relative dir is not stored");
+});
+
+test("G1: git_dir is the common git dir, also for a job in a worktree", async () => {
+	const { dir } = gitRepo();
+	const wt = join(mkdtempSync(join(tmpdir(), "apexwt-")), "w");
+	execFileSync("git", ["-C", dir, "worktree", "add", "-q", "-b", "apexjob/t1", wt, "HEAD"], { stdio: "pipe" });
+	const { m, root } = mgr();
+	const j = m.spawn({ task: "mode:normal", cwd: wt });
+	await m.wait([j.id], 10_000);
+	m.stop();
+	const disk = JSON.parse(readFileSync(join(root, j.id, "meta.json"), "utf8")) as Meta;
+	assert.equal(disk.git_branch, "apexjob/t1");
+	assert.equal(realpathSync(disk.git_dir!), realpathSync(join(dir, ".git")));
 });
 
 test("spawn(): meta.json records brief_steps, brief_chars and think_arm; absent when not given", async () => {

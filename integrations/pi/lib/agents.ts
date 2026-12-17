@@ -145,6 +145,8 @@ export type Meta = {
 	git_branch?: string;
 	git_head_start?: string;
 	git_head_end?: string;
+	/** G1: the common git dir of the repo (absolute). A worktree folder can go away; the commits stay here. */
+	git_dir?: string;
 	/** Brief size (lib/briefsize.ts): numbered steps and characters of the task (pi jobs). */
 	brief_steps?: number;
 	brief_chars?: number;
@@ -155,11 +157,11 @@ export type Meta = {
 /** G1: time limit of each git call for the git_* fields. */
 export const GIT_META_TIMEOUT_MS = 1500;
 /** Branch and HEAD of cwd with ONE git call. Never throws: a failure gives {} (the job goes on). */
-export function gitPlace(cwd: string, git: GitRun, timeoutMs = GIT_META_TIMEOUT_MS): { branch?: string; head?: string } {
+export function gitPlace(cwd: string, git: GitRun, timeoutMs = GIT_META_TIMEOUT_MS): { branch?: string; head?: string; dir?: string } {
 	try {
-		const [head, ref] = git(["-C", cwd, "rev-parse", "HEAD", "--abbrev-ref", "HEAD"], timeoutMs).split("\n").map(s => s.trim());
+		const [head, ref, dir] = git(["-C", cwd, "rev-parse", "HEAD", "--abbrev-ref", "HEAD", "--path-format=absolute", "--git-common-dir"], timeoutMs).split("\n").map(s => s.trim());
 		if (!head || !/^[0-9a-f]{40,64}$/.test(head)) return {};
-		return { head, ...(ref && ref !== "HEAD" ? { branch: ref } : {}) };
+		return { head, ...(ref && ref !== "HEAD" ? { branch: ref } : {}), ...(dir && dir.startsWith("/") && dir.length <= 1024 ? { dir } : {}) };
 	} catch {
 		return {};
 	}
@@ -660,7 +662,7 @@ export class JobManager {
 		let m = m0;
 		if (m.kind === "pi" && m.first_started === undefined && m.git_head_start === undefined) {
 			const g = gitPlace(m.cwd, this.o.git);
-			m = { ...m, ...(g.branch ? { git_branch: g.branch } : {}), ...(g.head ? { git_head_start: g.head } : {}) };
+			m = { ...m, ...(g.branch ? { git_branch: g.branch } : {}), ...(g.head ? { git_head_start: g.head } : {}), ...(g.dir ? { git_dir: g.dir } : {}) };
 		}
 		const out = openSync(join(dir, "events.jsonl"), "a");
 		const err = openSync(join(dir, "stderr.log"), "a");
