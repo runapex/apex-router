@@ -309,7 +309,7 @@ Hang guard rules:
 1. A bash call with no timeout gets 600 s (`APEX_PI_BASH_TIMEOUT`).
 2. `codex exec`, `apex-router xval`, `claude -p` and `pi -p` get `< /dev/null` if they have no stdin.
 3. `ssh` and `scp` get `-o BatchMode=yes -o ConnectTimeout=15`.
-4. The guard blocks `sleep N` (N > 120) while a sub-agent job runs. Use `agent_wait`.
+4. The guard blocks `sleep N` (N > 120) while a sub-agent job runs. Use `agent_wait` for a job and `wait_until` for a build, a deploy or a box.
 
 The guard changes the command text only when it understands the full command (quotes balance, no heredoc).
 A replay over 14,659 old bash calls changed 43 commands. `bash -n` accepts all 43.
@@ -328,6 +328,46 @@ Sub-agents:
 8. Agents: `scout`, `worker`, `reviewer`, `xval` (Codex review). Add more in `~/.pi/agent/agents/*.md`.
 
 After an install or an update, run `/reload` in each open pi session.
+
+### wait_until
+
+The extension `apex-wait.ts` adds the tool `wait_until`. The tool waits for a condition with no model calls.
+A sleep loop in bash costs one model call for each poll. On 818 worker jobs, wait and poll briefs were 35 % of the cost.
+
+Use:
+
+1. Write a shell check that exits 0 when the condition is true. Example: `curl -fsS http://box:8443/health`.
+2. Optional: set `pattern` to a regular expression. The output (stdout and stderr) must also match it.
+3. Call `wait_until` with `command`, and optional `pattern`, `interval_s`, `timeout_s`, `check_timeout_s`.
+4. Read the result: the state (`met`, `timeout`, `aborted`), the number of checks, the time, and the last 2,000 characters of the last output.
+5. Use `agent_wait` for a sub-agent job. Do not use `wait_until` for it.
+
+Limits:
+
+| Parameter | Default | Range | Note |
+|---|---|---|---|
+| `interval_s` | 30 | 10 to 600 | Time between the end of one check and the start of the next check. |
+| `timeout_s` | 1800 | 10 to 3300 | Time limit for the full wait. 3300 s (55 minutes) keeps the 1-hour prompt cache. |
+| `check_timeout_s` | 60 | 1 to 600 | Time limit for one check. The last check gets at least 10 s, so a wait can pass `timeout_s` by up to 10 s. |
+
+A value out of range is set to the nearest limit, and the result shows a note. A wrong type, an empty command or a bad regular expression stops the call with an error.
+
+Behaviour:
+
+1. One check runs at a time. The check runs as `bash -c` in the session folder, in its own process group, with stdin closed.
+2. On a check time-out or an abort (Esc), the tool sends SIGTERM to the process group, and SIGKILL after 2 s.
+3. A check that times out counts as "not met". The wait continues.
+4. After each check, and every 60 s during a long check, the tool sends a progress update.
+5. In `pi --mode json` each update is a `tool_execution_update` line in `events.jsonl`. A parent job does not count the wait as idle.
+
+CAUTION: A process that leaves the process group (`setsid`, a daemon) stays alive after a time-out or an abort. Stop it in the check command.
+
+Add the extension:
+
+1. Open `~/.pi/agent/settings.json`.
+2. Add `"../../dev/apex-router/integrations/pi/apex-wait.ts"` to the `packages` list, after `apex-agents.ts`.
+3. Run `/reload` in each open pi session, or start pi again.
+4. To test it once without a change of the settings, run `pi -e ./integrations/pi/apex-wait.ts`.
 
 ### Route arms (A/B)
 
