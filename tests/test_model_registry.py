@@ -190,5 +190,26 @@ class TestModelRegistry(unittest.TestCase):
         self.assertEqual(result["explain"], "claude-opus-5-5")
 
 
+    def test_route_arms_defaults_are_valid(self):
+        ra = model_registry.DEFAULTS["route_arms"]
+        self.assertEqual(set(ra), {"model_sonnet", "model_opus", "model_fable", "scout_sonnet",
+                                   "worker_sonnet_test", "heavy_opus", "worker_think_medium"})
+        for k in ("scout_sonnet", "worker_sonnet_test", "heavy_opus", "worker_think_medium"):
+            self.assertIsInstance(ra[k], float, k)
+            self.assertTrue(0.0 <= ra[k] <= 1.0, k)
+        # the model ids are the tier ids with the foundry prefix
+        prefix = model_registry.DEFAULTS["provider_id_prefix"]["foundry"]
+        for tier in ("sonnet", "opus", "fable"):
+            self.assertEqual(ra[f"model_{tier}"], prefix + model_registry.DEFAULTS["tiers"][tier])
+
+    def test_route_arms_overlay_merges_per_field(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._write_overlay(Path(tmp), {"route_arms": {"heavy_opus": 0.2}})
+            result = model_registry.load(p)
+        self.assertEqual(result["route_arms"]["heavy_opus"], 0.2)
+        self.assertEqual(result["route_arms"]["scout_sonnet"], 0.5)
+        self.assertEqual(result["route_arms"]["model_opus"], "it-entra-claude-opus-5-5")
+
+
 if __name__ == "__main__":
     unittest.main()

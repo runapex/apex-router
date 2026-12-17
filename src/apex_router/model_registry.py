@@ -127,6 +127,18 @@ DEFAULTS: dict = {
             "deny_regex": [],
         },
     },
+    # pi agent_spawn route A/B (integrations/pi/lib/routearm.ts, read by lib/routetable.ts): the model ids and
+    # the probabilities of the arms. Must stay equal to DEFAULT_ROUTE_TABLE in routearm.ts (a node test checks it).
+    # A bad or missing field in the overlay gets the built-in value in the pi extension.
+    "route_arms": {
+        "model_sonnet": "it-entra-claude-sonnet-5-5",
+        "model_opus": "it-entra-claude-opus-5-5",
+        "model_fable": "it-entra-claude-fable-5-2",
+        "scout_sonnet": 0.5,
+        "worker_sonnet_test": 0.5,
+        "heavy_opus": 0.5,
+        "worker_think_medium": 0.5,
+    },
     # USD per 1M tokens: uncached input, cache-hit input, output. Claude: platform.claude.com
     # pricing, read 2026-10-17. DeepSeek: api-docs pricing at PEAK, read 2026-10-17.
     # Used for offload accounting (spent vs the Claude-equivalent), never for routing.
