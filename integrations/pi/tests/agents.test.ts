@@ -620,3 +620,19 @@ test("spawn(): meta.json records route_arm, route_eligible and parent_model (rou
 	await m.wait([j.id, k.id], 10_000);
 	m.stop();
 });
+
+test("spawn(): meta.json records brief_steps, brief_chars and think_arm; absent when not given", async () => {
+	const { m, root } = mgr();
+	const j = m.spawn({ task: "mode:normal", agent: "worker", brief_steps: 12, brief_chars: 5200, think_arm: "think-medium" });
+	const disk = JSON.parse(readFileSync(join(root, j.id, "meta.json"), "utf8")) as Meta;
+	assert.equal(disk.brief_steps, 12);
+	assert.equal(disk.brief_chars, 5200);
+	assert.equal(disk.think_arm, "think-medium");
+	const k = m.spawn({ task: "mode:normal", brief_steps: 0, brief_chars: 0 });
+	const disk2 = JSON.parse(readFileSync(join(root, k.id, "meta.json"), "utf8")) as Record<string, unknown>;
+	assert.equal(disk2.brief_steps, 0);
+	assert.equal(disk2.brief_chars, 0);
+	assert.ok(!("think_arm" in disk2));
+	await m.wait([j.id, k.id], 10_000);
+	m.stop();
+});
