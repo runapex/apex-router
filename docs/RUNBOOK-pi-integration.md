@@ -95,7 +95,7 @@ rather than `@` because pi reserves `@` for file mentions.)
 >>haiku     grep and summarise these files # Anthropic light tier (no effort knob)
 >>sonnet    explore this subsystem         # Anthropic mid tier (medium effort)
 >>opus      review this implementation     # Anthropic heavy tier (high effort)
->>fable     refute this load-bearing proof # Anthropic reasoning ceiling (max effort)
+>>fable     refute this load-bearing proof # Fable reasoning ceiling (max effort)
 >>gpt-luna  locate the config loader       # GPT-5.6 Luna (Codex)
 >>gpt-terra implement a feature           # GPT-5.6 Terra (Codex)
 >>gpt-sol   audit a concurrency design    # GPT-5.6 Sol (Codex)
@@ -129,6 +129,26 @@ genuinely load-bearing.
 
 The Claude families (and `/learn`) use pi's `foundry` provider: ids are Azure deployment
 names, built as `provider_id_prefix[provider]` + the tier id (`it-entra-claude-sonnet-5-5`).
+Each id must have an entry under `providers.foundry.models` in `~/.pi/agent/models.json`,
+including `it-entra-claude-fable-5-2` (Fable moved from `anthropic` to `foundry` with 5.2).
+
+Fable 5.2 binds each signed thinking block to the conversation prefix. After a compaction the
+prefix changes, and every request fails with `400 Invalid signature in thinking block. The block is
+bound to a different conversation`. pi sends `thinking.block_binding.prefix_mismatch_behavior:
+"drop_block"` only when the model has `compat.supportsMidConvoEffort: true`. The provider header
+`anthropic-beta: context-1m-2025-08-07` replaces all automatic betas, so the model entry must name
+the two betas itself:
+
+```json
+{ "id": "it-entra-claude-fable-5-2", "name": "Claude Fable 5.2 (foundry)", "reasoning": true,
+  "input": ["text", "image"], "contextWindow": 400000, "maxTokens": 128000,
+  "cost": { "input": 10, "output": 50, "cacheRead": 0.25, "cacheWrite": 12.5 },
+  "compat": { "forceAdaptiveThinking": true, "supportsMidConvoEffort": true },
+  "headers": { "anthropic-beta": "context-1m-2025-08-07,mid-conversation-output-config-2026-07-01,thinking-binding-controls-2026-08-01" },
+  "thinkingLevelMap": { "off": null, "xhigh": "xhigh", "max": "max" } }
+```
+
+Opus 5.5 and Sonnet 5.5 do not bind thinking blocks (probe 2026-11-24) and need no change.
 `review` uses a second provider, `foundry-gpt`, for Azure GPT through the proxy's
 `/gpt5/openai` path. Add it to `~/.pi/agent/models.json`:
 

@@ -42,7 +42,7 @@ DEFAULTS: dict = {
         # Fable is deliberately separate from the standard heavy/Opus tier: it is the
         # expensive ceiling for the hardest pure-reasoning checks, not the routine
         # coding or cross-validation default.
-        "fable": "claude-fable-5-1",
+        "fable": "claude-fable-5-2",
     },
     # Per-provider prefix for TIER-resolved pi family ids. pi's `foundry` provider names Azure
     # deployments `it-entra-<claude id>`, while `tiers` stays the plain Claude id the
@@ -63,11 +63,11 @@ DEFAULTS: dict = {
         # Named Anthropic families mirror model-routing's tiers. `opus` is the routine
         # heavy/coding + independent-review route; `fable` is opt-in max-effort pure
         # reasoning. Haiku has no effort knob and rejects output_config.effort.
-        # Fable stays on `anthropic`: there is no foundry deployment for it.
+        # Fable runs on `foundry` since claude-fable-5-2 (live 2026-11-24; fable-5-1 never was).
         "haiku": {"provider": "foundry", "tier": "haiku"},
         "sonnet": {"provider": "foundry", "tier": "sonnet", "effort": "medium"},
         "opus": {"provider": "foundry", "tier": "opus", "effort": "high"},
-        "fable": {"provider": "anthropic", "tier": "fable", "effort": "max"},
+        "fable": {"provider": "foundry", "tier": "fable", "effort": "max"},
         # GPT tiers are explicit pi families. They use the Codex provider so they
         # work with the ChatGPT/Codex subscription without an OpenAI API key.
         # Ids must exist in pi's openai-codex catalog: gpt-6.1-sol is live on the Azure
@@ -135,6 +135,8 @@ DEFAULTS: dict = {
         "claude-sonnet-5-5": {"in": 2.0, "cached": 0.10, "out": 10.0},
         "claude-opus-5-5": {"in": 4.0, "cached": 0.20, "out": 20.0},
         "claude-fable-5-1": {"in": 10.0, "cached": 0.25, "out": 50.0},
+        # platform.claude.com pricing, read 2026-12-17 (5-min write 10, 1-hour write 16).
+        "claude-fable-5-2": {"in": 8.0, "cached": 0.20, "out": 40.0},
         "deepseek-v4-pro": {"in": 1.32, "cached": 0.044, "out": 3.96},
         "deepseek-flash": {"in": 0.30, "cached": 0.006, "out": 1.20},
     },

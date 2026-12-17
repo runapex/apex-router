@@ -20,7 +20,7 @@
  *   >>haiku     grep/summarise cheaply       -> Claude light tier via foundry (no effort knob)
  *   >>sonnet    explore/implement            -> Claude mid tier via foundry (medium effort)
  *   >>opus      code/review/cross-validate   -> Claude heavy tier via foundry (high effort)
- *   >>fable     hardest pure reasoning only  -> Anthropic ceiling (max effort)
+ *   >>fable     hardest pure reasoning only  -> Fable ceiling (max effort)
  *   >>gpt-luna  find the config loader      -> GPT-5.6 Luna (Codex)
  *   >>gpt-terra implement the feature       -> GPT-5.6 Terra (Codex)
  *   >>gpt-sol   audit this for race hazards -> GPT-5.6 Sol (Codex)
@@ -66,13 +66,13 @@ const DEFAULT_ROUTES: Record<string, Route> = {
 	"kimi-code": { provider: "moonshotai", id: "kimi-k2.7-code" },
 	"kimi-deep": { provider: "moonshotai", id: "kimi-k3" },  // 1M ctx — long sessions (K1)
 	// Claude tiers go through the `foundry` provider (Azure deployments named it-entra-<id>):
-	// pi's built-in `anthropic` catalog lags the live ids. Fable has no foundry deployment.
+	// pi's built-in `anthropic` catalog lags the live ids. Fable is on foundry since claude-fable-5-2.
 	frontier: { provider: "foundry", id: "it-entra-claude-sonnet-5-5", effort: "medium" },
 	deep: { provider: "foundry", id: "it-entra-claude-opus-5-5", effort: "high" },
 	haiku: { provider: "foundry", id: "it-entra-claude-haiku-4-5" },
 	sonnet: { provider: "foundry", id: "it-entra-claude-sonnet-5-5", effort: "medium" },
 	opus: { provider: "foundry", id: "it-entra-claude-opus-5-5", effort: "high" },
-	fable: { provider: "anthropic", id: "claude-fable-5-1", effort: "max" },
+	fable: { provider: "foundry", id: "it-entra-claude-fable-5-2", effort: "max" },
 	"gpt-luna": { provider: "openai-codex", id: "gpt-5.6-luna", effort: "low" },
 	"gpt-terra": { provider: "openai-codex", id: "gpt-5.6-terra", effort: "medium" },
 	// gpt-6.1-sol is not in pi's openai-codex catalog yet — keep 5.6 until it is.
@@ -91,7 +91,7 @@ const DEFAULT_TIERS: Record<string, string> = {
 	haiku: "claude-haiku-4-5",
 	sonnet: "claude-sonnet-5-5",
 	opus: "claude-opus-5-5",
-	fable: "claude-fable-5-1",
+	fable: "claude-fable-5-2",
 };
 
 /** The tier name whose id is `id` (e.g. claude-sonnet-5-5 -> "sonnet"), else undefined. */

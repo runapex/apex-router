@@ -6,6 +6,12 @@ next tag will carry.
 
 ## 0.4.2 — unreleased
 
+- **fable tier: claude-fable-5-2 on foundry.** The gateway serves `it-entra-claude-fable-5-2` (probe
+  2026-11-24); `fable-5-1` was never on foundry, and the `anthropic` provider has no key here, so
+  `>>fable` could not run. The `fable` tier is now `claude-fable-5-2` and the family uses `foundry`.
+  Price is provisional (5.1 list price) until a 5.2 price is published. The pi model entry needs
+  `supportsMidConvoEffort` and an explicit `anthropic-beta` header, else the first request after a
+  compaction fails with `Invalid signature in thinking block` (RUNBOOK-pi-integration.md).
 - **host sleep is not an upstream fault** (telemetry v14): 37/37 `ConnectError` rows in 7 days were a
   macOS DarkWake or lid-open Wake (pmset log), not the upstream. Every row now carries
   `host_wake_age_s` (wall clock jumped against the monotonic clock = the host woke); a raised error

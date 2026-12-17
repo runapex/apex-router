@@ -46,7 +46,7 @@ class TestModelRegistry(unittest.TestCase):
         self.assertEqual(model_registry.tier_model("sonnet"), "claude-sonnet-5-5")
         self.assertEqual(model_registry.tier_model("opus"), "claude-opus-5-5")
         self.assertEqual(model_registry.tier_model("haiku"), "claude-haiku-4-5")
-        self.assertEqual(model_registry.tier_model("fable"), "claude-fable-5-1")
+        self.assertEqual(model_registry.tier_model("fable"), "claude-fable-5-2")
 
     def test_tier_model_returns_none_for_unknown(self):
         self.assertIsNone(model_registry.tier_model("nonexistent"))
@@ -69,7 +69,7 @@ class TestModelRegistry(unittest.TestCase):
         self.assertEqual(fams["opus"],
                          {"provider": "foundry", "id": "it-entra-claude-opus-5-5", "effort": "high"})
         self.assertEqual(fams["fable"],
-                         {"provider": "anthropic", "id": "claude-fable-5-1", "effort": "max"})
+                         {"provider": "foundry", "id": "it-entra-claude-fable-5-2", "effort": "max"})
         # Routine independent review remains Opus; Fable is an explicit reasoning ceiling.
         self.assertEqual(fams["deep"], fams["opus"])
         self.assertNotEqual(fams["deep"]["id"], fams["fable"]["id"])
