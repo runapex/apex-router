@@ -6,6 +6,7 @@ next tag will carry.
 
 ## 0.4.2 — unreleased
 
+- pi `apex-agents` (route A/B, owner-approved): when no model is set, `agent_spawn` picks a route arm (`lib/routearm.ts`): scout to sonnet (50 %), worker with a test command to sonnet (20 %), worker or reviewer under fable to opus (50 %). `meta.json` records `route_arm`, `route_eligible`, `parent_model`. `APEX_ROUTE_AB=0` stops the test.
 - **host sleep is not an upstream fault** (telemetry v14): 37/37 `ConnectError` rows in 7 days were a
   macOS DarkWake or lid-open Wake (pmset log), not the upstream. Every row now carries
   `host_wake_age_s` (wall clock jumped against the monotonic clock = the host woke); a raised error
