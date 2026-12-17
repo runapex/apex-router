@@ -25,7 +25,7 @@ import { loadAgents, THINKING, type AgentDef } from "./lib/agentdefs.ts";
 import { childCostCap, childSelfSteer, codeHash, costAdviceLine, effectiveMaxCost, FINAL, JobManager, softCapGate, spawnGate, STALE_CODE_NOTE, withEvidence, withPolicy, XCLASS_HELP, type Meta } from "./lib/agents.ts";
 import { briefAdvice, briefSize, type BriefSize } from "./lib/briefsize.ts";
 import { InboxOverlay, InboxStore, makeCliRunner, overlayOptionsFor, REFRESH_MS, startPoller, TOGGLE_KEY, widgetLine, widgetText, type TuiFns } from "./lib/inbox.ts";
-import { legacyRoute, pickRouteArm, routeNote, type RouteInput, type RouteResult } from "./lib/routearm.ts";
+import { legacyRoute, pickRouteArm, pickThinkArm, routeNote, thinkNote, type RouteInput, type RouteResult, type ThinkResult } from "./lib/routearm.ts";
 import { briefText, rulesText, steEnabled } from "./lib/ste.ts";
 
 const MAX_WAIT_S = 600;
@@ -213,6 +213,13 @@ export default function (pi: ExtensionAPI) {
 					thinking: kind === "xval" ? undefined : (p.thinking ?? def.thinking ?? ctx.thinkingLevel),
 				};
 			}
+			// Thinking arm (A/B test, lib/routearm.ts): a second, independent random number. A failure keeps the thinking.
+			let think: ThinkResult;
+			try {
+				think = pickThinkArm({ agent: def.name, kind, callerThinking: p.thinking, thinking: route.thinking, random: Math.random(), env: process.env });
+			} catch {
+				think = { arm: "error", thinking: route.thinking };
+			}
 			// Brief size (lib/briefsize.ts): counts for meta.json and one advice line. A failure never stops the spawn.
 			let brief: BriefSize | undefined;
 			try {
@@ -225,7 +232,7 @@ export default function (pi: ExtensionAPI) {
 				gate_override: gate.override,
 				...(xclass ? { xclass } : {}),
 				...(kind === "xval" && place ? { repo: place.repo, branch: place.branch, head: place.head } : {}),
-				model: route.model, provider: route.provider, thinking: route.thinking,
+				model: route.model, provider: route.provider, thinking: think.thinking, think_arm: think.arm,
 				route_arm: route.arm, route_eligible: route.eligible, parent_model: ctx.model?.id,
 				...(brief ? { brief_steps: brief.steps, brief_chars: brief.chars } : {}),
 				maxDepth: def.kind === "xval" ? undefined : def.max_depth,
@@ -236,7 +243,8 @@ export default function (pi: ExtensionAPI) {
 			const stale = codeHash(CODE_FILES) !== LOAD_HASH ? STALE_CODE_NOTE : ""; // C1b: warn only; no reload, no block
 			const routeLine = routeNote(route, legacyModel); // D7: only when the arm changed the model
 			const briefLine = briefAdvice(def.name, kind, brief); // never refuses; "" for a small brief
-			const advice = [routeLine, briefLine, advice0, budget.note, stale, ...gate.warnings].filter(Boolean).join("\n");
+			const thinkLine = thinkNote(think);
+			const advice = [routeLine, thinkLine, briefLine, advice0, budget.note, stale, ...gate.warnings].filter(Boolean).join("\n");
 			const wait = Math.min(Math.max(p.wait_s ?? 0, 0), MAX_WAIT_S);
 			if (wait > 0) {
 				const [r] = await holdWait([m.id], () => manager().wait([m.id], wait * 1000, "all", signal));

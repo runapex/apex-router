@@ -24,6 +24,12 @@
  *   So P(f) = 0.5 and P(g-opus | not f) = 0.5 exactly (up to float rounding at the edge).
  *
  * D8: any exception gives the old behaviour (caller ?? definition ?? parent) with arm "error".
+ *
+ * Thinking arm (pickThinkArm, after the model arm; a second, independent random number r2):
+ *   agent "worker", kind "pi", the caller set no thinking, the thinking after the model arm is high, xhigh or max,
+ *   and APEX_ROUTE_AB is not "0": r2 < 0.5 -> thinking "medium", arm "think-medium"; else arm "think-keep".
+ *   All other spawns: arm "none" (thinking unchanged). An exception gives arm "error" (thinking unchanged).
+ *   Measured: opus workers at medium and high had the same success (0.40, 0.42) at half the cost for each success.
  */
 
 export const ROUTE_PROVIDER = "foundry";
@@ -34,6 +40,10 @@ export const MODEL_FABLE = "it-entra-claude-fable-5-2";
 export const P_SCOUT_SONNET = 0.5;
 export const P_WORKER_SONNET_TEST = 0.5; // owner decision 2026-12-17: 0.2 -> 0.5 (the test-command regex matches few briefs)
 export const P_OPUS = 0.5;
+export const P_THINK_MEDIUM = 0.5;
+
+/** Thinking levels that take part in the thinking arm. */
+export const THINK_ARM_LEVELS = new Set(["high", "xhigh", "max"]);
 
 /** Test commands (D4). Case-insensitive, word boundaries on both ends. */
 export const TEST_CMD_RE =
@@ -122,6 +132,48 @@ export function pickRouteArm(input: RouteInput): RouteResult {
 			return { arm: "error", eligible: false };
 		}
 	}
+}
+
+export type ThinkInput = {
+	agent: string;
+	kind: string;
+	callerThinking?: string;
+	/** The thinking after the model arm (RouteResult.thinking). */
+	thinking?: string;
+	/** Uniform random number in [0,1), independent of RouteInput.random. The caller passes Math.random(). */
+	random: number;
+	env: Record<string, string | undefined>;
+};
+
+export type ThinkResult = { arm: string; thinking?: string };
+
+function decideThink(i: ThinkInput): ThinkResult {
+	const keep = { thinking: i.thinking };
+	if (i.kind !== "pi" || i.agent !== "worker") return { arm: "none", ...keep };
+	if (i.env.APEX_ROUTE_AB === "0") return { arm: "none", ...keep };
+	if (i.callerThinking !== undefined && i.callerThinking !== "") return { arm: "none", ...keep };
+	if (i.thinking === undefined || !THINK_ARM_LEVELS.has(i.thinking)) return { arm: "none", ...keep };
+	const r = i.random;
+	if (typeof r !== "number" || !(r >= 0 && r < 1)) throw new RangeError(`random must be in [0,1), got ${r}`);
+	return r < P_THINK_MEDIUM ? { arm: "think-medium", thinking: "medium" } : { arm: "think-keep", ...keep };
+}
+
+/** Pick the thinking arm. Never throws: an exception gives arm "error" and the thinking unchanged. */
+export function pickThinkArm(input: ThinkInput): ThinkResult {
+	try {
+		return decideThink(input);
+	} catch {
+		try {
+			return { arm: "error", thinking: input?.thinking };
+		} catch {
+			return { arm: "error" };
+		}
+	}
+}
+
+/** The thinking arm changed the thinking: agent_spawn then adds one line to its text. */
+export function thinkNote(t: ThinkResult): string {
+	return t?.arm === "think-medium" ? "think arm think-medium: thinking medium (A/B test; set thinking to override, APEX_ROUTE_AB=0 to stop)" : "";
 }
 
 /** The model changed against the old behaviour: agent_spawn then adds one line to its text (D7). */
