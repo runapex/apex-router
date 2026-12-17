@@ -223,3 +223,23 @@ Stop rule:
 3. Run a cheaper arm first: compaction at about 200K context?
 4. Do you accept 169 per arm (+0.15 effect), or must the test detect +0.10 (373 per arm, ~13 weeks)?
 5. Must the child commit finished steps before a hand-off, or keep the "never commit" rule?
+
+## Addendum (coordinator, 2026-12-17): cost for each turn on a wider sample
+
+Source: `events.jsonl` of worker jobs with 81 turns or more (60 fable, 60 opus, 6 sonnet), token counts of each
+`turn_end`, priced with the list prices of 2026-12-17. [M]
+
+| Model | Turns 1-20 | 21-40 | 41-60 | 61-80 | 81-120 | Cost parts (output / cache read / cache write) |
+|---|---|---|---|---|---|---|
+| fable-5-2 | $0.138 | $0.135 | $0.153 | $0.148 | $0.140 | 33 % / 26 % / 41 % |
+| opus-5-5 | $0.045 | $0.052 | $0.055 | $0.064 | $0.090 | 22 % / 38 % / 40 % |
+| sonnet-5-5 (6 jobs) | $0.025 | $0.035 | $0.039 | $0.048 | $0.068 | 22 % / 32 % / 45 % |
+
+1. On fable, the cost for each turn is flat. A fresh context saves no money there.
+2. On opus and sonnet, a late turn costs about 2 times an early turn. A hand-off at turn 40 can save a part of
+   the cache-read share (38 % and 32 %) of the later turns, minus the cost of the new start. The upper limit is
+   small against the cost of a failed job.
+3. A fable worker turn costs about 3 times an opus worker turn.
+4. Decision of the coordinator: do not build the hand-off now. The first levers are fewer turns in each job
+   (brief size advice, `wait_until`, no fable workers) and the thinking arm. Build the hand-off only if the
+   success rate of jobs above 60 turns stays low after these changes. The design stays as a proposal.
