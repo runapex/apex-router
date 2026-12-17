@@ -161,7 +161,7 @@ export function decide(command: string, timeout: number | undefined, opts: { job
 	}
 	const sleep = /^\s*(?:cd\s+[^;&]+(?:&&|;)\s*)?sleep\s+(\d+)\s*(?:;|&&|$)/.exec(command);
 	if (sleep && Number(sleep[1]) > POLL_LIMIT_S && (opts.jobsRunning ?? 0) > 0) {
-		return { ...d, block: true, reason: `Do not poll with sleep while an apex sub-agent job runs. Use agent_wait with a timeout. (${opts.jobsRunning} job(s) running)`, changes: [...d.changes, "poll"] };
+		return { ...d, block: true, reason: `Do not poll with sleep while an apex sub-agent job runs. For a sub-agent job, use agent_wait with a timeout. For a build, a deploy or a box, use wait_until with a shell check. (${opts.jobsRunning} job(s) running)`, changes: [...d.changes, "poll"] };
 	}
 	if (timeout === undefined || timeout === null) {
 		d.timeout = defaultTimeout(opts.env);
