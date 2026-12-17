@@ -114,6 +114,13 @@ export type Meta = {
 	resume_at?: number;
 	/** The error that caused the last resume (kept for the result). */
 	resumed_from?: string;
+	/** R1: the class of the error that caused the last resume (auth | proxy_502 | connection). */
+	resume_cause?: ResumeCause;
+	/** R1: a job that ended on a resumable error but was not resumed: why (final report, limit, soft cap, cost, wall clock). */
+	no_resume?: string;
+	/** R1: time of the last assistant message with stopReason "stop" and text (the final report); a later
+	 *  "toolUse" message clears it (the work went on). A job with a report is never resumed. */
+	reported_at?: number;
 	/** true on a "done" job that ended after the soft-cap message (the final report is a salvage report). */
 	capped?: boolean;
 	/** Spawn gates (owner order 2026-10-27): the override reason, if a refusal was passed. */
@@ -128,7 +135,25 @@ export type Meta = {
 	route_arm?: string;
 	route_eligible?: boolean;
 	parent_model?: string;
+	/** G1 (pi jobs): branch and HEAD of the cwd at the first start, and HEAD at the end. Empty (absent) when the cwd
+	 *  is not in a git repo, HEAD has no commit, or git fails or passes GIT_META_TIMEOUT_MS. */
+	git_branch?: string;
+	git_head_start?: string;
+	git_head_end?: string;
 };
+
+/** G1: time limit of each git call for the git_* fields. */
+export const GIT_META_TIMEOUT_MS = 1500;
+/** Branch and HEAD of cwd with ONE git call. Never throws: a failure gives {} (the job goes on). */
+export function gitPlace(cwd: string, git: GitRun, timeoutMs = GIT_META_TIMEOUT_MS): { branch?: string; head?: string } {
+	try {
+		const [head, ref] = git(["-C", cwd, "rev-parse", "HEAD", "--abbrev-ref", "HEAD"], timeoutMs).split("\n").map(s => s.trim());
+		if (!head || !/^[0-9a-f]{40,64}$/.test(head)) return {};
+		return { head, ...(ref && ref !== "HEAD" ? { branch: ref } : {}) };
+	} catch {
+		return {};
+	}
+}
 
 /** Fraction of max_cost that sends the "write the final report now" message. */
 export const SOFT_CAP = 0.85;
@@ -244,10 +269,12 @@ export type Options = {
 	/** Is the owner process of a job alive? Default: `kill -0 parent_pid`. */
 	ownerAlive?: (meta: Meta) => boolean;
 	now?: () => number;
-	/** D1 resume delay (default RESUME_DELAY_MS). Tests use a short one. */
+	/** D1/R1 resume delay for every cause (default: RESUME_DELAYS per cause). Tests use a short one. */
 	resumeDelayMs?: number;
 	/** Reads the text of a meta.json for list() (default: readFileSync). Tests count the reads. */
 	readMeta?: (path: string) => string;
+	/** G1: runs git for the git_* fields (default runGit). Tests inject a failing or slow one. */
+	git?: GitRun;
 };
 
 export const DEFAULT_ROOT = join(homedir(), ".apex-router", "pi-jobs");
@@ -262,7 +289,25 @@ export const RATE_LIMIT_COOLDOWN_MS = 120_000;
 export const TRANSIENT_START = /Failed to resolve API key|\bConnection error\b/i;
 export const RESUME_MAX = 1;
 export const RESUME_DELAY_MS = 30_000;
-export const RESUME_TASK = "Task: Continue the task from where you stopped. The last request failed on a temporary API-key or connection error. Do not repeat finished steps.";
+/** R1 (measured on 1,186 jobs): 20 jobs ended on "API key auth failed for provider foundry" (the token expired during
+ *  the run, mean 45 turns done) and 6 on '502 {"error":"apex upstream unreachable"}' after pi's 3 retries. Both come
+ *  from an outage of the token command or the proxy: 5 of 5 auth jobs that a 30 s resume started failed again at
+ *  once. The next good model reply in any job came 170 s to 2,200 s later (median about 700 s). So these two causes
+ *  wait RESUME_OUTAGE_DELAY_MS before the one resume. */
+export const RESUME_OUTAGE_DELAY_MS = 600_000;
+export const PROXY_502 = /\b502\b[^\n]*apex upstream unreachable/i;
+export type ResumeCause = "auth" | "proxy_502" | "connection";
+/** The resume class of a model error, or undefined (no resume). 429, other 5xx and other errors are not resumed. */
+export function resumeCause(err: string | undefined): ResumeCause | undefined {
+	if (!err) return undefined;
+	if (/API key auth failed|Failed to resolve API key/i.test(err)) return "auth";
+	if (PROXY_502.test(err)) return "proxy_502";
+	if (/\bConnection error\b/i.test(err)) return "connection";
+	return undefined;
+}
+/** Delay before the resume of each cause (Options.resumeDelayMs overrides all: tests). */
+export const RESUME_DELAYS: Readonly<Record<ResumeCause, number>> = { auth: RESUME_OUTAGE_DELAY_MS, proxy_502: RESUME_OUTAGE_DELAY_MS, connection: RESUME_DELAY_MS };
+export const RESUME_TASK = "Task: Continue the task from where you stopped. The last request failed on a temporary API-key, connection or proxy error. Do not repeat finished steps.";
 /** The command line for a resume: the same argv, with the task line replaced (pi --session-id keeps the session). */
 export function resumeArgv(argv: string[]): string[] {
 	const i = argv.findIndex(a => a.startsWith("Task: "));
@@ -415,7 +460,7 @@ function ownPgid(pid: number = process.pid): number {
 export class JobManager {
 	readonly root: string;
 	readonly self: string;
-	private o: Required<Omit<Options, "onDone" | "root" | "self">> & { onDone?: (m: Meta) => void };
+	private o: Required<Omit<Options, "onDone" | "root" | "self" | "resumeDelayMs">> & { onDone?: (m: Meta) => void; resumeDelayMs?: number };
 	private timer: NodeJS.Timeout | null = null;
 	private cancelling = new Set<string>();
 	private stopped = false;
@@ -439,8 +484,9 @@ export class JobManager {
 			tickMs: opts.tickMs ?? 2000,
 			now: opts.now ?? Date.now,
 			readMeta: opts.readMeta ?? (p => readFileSync(p, "utf8")),
+			git: opts.git ?? ((a, t) => runGit(a, t)),
 			onDone: opts.onDone,
-			resumeDelayMs: opts.resumeDelayMs ?? RESUME_DELAY_MS,
+			resumeDelayMs: opts.resumeDelayMs,
 			// the owner is gone when its process ended, or when it was a replaced manager in THIS process
 			// (pi /reload builds a new extension instance with a new token in the same pid)
 			ownerAlive: opts.ownerAlive ?? (m => alive(m.parent_pid) && !(m.parent_pid === process.pid && m.owner !== this.self && !JobManager.live.has(m.owner ?? ""))),
@@ -458,6 +504,14 @@ export class JobManager {
 		} catch {
 			return null;
 		}
+	}
+	/** G1: set git_head_end of a started pi job (in place; returns m). Never throws; a git failure leaves it empty. */
+	private gitEnd(m: Meta): Meta {
+		if (m.kind === "pi" && m.started !== undefined && m.git_head_end === undefined) {
+			const g = gitPlace(m.cwd, this.o.git);
+			if (g.head) m.git_head_end = g.head;
+		}
+		return m;
 	}
 	/** Atomic: a reader never sees a half-written meta.json. */
 	private write(m: Meta) {
@@ -573,7 +627,7 @@ export class JobManager {
 		for (const m of this.managed().filter(x => (x.state === "queued" || x.state === "queued(pressure)") && !(x.resume_at !== undefined && x.resume_at > now))) {
 			// D1: a resume waits in the queue; its wall clock runs from the first start. Past it, the job ends here.
 			if (m.first_started !== undefined && now - m.first_started > m.timeout_s * 1000) {
-				this.write({ ...m, state: "timed_out(wall)", reason: `wall clock passed while the resume waited (after: ${m.resumed_from ?? "a temporary error"})`, ended: now });
+				this.write(this.gitEnd({ ...m, state: "timed_out(wall)", reason: `wall clock passed while the resume waited (after: ${m.resumed_from ?? "a temporary error"})`, ended: now }));
 				writeFileSync(join(this.dir(m.id), "result.md"), this.renderResult(this.read(m.id)!));
 				continue;
 			}
@@ -587,8 +641,14 @@ export class JobManager {
 		}
 	}
 
-	private start(m: Meta) {
-		const dir = this.dir(m.id);
+	private start(m0: Meta) {
+		const dir = this.dir(m0.id);
+		// G1: git place at the first start (a resume keeps it), before the child can commit
+		let m = m0;
+		if (m.kind === "pi" && m.first_started === undefined && m.git_head_start === undefined) {
+			const g = gitPlace(m.cwd, this.o.git);
+			m = { ...m, ...(g.branch ? { git_branch: g.branch } : {}), ...(g.head ? { git_head_start: g.head } : {}) };
+		}
 		const out = openSync(join(dir, "events.jsonl"), "a");
 		const err = openSync(join(dir, "stderr.log"), "a");
 		const [cmd, ...args] = m.argv;
@@ -672,6 +732,9 @@ export class JobManager {
 				if (t) n.final_preview = t.slice(0, 400);
 				// A2: a final turn after the soft cap = the report is written; the cost of THIS message can pass 110 %
 				if (e.message.stopReason === "stop" && t && n.soft_cap_at !== undefined && n.final_turn_at === undefined) n.final_turn_at = this.o.now();
+				// R1: a final report exists (a later tool-use turn means the work went on)
+				if (e.message.stopReason === "stop" && t) n.reported_at = this.o.now();
+				else if (e.message.stopReason === "toolUse") delete n.reported_at;
 				if (e.message.stopReason === "error") {
 					n.model_error = e.message.errorMessage ?? "model error";
 					if (RATE_LIMIT.test(n.model_error)) n.rate_limited_at = this.o.now();
@@ -738,7 +801,9 @@ export class JobManager {
 	/** Decide the final state of a job whose process is gone, write result.md, notify. */
 	private finish(m0: Meta) {
 		const m = this.syncSteer(this.ingest(m0));
-		if (this.resumable(m)) return this.queueResume(m);
+		const why = this.whyNoResume(m);
+		if (why === "") return this.queueResume(m);
+		if (why) m.no_resume = why;
 		if (!FINAL.has(m.state)) {
 			const clean = m.kind === "pi" ? !m.model_error && m.final_preview !== undefined && (m.exit_code ?? 0) === 0 : m.exit_code === 0;
 			m.state = clean ? "done" : "failed";
@@ -753,26 +818,35 @@ export class JobManager {
 			}
 		}
 		m.ended = m.ended ?? this.o.now();
+		this.gitEnd(m);
 		writeFileSync(join(this.dir(m.id), "result.md"), this.renderResult(m)); // before the terminal meta: a crash between leaves a re-finishable job
 		this.write(m);
 		this.notifyPending();
 	}
 
-	/** D1: a pi job that ended on a transient start error, not cancelled, under its budget, not resumed yet. */
-	private resumable(m: Meta): boolean {
-		if (m.kind !== "pi" || FINAL.has(m.state) || this.cancelling.has(m.id)) return false;
-		if ((m.resumes ?? 0) >= RESUME_MAX || !m.model_error || !TRANSIENT_START.test(m.model_error)) return false;
-		if (m.soft_cap_at !== undefined) return false;
-		if (m.max_cost !== undefined && m.usage.cost >= m.max_cost) return false;
+	private resumeDelay(cause: ResumeCause): number {
+		return this.o.resumeDelayMs ?? RESUME_DELAYS[cause];
+	}
+	/** D1/R1: "" = resume now. undefined = not a resumable error (or a cancelled / non-pi / final job).
+	 *  Else the reason a resumable error gets no resume (recorded as no_resume). */
+	private whyNoResume(m: Meta): string | undefined {
+		if (m.kind !== "pi" || FINAL.has(m.state) || this.cancelling.has(m.id)) return undefined;
+		const cause = resumeCause(m.model_error);
+		if (!cause) return undefined;
+		if (m.reported_at !== undefined) return "final report written";
+		if ((m.resumes ?? 0) >= RESUME_MAX) return `resume limit ${RESUME_MAX} used`;
+		if (m.soft_cap_at !== undefined) return "after the cost soft cap";
+		if (m.max_cost !== undefined && m.usage.cost >= m.max_cost) return "cost limit reached";
 		// the wall clock counts from the first start: a resume never extends it
-		if (m.started !== undefined && this.o.now() + this.o.resumeDelayMs - (m.first_started ?? m.started) > m.timeout_s * 1000) return false;
-		return true;
+		if (m.started !== undefined && this.o.now() + this.resumeDelay(cause) - (m.first_started ?? m.started) > m.timeout_s * 1000) return "wall clock ends before the resume";
+		return "";
 	}
 	/** Put the job back in the queue for one resume in the same session. Usage and the event offset stay. */
 	private queueResume(m: Meta) {
 		const now = this.o.now();
-		const n: Meta = { ...m, state: "queued", argv: resumeArgv(m.argv), resumes: (m.resumes ?? 0) + 1, resume_at: now + this.o.resumeDelayMs,
-			resumed_from: m.model_error!.slice(0, 200), first_started: m.first_started ?? m.started };
+		const cause = resumeCause(m.model_error)!;
+		const n: Meta = { ...m, state: "queued", argv: resumeArgv(m.argv), resumes: (m.resumes ?? 0) + 1, resume_at: now + this.resumeDelay(cause),
+			resumed_from: m.model_error!.slice(0, 200), resume_cause: cause, first_started: m.first_started ?? m.started };
 		for (const k of ["pid", "pid_start", "exit_code", "model_error", "final_preview", "ended", "reason"] as const) delete n[k];
 		this.write(n);
 		this.ensureTimer();
@@ -799,13 +873,20 @@ export class JobManager {
 	}
 
 	finalText(m: Meta): string {
+		return this.lastText(m).text;
+	}
+
+	/** The last assistant text of a pi job and its turn number (1-based; 0 = no text). kind != "pi": the stdout tail. */
+	private lastText(m: Meta): { text: string; turn: number } {
 		const dir = this.dir(m.id);
 		if (m.kind !== "pi") {
 			const p = join(dir, "events.jsonl");
 			const t = existsSync(p) ? readFileSync(p, "utf8") : "";
-			return t.slice(-RESULT_CAP);
+			return { text: t.slice(-RESULT_CAP), turn: 0 };
 		}
 		let last = "";
+		let turn = 0;
+		let n = 0;
 		const p = join(dir, "events.jsonl");
 		if (existsSync(p)) {
 			for (const line of readFileSync(p, "utf8").split("\n")) {
@@ -813,26 +894,48 @@ export class JobManager {
 				try {
 					const e = JSON.parse(line);
 					if (e.message?.role !== "assistant") continue;
+					n++;
 					const t = (e.message.content ?? []).filter((b: any) => b?.type === "text").map((b: any) => b.text).join("\n").trim();
-					if (t) last = t;
+					if (t) {
+						last = t;
+						turn = n;
+					}
 				} catch {
 					/* partial line */
 				}
 			}
 		}
-		return last.length > RESULT_CAP ? `${last.slice(0, RESULT_CAP)}\n[truncated: full text in ${p}]` : last;
+		return { text: last.length > RESULT_CAP ? `${last.slice(0, RESULT_CAP)}\n[truncated: full text in ${p}]` : last, turn };
+	}
+
+	/** P2: the head line and body note of a killed(cost) job. Measured: 43 of 47 killed(cost) jobs had only a short
+	 *  status line ("Now let me check ...") as their last text, and result.md did not say that it was not a report. */
+	private costNote(m: Meta, turn: number): { head: string; note: string } {
+		const cap = m.max_cost !== undefined ? ` of max $${m.max_cost.toFixed(2)}` : "";
+		if (m.final_turn_at !== undefined)
+			return { head: `KILLED ON COST after its final report ($${m.usage.cost.toFixed(2)}${cap})`, note: "The text below is the final report. The job did not exit in time after it." };
+		return {
+			head: `PARTIAL: killed on cost at $${m.usage.cost.toFixed(2)}${cap}; no final report`,
+			note: turn > 0
+				? `The text below is the last assistant text (turn ${turn} of ${m.usage.turns}). It is not a final report. Continue the work with the resume command.`
+				: "The job wrote no assistant text. Continue the work with the resume command.",
+		};
 	}
 
 	private renderResult(m: Meta): string {
 		const err = existsSync(join(this.dir(m.id), "stderr.log")) ? readFileSync(join(this.dir(m.id), "stderr.log"), "utf8").slice(-1500).trim() : "";
 		const secs = Math.round(((m.ended ?? this.o.now()) - (m.started ?? m.created)) / 1000);
+		const last = this.lastText(m);
+		const cost = m.state === "killed(cost)" ? this.costNote(m, last.turn) : undefined;
 		return [
-			`# job ${m.id} — ${m.state}${m.reason ? ` (${m.reason})` : ""}`,
+			// the head keeps the "# job <id> — <state>" form: agent_runs.py and agent_inbox.py skip it by that pattern
+			`# job ${m.id} — ${m.state}${cost ? ` (${cost.head})` : m.reason ? ` (${m.reason})` : ""}`,
 			`agent ${m.agent} · ${secs} s · ${m.usage.turns} turns · $${m.usage.cost.toFixed(4)}${m.last_tool ? ` · last tool ${m.last_tool}` : ""}`,
 			m.resume ? `resume: ${m.resume}` : "",
-			m.resumes ? `resumed ${m.resumes}x in the same session after: ${m.resumed_from ?? "a temporary error"}` : "",
+			m.resumes ? `resumed ${m.resumes}x in the same session${m.resume_cause ? ` (cause ${m.resume_cause})` : ""} after: ${m.resumed_from ?? "a temporary error"}` : "",
 			"",
-			this.finalText(m) || "(no final answer)",
+			cost ? `${cost.note}\n` : "",
+			last.text || (cost ? "" : "(no final answer)"),
 			m.state !== "done" && err ? `\n## stderr (tail)\n${err}` : "",
 		].filter(x => x !== "").join("\n");
 	}

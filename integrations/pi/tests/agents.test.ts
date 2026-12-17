@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { JobManager, killTargets, resumeArgv, RESUME_TASK, TRANSIENT_START, type Meta, type Proc, type Spec } from "../lib/agents.ts";
+import { JobManager, killTargets, RESUME_DELAY_MS, RESUME_DELAYS, RESUME_OUTAGE_DELAY_MS, resumeArgv, resumeCause, RESUME_TASK, TRANSIENT_START, type Meta, type Proc, type Spec } from "../lib/agents.ts";
 
 const FAKE = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "fake-pi.mjs");
 
@@ -163,6 +163,78 @@ test("resumeArgv replaces only the task line; TRANSIENT_START matches only the t
 	for (const e of ["upstream 500", '429 {"error":"RateLimitReached"}', "context_length_exceeded", "Connection errors are bad words in a task"]) {
 		assert.equal(TRANSIENT_START.test(e) && !/errors/.test(e), false, e);
 	}
+});
+
+// ---- R1: resume after an auth failure or a 502 from the apex proxy ------------------------------------------------
+test("resumeCause: auth, proxy 502 and connection; nothing else; outage causes wait longer", () => {
+	assert.equal(resumeCause('API key auth failed for provider foundry: Failed to resolve API key for provider "foundry" from shell command: x'), "auth");
+	assert.equal(resumeCause('Failed to resolve API key for provider "foundry"'), "auth");
+	assert.equal(resumeCause('502 {"error":"apex upstream unreachable"}'), "proxy_502");
+	assert.equal(resumeCause("Connection error."), "connection");
+	for (const e of [undefined, "", "upstream 500", "502 Bad Gateway", '429 {"error":"RateLimitReached"}', "Azure OpenAI API error (401): 401 status code (no body)", "Request timed out."])
+		assert.equal(resumeCause(e), undefined, String(e));
+	assert.deepEqual(RESUME_DELAYS, { auth: RESUME_OUTAGE_DELAY_MS, proxy_502: RESUME_OUTAGE_DELAY_MS, connection: RESUME_DELAY_MS });
+	assert.ok(RESUME_OUTAGE_DELAY_MS > RESUME_DELAY_MS);
+});
+
+test("proxy-502: resumed once in the same session after the delay; cause and count in meta.json", async () => {
+	const { m, done, root } = mgr({ resumeDelayMs: 400 });
+	const j = m.spawn({ task: "mode:proxy-502" });
+	for (let i = 0; i < 40 && m.read(j.id)!.state !== "queued"; i++) await new Promise(r => setTimeout(r, 50));
+	const q = JSON.parse(readFileSync(join(root, j.id, "meta.json"), "utf8")) as Meta;
+	assert.equal(q.state, "queued");
+	assert.equal(q.resumes, 1);
+	assert.equal(q.resume_cause, "proxy_502");
+	assert.equal(q.session_id, `apexjob-${j.id}`, "same session");
+	const [r] = await m.wait([j.id], 10_000);
+	assert.equal(r!.state, "done");
+	assert.equal(r!.resumes, 1);
+	assert.equal(r!.resume_cause, "proxy_502");
+	assert.match(r!.resumed_from ?? "", /apex upstream unreachable/);
+	assert.match(m.result(j.id)!.text, /resumed 1x in the same session \(cause proxy_502\)/);
+	assert.equal(done.length, 1);
+	m.stop();
+});
+
+test("auth failure: resume cause auth; a 502 again after the one resume ends failed with no_resume", async () => {
+	const { m } = mgr({ resumeDelayMs: 200 });
+	const a = m.spawn({ task: "mode:key-fail" });
+	const [ra] = await m.wait([a.id], 10_000);
+	assert.equal(ra!.state, "done");
+	assert.equal(ra!.resume_cause, "auth");
+	const b = m.spawn({ task: "mode:key-fail-always" });
+	const [rb] = await m.wait([b.id], 10_000);
+	assert.equal(rb!.state, "failed");
+	assert.equal(rb!.resumes, 1);
+	assert.match(rb!.no_resume ?? "", /resume limit 1 used/);
+	m.stop();
+});
+
+test("a job that wrote its final report is not resumed after a later 502", async () => {
+	const { m } = mgr({ resumeDelayMs: 200 });
+	const j = m.spawn({ task: "mode:report-then-502" });
+	const [r] = await m.wait([j.id], 10_000);
+	assert.equal(r!.state, "failed");
+	assert.equal(r!.resumes, undefined);
+	assert.equal(r!.no_resume, "final report written");
+	assert.ok(r!.reported_at !== undefined);
+	assert.match(m.result(j.id)!.text, /FINAL REPORT: all done/);
+	m.stop();
+});
+
+test("default delay: an auth or 502 resume waits RESUME_OUTAGE_DELAY_MS; past the wall clock it is not queued", async () => {
+	const { m } = mgr(); // no resumeDelayMs: the per-cause default
+	const j = m.spawn({ task: "mode:proxy-502", timeout_s: 3600 });
+	for (let i = 0; i < 40 && m.read(j.id)!.state === "running"; i++) await new Promise(r => setTimeout(r, 50));
+	const q = m.read(j.id)!;
+	assert.equal(q.state, "queued");
+	assert.ok(q.resume_at! - Date.now() > RESUME_OUTAGE_DELAY_MS - 5000, String(q.resume_at! - Date.now()));
+	await m.cancel(j.id);
+	const k = m.spawn({ task: "mode:proxy-502", timeout_s: 60 }); // 600 s delay > 60 s wall clock
+	const [r] = await m.wait([k.id], 10_000);
+	assert.equal(r!.state, "failed");
+	assert.equal(r!.no_resume, "wall clock ends before the resume");
+	m.stop();
 });
 
 test("crash: failed with exit code and stderr in the result", async () => {
@@ -450,7 +522,9 @@ test("meta.json writes are atomic (no .tmp left, always parseable)", async () =>
 });
 
 test("no fake child left after the suite", () => {
-	const left = execFileSync("ps", ["-A", "-o", "command="], { encoding: "utf8" }).split("\n").filter(l => l.startsWith(process.execPath) && l.includes("fake-pi.mjs"));
+	// only children of THIS process: node --test runs costcap.test.ts in parallel, and its fake children are not ours
+	const left = execFileSync("ps", ["-A", "-o", "ppid=,command="], { encoding: "utf8" }).split("\n").map(l => l.trim())
+		.filter(l => l.startsWith(`${process.pid} `) && l.slice(String(process.pid).length + 1).trim().startsWith(process.execPath) && l.includes("fake-pi.mjs"));
 	assert.deepEqual(left, []);
 });
 
@@ -619,4 +693,80 @@ test("spawn(): meta.json records route_arm, route_eligible and parent_model (rou
 	assert.ok(!("route_arm" in disk2) && !("route_eligible" in disk2) && !("parent_model" in disk2));
 	await m.wait([j.id, k.id], 10_000);
 	m.stop();
+});
+
+// ---- G1: git_branch, git_head_start, git_head_end of a pi job ------------------------------------------------------
+import { GIT_META_TIMEOUT_MS, gitPlace, runGit } from "../lib/agents.ts";
+
+function gitRepo(): { dir: string; head: string } {
+	const dir = mkdtempSync(join(tmpdir(), "apexgit-"));
+	const g = (...a: string[]) => execFileSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@t", ...a], { encoding: "utf8" }).trim();
+	g("init", "-q", "-b", "work");
+	g("commit", "-q", "--allow-empty", "-m", "first");
+	return { dir, head: g("rev-parse", "HEAD") };
+}
+
+test("G1: a pi job in a git repo records git_branch, git_head_start and git_head_end (1.5 s limit per call)", async () => {
+	const { dir, head } = gitRepo();
+	const limits: number[] = [];
+	const { m, root } = mgr({ git: (a, t) => (limits.push(t), runGit(a, t)) });
+	const j = m.spawn({ task: "mode:commit", cwd: dir });
+	const [r] = await m.wait([j.id], 10_000);
+	m.stop();
+	assert.equal(r!.state, "done");
+	const disk = JSON.parse(readFileSync(join(root, j.id, "meta.json"), "utf8")) as Meta;
+	assert.equal(disk.git_branch, "work");
+	assert.equal(disk.git_head_start, head);
+	const now = execFileSync("git", ["-C", dir, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+	assert.notEqual(now, head, "the job made a commit");
+	assert.equal(disk.git_head_end, now);
+	assert.deepEqual(limits, [GIT_META_TIMEOUT_MS, GIT_META_TIMEOUT_MS]);
+	assert.equal(GIT_META_TIMEOUT_MS, 1500);
+});
+
+test("G1: no git repo, a git error or a git timeout leaves the fields empty; the job still ends done", async () => {
+	const plain = mkdtempSync(join(tmpdir(), "apexnogit-"));
+	const a = mgr();
+	const ja = a.m.spawn({ task: "mode:normal", cwd: plain });
+	const b = mgr({ git: () => { throw new Error("git broke"); } });
+	const jb = b.m.spawn({ task: "mode:normal", cwd: gitRepo().dir });
+	// a real time limit: "sleep 5" in place of git is killed at the limit
+	const c = mgr({ git: (_a, t) => runGit(["5"], t, "sleep") });
+	const t0 = Date.now();
+	const jc = c.m.spawn({ task: "mode:normal", cwd: gitRepo().dir });
+	assert.ok(Date.now() - t0 < 2500, `start took ${Date.now() - t0} ms`);
+	for (const [x, j] of [[a, ja], [b, jb], [c, jc]] as const) {
+		const [r] = await x.m.wait([j.id], 15_000);
+		x.m.stop();
+		assert.equal(r!.state, "done");
+		const disk = JSON.parse(readFileSync(join(x.root, j.id, "meta.json"), "utf8")) as Record<string, unknown>;
+		for (const k of ["git_branch", "git_head_start", "git_head_end"]) assert.ok(!(k in disk), `${k} must be empty`);
+	}
+});
+
+test("G1: a resume keeps git_head_start (one git call at the first start, one at the end); xval gets no git fields", async () => {
+	const { dir, head } = gitRepo();
+	let calls = 0;
+	const { m } = mgr({ resumeDelayMs: 200, git: (a, t) => (calls++, runGit(a, t)) });
+	const j = m.spawn({ task: "mode:key-fail", cwd: dir });
+	const [r] = await m.wait([j.id], 10_000);
+	assert.equal(r!.state, "done");
+	assert.equal(r!.resumes, 1);
+	assert.equal(r!.git_head_start, head);
+	assert.equal(r!.git_head_end, head);
+	assert.equal(calls, 2);
+	const x = m.spawn({ task: "mode:xval-stderr", kind: "xval", cwd: dir });
+	const [rx] = await m.wait([x.id], 15_000);
+	m.stop();
+	assert.equal(rx!.git_head_start, undefined);
+	assert.equal(rx!.git_head_end, undefined);
+	assert.equal(calls, 2);
+});
+
+test("gitPlace: detached HEAD has no branch; bad output or a throw gives {}", () => {
+	const h = "a".repeat(40);
+	assert.deepEqual(gitPlace("/x", () => `${h}\nmain\n`), { head: h, branch: "main" });
+	assert.deepEqual(gitPlace("/x", () => `${h}\nHEAD\n`), { head: h });
+	assert.deepEqual(gitPlace("/x", () => "fatal: x\n"), {});
+	assert.deepEqual(gitPlace("/x", () => { throw new Error("timeout"); }), {});
 });
