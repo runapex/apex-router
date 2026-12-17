@@ -293,3 +293,22 @@ Input: the brief (2,000 characters) and the role. 5 folds, grouped by folder (no
 | 3 | P6: measure the capped share again after one week with the corrected prices, before a change to the cap code. |
 | 4 | P8: compaction (cache-prefix summary, 250 k trigger) is not started. |
 | 5 | P9: `apex-router status` for the local model, `APEX_RETRY_AB`, the 16 doc conflicts. |
+
+### 6.7 Part 3 (2026-12-17, owner: "raise it", "push", "start now")
+
+- Route arm: `worker-sonnet-test` is now 50 % (was 20 %). The split for an eligible worker under fable is 50 / 25 / 25. xval X2: GO.
+- Outcome labels: `scripts/job_outcome_labels.py`, opt-in step in `apex-router nightly` (marker file `labels/job_outcomes.on`).
+
+Judge in script mode (10 jobs in one call, no agent, no thinking), 300 jobs, reference = sonnet and gpt agree:
+
+| Field | Accuracy |
+|---|---|
+| outcome | 0.89 (fail recall 55/57, partial 48/53, success 124/145) |
+| has_test_oracle | 0.95 |
+| task_type | 0.85 |
+| xclass | 0.84 |
+| difficulty | 0.83 |
+
+- The agent mode (50 jobs in one context) gave 0.96. The script mode calls some "success" jobs "partial". It finds the failures as well as before.
+- Group size 25 and adaptive thinking gave the same result (0.89 to 0.90).
+- Cost: about $0.26 for 1,000 jobs at the list price.

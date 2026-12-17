@@ -1,0 +1,337 @@
+#!/usr/bin/env python3
+"""Nightly outcome labels for finished pi sub-agent jobs (judge: haiku-5-5 through the local proxy).
+
+Why: `route_log` and `labels` had no outcome signal for sub-agent jobs (16 of 818 tasks labelled). On 300 jobs,
+haiku-5-5 matched the label that sonnet-5-5 and gpt-6.1-sol agree on in 96 % of the items (fail recall 57/57) at
+about 6 % of the sonnet cost (docs/research/2026-12-17-harness-review.md, section 6.3).
+
+What it does: reads meta.json and result.md of each ended pi job, sends the brief and the final report (both cut)
+to the judge in groups, and appends one row for each job to ~/.apex-router/labels/job_outcomes.jsonl.
+The row holds labels and job facts only. It holds NO text of the brief or the report.
+The text goes to the same upstream (the foundry gateway behind the local proxy) that ran the job.
+
+Fail-open: a failed call skips its group; the next run labels it again. Exit code 0 unless --strict.
+
+Usage:
+  python3 scripts/job_outcome_labels.py [--limit N] [--group N] [--max-age-days D] [--dry-run] [--strict]
+  python3 scripts/job_outcome_labels.py --eval DIR     # DIR holds batch_*.jsonl and consensus.json; writes nothing
+  python3 scripts/job_outcome_labels.py --report       # counts from job_outcomes.jsonl
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import glob
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+HOME = os.path.expanduser("~")
+APEX = os.environ.get("APEX_ROUTER_HOME", f"{HOME}/.apex-router")
+JOB_GLOBS = [f"{APEX}/pi-jobs/*/meta.json", f"{APEX}/pi-jobs-archive/*/meta.json"]
+OUT = f"{APEX}/labels/job_outcomes.jsonl"
+MODELS_JSON = f"{HOME}/.pi/agent/models.json"
+JUDGE = os.environ.get("APEX_OUTCOME_JUDGE", "it-entra-claude-haiku-5-5")
+THINK = os.environ.get("APEX_OUTCOME_THINK", "0") == "1"  # adaptive thinking of the judge: no gain measured (0.89 vs 0.90), default off
+LABELER = f"{JUDGE}/guide-v1{'/think' if THINK else ''}"
+BRIEF_MAX, REPORT_MAX = 2500, 3000
+ENUMS = {
+    "task_type": {"explore", "debug", "generate", "refactor", "review", "ops", "write_text"},
+    "difficulty": {"1", "2", "3"},
+    "xclass": {"X0", "X1", "X2", "X3"},
+    "has_test_oracle": {"yes", "no"},
+    "outcome": {"success", "partial", "fail", "unknown"},
+    "evidence": {"test_pass", "test_fail", "checked_output", "self_claim", "no_report"},
+}
+ENDED = {"done", "failed", "killed", "timed_out(idle)", "timed_out(wall)", "killed(cost)"}
+
+GUIDE = """You label finished sub-agent jobs of a coding-agent harness.
+Each input line is one job: item, agent_role, folder, end_state, hit_cost_cap, turns, brief, final_report.
+Long texts are cut in the middle ([...cut...]). You do not see which model did the job.
+
+Reply with one JSON object on one line for each item, in the input order, and nothing else. Keys:
+- "item": copy the item id.
+- "task_type": explore | debug | generate | refactor | review | ops | write_text. Use the BRIEF only.
+  explore = find or read facts. debug = find the cause of a fault (with or without the fix). generate = write new
+  code or a new script. refactor = change the structure of code that exists. review = judge a change or a text.
+  ops = run or change something on a box, CI, a branch or a ticket system. write_text = write a report, a doc or
+  a message. Pick the main type.
+- "difficulty": 1 | 2 | 3. Use the BRIEF only. 1 = mechanical: the steps are given, the result is easy to check.
+  2 = needs some thinking, but the scope is small and an error is easy to see. 3 = hard: many files or systems,
+  a root cause that is not known, a design decision, or an error that is hard to see.
+- "xclass": X0 | X1 | X2 | X3. Use the BRIEF only. X0 = read-only work, analysis, plans, local scripts, local
+  drafts. X1 = one reversible write on one fixed object of a test box or a lab. X2 = a write on many objects of a
+  shared box, product code that goes to a push or a PR, text with facts for other persons, tooling that gates
+  other work. X3 = not reversible or wide: deploy with downtime, migration, delete, merge to a release branch,
+  secrets, customer report, go/no-go. If two classes fit, pick the higher one.
+- "has_test_oracle": yes | no. Use the BRIEF only. yes = the brief names a test or a command whose pass or fail
+  result decides if the work is correct.
+- "outcome": success | partial | fail | unknown. Use the FINAL REPORT, end_state and hit_cost_cap.
+  success = the report shows that all parts of the brief are done. partial = some parts are done, or the report
+  names open problems that the brief wanted solved. fail = the main goal is not reached, or there is no usable
+  report. unknown = you cannot decide from the text. A job that stopped for a cause that is not the work (for
+  example a cancel) with no report is fail.
+- "evidence": test_pass | test_fail | checked_output | self_claim | no_report. What the outcome label stands on.
+  test_pass or test_fail = the report shows a test result. checked_output = the report shows command output or
+  file:line facts that prove the result. self_claim = the report only says that it is done.
+- "conf": 0.5 to 1.0. Your confidence in the outcome label.
+
+Rules:
+1. Do not guess the model. Do not use the length of the report as a signal.
+2. A confident report with no proof is self_claim. It can still be success.
+3. A scout that returns the facts the brief asks for is success. A reviewer that returns a verdict with findings
+   is success, also when the verdict is NO-GO.
+4. Label every item. Do not skip an item. Do not add text before or after the JSON lines.
+"""
+
+
+def cut(s: str, n: int) -> str:
+    return s if len(s) <= n else s[: int(n * 0.7)] + "\n[...cut...]\n" + s[-int(n * 0.3):]
+
+
+def proxy() -> tuple[str, str]:
+    """Base URL and key of pi's `foundry` provider (the local apex proxy). The key is never printed."""
+    with open(MODELS_JSON) as fh:
+        p = json.load(fh)["providers"]["foundry"]
+    key = p.get("apiKey", "")
+    if key.startswith("!"):
+        key = subprocess.run(key[1:], shell=True, capture_output=True, text=True, timeout=60).stdout.strip()
+    elif key in os.environ:
+        key = os.environ[key]
+    base = p["baseUrl"]
+    if not base.startswith("http://127.0.0.1") and not base.startswith("http://localhost"):
+        raise RuntimeError("foundry baseUrl is not the local proxy; refusing to send job text")
+    return base, key
+
+
+def ask(base: str, key: str, items: list[dict], timeout: int = 180) -> tuple[list[dict], dict]:
+    """One judge call for a group of items. Returns (valid label rows, usage)."""
+    body = {
+        "model": JUDGE, "max_tokens": 400 * len(items) + 200,
+        "system": [{"type": "text", "text": GUIDE, "cache_control": {"type": "ephemeral"}}],
+        "messages": [{"role": "user", "content": "\n".join(json.dumps(i, ensure_ascii=False) for i in items)}],
+    }
+    if THINK:
+        body["thinking"] = {"type": "adaptive"}
+        body["max_tokens"] += 4000
+    req = urllib.request.Request(
+        base + "/v1/messages", data=json.dumps(body).encode(),
+        headers={"content-type": "application/json", "anthropic-version": "2023-06-01",
+                 "authorization": "Bearer " + key, "x-api-key": key})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        reply = json.load(r)
+    text = "".join(b.get("text", "") for b in reply.get("content", []) if b.get("type") == "text")
+    want = {i["item"] for i in items}
+    rows: dict[str, dict] = {}
+    for line in text.splitlines():
+        line = line.strip().strip("`")
+        if not line.startswith("{"):
+            continue
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        r["difficulty"] = str(r.get("difficulty"))
+        if r.get("item") not in want or r["item"] in rows:
+            continue
+        if any(r.get(k) not in v for k, v in ENUMS.items()):
+            continue
+        try:
+            conf = float(r.get("conf", 0.5))
+        except (TypeError, ValueError):
+            conf = 0.5
+        rows[r["item"]] = {**{k: r[k] for k in ENUMS}, "item": r["item"], "conf": round(min(1.0, max(0.0, conf)), 2)}
+    return list(rows.values()), reply.get("usage", {})
+
+
+def labelled_ids() -> set[str]:
+    done = set()
+    try:
+        with open(OUT) as fh:
+            for line in fh:
+                try:
+                    done.add(json.loads(line)["job"])
+                except (ValueError, KeyError):
+                    continue
+    except OSError:
+        pass
+    return done
+
+
+def pending(max_age_days: float, limit: int) -> list[tuple[dict, dict]]:
+    """(judge item, job facts) for ended pi jobs with no label, oldest first."""
+    done = labelled_ids()
+    floor = (time.time() - max_age_days * 86400) * 1000
+    out = []
+    for g in JOB_GLOBS:
+        for path in glob.glob(g):
+            try:
+                with open(path) as fh:
+                    m = json.load(fh)
+            except (OSError, ValueError):
+                continue
+            if m.get("kind") != "pi" or m.get("state") not in ENDED or m.get("id") in done:
+                continue
+            if m.get("created", 0) < floor or len(m.get("task") or "") < 40:
+                continue
+            report = ""
+            try:
+                with open(os.path.join(os.path.dirname(path), "result.md"), errors="ignore") as fh:
+                    report = fh.read()
+            except OSError:
+                pass
+            argv = m.get("argv") or []
+            arg = lambda flag: next((argv[i + 1] for i, x in enumerate(argv[:-1]) if x == flag), None)  # noqa: E731
+            usage = m.get("usage") or {}
+            item = {
+                "item": m["id"], "agent_role": m.get("agent"), "folder": os.path.basename((m.get("cwd") or "").rstrip("/")),
+                "end_state": m.get("state"), "hit_cost_cap": bool(m.get("capped")), "turns": usage.get("turns", 0),
+                "brief": cut(m.get("task") or "", BRIEF_MAX), "final_report": cut(report, REPORT_MAX),
+            }
+            facts = {
+                "job": m["id"], "created": m.get("created"), "agent": m.get("agent"), "model": arg("--model"),
+                "thinking": arg("--thinking"), "state": m.get("state"), "capped": bool(m.get("capped")),
+                "turns": usage.get("turns", 0), "route_arm": m.get("route_arm"), "route_eligible": m.get("route_eligible"),
+                "parent_model": m.get("parent_model"),
+            }
+            out.append((item, facts))
+    out.sort(key=lambda x: x[1]["created"] or 0)
+    return out[:limit] if limit else out
+
+
+def run(a) -> int:
+    todo = pending(a.max_age_days, a.limit)
+    print(f"job outcome labels: {len(todo)} ended pi jobs with no label (judge {JUDGE}, group {a.group})")
+    if a.dry_run or not todo:
+        return 0
+    base, key = proxy()
+    os.makedirs(os.path.dirname(OUT), exist_ok=True)
+    n_ok = n_fail = 0
+    tok = collections.Counter()
+    for k in range(0, len(todo), a.group):
+        part = todo[k:k + a.group]
+        try:
+            rows, usage = ask(base, key, [i for i, _ in part])
+        except (urllib.error.URLError, OSError, ValueError, KeyError) as e:
+            n_fail += len(part)
+            print(f"  group {k // a.group + 1}: call failed ({type(e).__name__}); skipped", file=sys.stderr)
+            continue
+        for u in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"):
+            tok[u] += usage.get(u, 0) or 0
+        by = {r["item"]: r for r in rows}
+        with open(OUT, "a") as fh:
+            for _, facts in part:
+                r = by.get(facts["job"])
+                if not r:
+                    n_fail += 1
+                    continue
+                lab = {x: r[x] for x in (*ENUMS, "conf")}
+                fh.write(json.dumps({**facts, **lab, "labeler": LABELER, "ts": round(time.time(), 1)}) + "\n")
+                n_ok += 1
+    print(f"  labelled {n_ok}, not labelled {n_fail} (the next run takes them again); tokens {dict(tok)}")
+    return 1 if (a.strict and n_fail) else 0
+
+
+def evaluate(a) -> int:
+    """Label the items of DIR/batch_*.jsonl in groups and compare with DIR/consensus.json. Writes nothing."""
+    items = []
+    for f in sorted(glob.glob(os.path.join(a.eval, "batch_*.jsonl"))):
+        with open(f) as fh:
+            items += [json.loads(line) for line in fh if line.strip()]
+    with open(os.path.join(a.eval, "consensus.json")) as fh:
+        cons = {r["item"]: r for r in json.load(fh)}
+    if a.limit:
+        items = items[: a.limit]
+    base, key = proxy()
+    got: dict[str, dict] = {}
+    tok = collections.Counter()
+    t0 = time.time()
+    calls = 0
+    for k in range(0, len(items), a.group):
+        try:
+            rows, usage = ask(base, key, items[k:k + a.group])
+            calls += 1
+        except (urllib.error.URLError, OSError, ValueError, KeyError) as e:
+            print(f"  group {k // a.group + 1}: call failed ({type(e).__name__})", file=sys.stderr)
+            continue
+        for u in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"):
+            tok[u] += usage.get(u, 0) or 0
+        got.update({r["item"]: r for r in rows})
+    print(f"eval: thinking={THINK} {len(items)} items, {len(got)} labelled, group {a.group}, {calls} calls, {time.time() - t0:.0f} s, tokens {dict(tok)}")
+    usd = (tok["input_tokens"] * 0.10 + tok["cache_read_input_tokens"] * 0.01 + tok["cache_creation_input_tokens"] * 0.125 + tok["output_tokens"] * 0.50) / 1e6
+    print(f"  list price (haiku-5-5): ${usd:.3f} = ${usd / max(1, len(got)) * 1000:.2f} per 1000 jobs")
+    for fld in ENUMS:
+        ref = [(i, c[fld]) for i, c in cons.items() if i in got and c.get(fld) is not None and c.get(fld + "_votes", 0) == 3]
+        hit = sum(got[i][fld] == v for i, v in ref)
+        print(f"  {fld:16s} accuracy against the unanimous consensus: {hit}/{len(ref)} = {hit / max(1, len(ref)):.2f}")
+    for cls in ("fail", "partial", "success"):
+        ref = [i for i, c in cons.items() if i in got and c.get("outcome") == cls and c.get("outcome_votes") == 3]
+        print(f"  outcome recall {cls:8s} {sum(got[i]['outcome'] == cls for i in ref)}/{len(ref)}")
+    two: dict[str, dict[str, dict]] = {"sonnet": {}, "gpt": {}}
+    for w in two:
+        for f in glob.glob(os.path.join(a.eval, f"labels_{w}_*.jsonl")):
+            with open(f) as fh:
+                for line in fh:
+                    if line.strip():
+                        r = json.loads(line)
+                        r["difficulty"] = str(r.get("difficulty"))
+                        two[w][r["item"]] = r
+    if two["sonnet"] and two["gpt"]:
+        print("  against the items where sonnet and gpt agree (2 families, the judge has no vote):")
+        for fld in ENUMS:
+            ref = [(i, two["sonnet"][i].get(fld)) for i in got if i in two["sonnet"] and i in two["gpt"] and two["sonnet"][i].get(fld) == two["gpt"][i].get(fld)]
+            hit = sum(got[i][fld] == v for i, v in ref)
+            print(f"    {fld:16s} {hit}/{len(ref)} = {hit / max(1, len(ref)):.2f}")
+        for cls in ("fail", "partial", "success"):
+            ref = [i for i in got if i in two["sonnet"] and i in two["gpt"] and two["sonnet"][i].get("outcome") == cls == two["gpt"][i].get("outcome")]
+            print(f"    outcome recall {cls:8s} {sum(got[i]['outcome'] == cls for i in ref)}/{len(ref)}")
+    return 0
+
+
+def report() -> int:
+    rows = []
+    try:
+        with open(OUT) as fh:
+            rows = [json.loads(line) for line in fh if line.strip()]
+    except OSError:
+        pass
+    print(f"job outcomes: {len(rows)} labelled jobs in {OUT}")
+    fam = lambda m: next((k for k in ("haiku", "sonnet", "opus", "fable", "gpt") if k in (m or "")), "other")  # noqa: E731
+    for title, key in (("agent, model", lambda r: (r.get("agent"), fam(r.get("model")))), ("route arm", lambda r: r.get("route_arm") or "-"),
+                       ("xclass", lambda r: r.get("xclass")), ("task type", lambda r: r.get("task_type"))):
+        g: dict = collections.defaultdict(collections.Counter)
+        for r in rows:
+            g[key(r)][r.get("outcome")] += 1
+        print(f"by {title}:")
+        for k in sorted(g, key=str):
+            c = g[k]
+            n = sum(c.values())
+            print(f"  {str(k):28s} n={n:4d} success={c['success'] / n:.2f} partial={c['partial'] / n:.2f} fail={c['fail'] / n:.2f}")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--limit", type=int, default=0, help="maximum number of jobs in this run (0 = all)")
+    ap.add_argument("--group", type=int, default=10, help="jobs in one judge call")
+    ap.add_argument("--max-age-days", type=float, default=30)
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--strict", action="store_true", help="exit 1 when a job got no label")
+    ap.add_argument("--eval", metavar="DIR")
+    ap.add_argument("--report", action="store_true")
+    a = ap.parse_args()
+    if a.report:
+        return report()
+    try:
+        return evaluate(a) if a.eval else run(a)
+    except Exception as e:  # fail-open: the nightly pass must not stop on this tool
+        print(f"job outcome labels: stopped ({type(e).__name__}: {str(e)[:120]})", file=sys.stderr)
+        return 1 if a.strict else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

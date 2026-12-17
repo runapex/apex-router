@@ -13,6 +13,9 @@ One fail-open pass over everything that adapts to measured evidence:
   4. JUDGE PROBE      — if a judge endpoint is configured, drift-check the pinned chain
                         judge against its frozen probe set (scripts/judge_probe.py).
 
+  5. JOB OUTCOMES     — opt-in (marker file labels/job_outcomes.on): outcome labels for the ended pi
+                        sub-agent jobs from a cheap judge model (scripts/job_outcome_labels.py).
+
 Every step is independently fail-open: a step's failure degrades its own section of the
 digest, never the run. Pure orchestration — the measurement logic lives in the tools.
 
@@ -241,6 +244,20 @@ def _refusals_section() -> str:
     return line
 
 
+def _job_outcomes_section(home: Path | None = None) -> str:
+    """Label the ended pi jobs that have no outcome label (scripts/job_outcome_labels.py). Opt-in: the step
+    sends the brief and the final report of each job to the judge model through the local proxy, so it runs
+    only when the marker file <apex home>/labels/job_outcomes.on exists. Never raises."""
+    try:
+        base = home if home is not None else Path(os.environ.get("APEX_ROUTER_HOME") or Path.home() / ".apex-router")
+        if not (base / "labels" / "job_outcomes.on").is_file():
+            return "  (skipped: opt-in; create labels/job_outcomes.on in the apex-router home to start)"
+        rc, out = _run_script("job_outcome_labels.py", "--limit", "400", timeout=1500)
+        return "```\n" + (out or f"(exit {rc})") + "\n```"
+    except Exception as e:  # noqa: BLE001
+        return f"  (unavailable: {type(e).__name__})"
+
+
 def run(*, now: float | None = None) -> str:
     """Run all nightly steps; return the Markdown digest section. Never raises."""
     now = time.time() if now is None else now
@@ -279,6 +296,9 @@ def run(*, now: float | None = None) -> str:
 
     parts.append("### codex venue context watch (DECISION-kimi-codex-routing)")
     parts.append(_codex_context_watch(now))
+
+    parts.append("### job outcome labels (pi sub-agent jobs)")
+    parts.append(_job_outcomes_section())
 
     parts.append("### judge drift probe")
     if not (os.environ.get("CODEQA_JUDGE_BASE") or os.environ.get("CHAIN_JUDGE_URL")):

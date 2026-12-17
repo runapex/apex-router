@@ -1,0 +1,122 @@
+"""scripts/job_outcome_labels.py: reply parsing, the pending filter, the nightly opt-in. No network."""
+import importlib.util
+import io
+import json
+from pathlib import Path
+
+import pytest
+
+SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "job_outcome_labels.py"
+
+
+@pytest.fixture()
+def mod(tmp_path, monkeypatch):
+    spec = importlib.util.spec_from_file_location("job_outcome_labels", SCRIPT)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    monkeypatch.setattr(m, "APEX", str(tmp_path))
+    monkeypatch.setattr(m, "JOB_GLOBS", [f"{tmp_path}/pi-jobs/*/meta.json"])
+    monkeypatch.setattr(m, "OUT", f"{tmp_path}/labels/job_outcomes.jsonl")
+    return m
+
+
+def _row(item, **over):
+    r = {"item": item, "task_type": "debug", "difficulty": 2, "xclass": "X0", "has_test_oracle": "yes",
+         "outcome": "success", "evidence": "test_pass", "conf": 0.9}
+    r.update(over)
+    return json.dumps(r)
+
+
+def _fake_urlopen(text):
+    class R(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+    return lambda req, timeout=0: R(json.dumps({"content": [{"type": "text", "text": text}], "usage": {"input_tokens": 5}}).encode())
+
+
+def test_ask_keeps_only_valid_rows_of_the_asked_items(mod, monkeypatch):
+    text = "\n".join([
+        "Here are the labels:",            # prose line: ignored
+        _row("a"),                          # valid
+        _row("b", outcome="great"),         # bad enum: dropped
+        _row("zzz"),                        # not asked: dropped
+        _row("a", outcome="fail"),          # second row for one item: the first stays
+        "{not json",                        # broken line: ignored
+        "```" + _row("c", conf="x") + "```",  # code fence and a bad conf: kept, conf 0.5
+    ])
+    monkeypatch.setattr(mod.urllib.request, "urlopen", _fake_urlopen(text))
+    rows, usage = mod.ask("http://127.0.0.1:1", "k", [{"item": "a"}, {"item": "b"}, {"item": "c"}])
+    got = {r["item"]: r for r in rows}
+    assert set(got) == {"a", "c"}
+    assert got["a"]["outcome"] == "success" and got["a"]["difficulty"] == "2"
+    assert got["c"]["conf"] == 0.5
+    assert usage == {"input_tokens": 5}
+
+
+def _job(tmp_path, jid, **over):
+    d = tmp_path / "pi-jobs" / jid
+    d.mkdir(parents=True)
+    meta = {"id": jid, "kind": "pi", "state": "done", "agent": "worker", "cwd": "/x/repo", "created": 2_000_000_000_000,
+            "task": "TASK: fix the parser and run the tests. " * 3, "usage": {"turns": 7},
+            "argv": ["pi", "--model", "m-sonnet", "--thinking", "high"], "route_arm": "worker-sonnet-test", "route_eligible": True}
+    meta.update(over)
+    (d / "meta.json").write_text(json.dumps(meta))
+    (d / "result.md").write_text("CHANGED x TESTED 3 passed")
+    return meta
+
+
+def test_pending_filters_and_carries_no_text_into_the_facts(mod, tmp_path, monkeypatch):
+    monkeypatch.setattr(mod.time, "time", lambda: 2_000_000_100.0)
+    _job(tmp_path, "j1")
+    _job(tmp_path, "j2", state="running")           # not ended
+    _job(tmp_path, "j3", kind="xval")                # not a pi job
+    _job(tmp_path, "j4", task="short")               # no real brief
+    _job(tmp_path, "j5", created=1_000_000_000_000)  # too old
+    _job(tmp_path, "j6")
+    (tmp_path / "labels").mkdir()
+    (tmp_path / "labels" / "job_outcomes.jsonl").write_text(json.dumps({"job": "j6"}) + "\n")  # labelled already
+    todo = mod.pending(30, 0)
+    assert [f["job"] for _, f in todo] == ["j1"]
+    item, facts = todo[0]
+    assert item["brief"].startswith("TASK:") and item["final_report"].startswith("CHANGED")
+    assert facts["model"] == "m-sonnet" and facts["route_arm"] == "worker-sonnet-test" and facts["turns"] == 7
+    assert "task" not in facts and "brief" not in facts and "final_report" not in facts
+
+
+def test_run_writes_labels_without_text_and_is_fail_open(mod, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(mod.time, "time", lambda: 2_000_000_100.0)
+    _job(tmp_path, "j1")
+    _job(tmp_path, "j2")
+    monkeypatch.setattr(mod, "proxy", lambda: ("http://127.0.0.1:1", "k"))
+    monkeypatch.setattr(mod.urllib.request, "urlopen", _fake_urlopen(_row("j1", outcome="partial")))  # j2 gets no row
+    a = type("A", (), {"max_age_days": 30, "limit": 0, "group": 10, "dry_run": False, "strict": False})()
+    assert mod.run(a) == 0
+    rows = [json.loads(x) for x in Path(mod.OUT).read_text().splitlines()]
+    assert [r["job"] for r in rows] == ["j1"] and rows[0]["outcome"] == "partial" and rows[0]["labeler"].startswith(mod.JUDGE)
+    assert "fix the parser" not in Path(mod.OUT).read_text() and "CHANGED" not in Path(mod.OUT).read_text()
+    assert [f["job"] for _, f in mod.pending(30, 0)] == ["j2"]  # the next run takes it again
+    a.strict = True
+    assert mod.run(a) == 1
+
+
+def test_proxy_refuses_a_base_url_that_is_not_local(mod, tmp_path, monkeypatch):
+    p = tmp_path / "models.json"
+    p.write_text(json.dumps({"providers": {"foundry": {"baseUrl": "https://example.com", "apiKey": "k"}}}))
+    monkeypatch.setattr(mod, "MODELS_JSON", str(p))
+    with pytest.raises(RuntimeError):
+        mod.proxy()
+
+
+def test_nightly_step_is_opt_in(tmp_path, monkeypatch):
+    from apex_router import nightly
+    calls = []
+    monkeypatch.setattr(nightly, "_run_script", lambda *a, **k: (calls.append(a), (0, "ok"))[1])
+    assert "skipped" in nightly._job_outcomes_section(tmp_path)
+    assert calls == []
+    (tmp_path / "labels").mkdir()
+    (tmp_path / "labels" / "job_outcomes.on").write_text("")
+    assert "ok" in nightly._job_outcomes_section(tmp_path)
+    assert calls and calls[0][0] == "job_outcome_labels.py"
