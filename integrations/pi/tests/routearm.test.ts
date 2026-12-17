@@ -73,13 +73,13 @@ test("routearm e: scout splits at 0.5; sonnet with thinking medium unless the ca
 	assert.equal(pickRouteArm(inp({ agent: "scout", random: 0.1, task: "run pytest" })).eligible, false);
 });
 
-test("routearm f: an eligible worker takes sonnet-test below 0.2; thinking stays", () => {
+test("routearm f: an eligible worker takes sonnet-test below 0.5; thinking stays", () => {
 	const t = "Run pytest -q and fix the failures.";
 	const r = pickRouteArm(inp({ task: t, random: 0 }));
 	assert.deepEqual(r, { arm: "worker-sonnet-test", model: MODEL_SONNET, provider: "foundry", thinking: "high", eligible: true });
-	assert.equal(pickRouteArm(inp({ task: t, random: 0.1999999 })).arm, "worker-sonnet-test");
-	assert.equal(pickRouteArm(inp({ task: t, random: 0.2 })).arm, "worker-opus"); // r' = 0
-	assert.equal(pickRouteArm(inp({ task: t, random: 0.2, callerThinking: "low" })).arm, "worker-opus"); // thinking alone is not explicit
+	assert.equal(pickRouteArm(inp({ task: t, random: 0.4999999 })).arm, "worker-sonnet-test");
+	assert.equal(pickRouteArm(inp({ task: t, random: 0.5 })).arm, "worker-opus"); // r' = 0
+	assert.equal(pickRouteArm(inp({ task: t, random: 0.5, callerThinking: "low" })).arm, "worker-opus"); // thinking alone is not explicit
 	assert.equal(pickRouteArm(inp({ task: t, random: 0.1, callerThinking: "low" })).thinking, "low");
 	// eligible but the parent is not fable: rule g does not apply, rule h gives inherit
 	const nf = pickRouteArm(inp({ task: t, random: 0.5, parentModel: MODEL_OPUS }));
@@ -91,20 +91,20 @@ test("routearm f: an eligible worker takes sonnet-test below 0.2; thinking stays
 	assert.equal(rv.eligible, false);
 });
 
-test("routearm f+g: split of one random number keeps exact probabilities (r' = (r-0.2)/0.8)", () => {
+test("routearm f+g: split of one random number keeps exact probabilities (r' = (r-0.5)/0.5)", () => {
 	const t = "Then run node --test integrations/pi/tests/*.test.ts.";
-	// r' < 0.5  <=>  r < 0.6
-	assert.equal(pickRouteArm(inp({ task: t, random: 0.5999999 })).arm, "worker-opus");
-	assert.equal(pickRouteArm(inp({ task: t, random: 0.6000001 })).arm, "worker-inherit"); // 0.6 itself: float rounding
+	// r' < 0.5  <=>  r < 0.75
+	assert.equal(pickRouteArm(inp({ task: t, random: 0.7499999 })).arm, "worker-opus");
+	assert.equal(pickRouteArm(inp({ task: t, random: 0.75 })).arm, "worker-inherit");
 	assert.equal(pickRouteArm(inp({ task: t, random: BELOW_ONE })).arm, "worker-inherit");
-	// a grid count: 20 % sonnet-test, 40 % opus, 40 % inherit
+	// a grid count: 50 % sonnet-test, 25 % opus, 25 % inherit
 	const n = 100_000;
 	const count: Record<string, number> = {};
 	for (let k = 0; k < n; k++) {
 		const a = pickRouteArm(inp({ task: t, random: (k + 0.5) / n })).arm;
 		count[a] = (count[a] ?? 0) + 1;
 	}
-	assert.deepEqual(count, { "worker-sonnet-test": 20_000, "worker-opus": 40_000, "worker-inherit": 40_000 });
+	assert.deepEqual(count, { "worker-sonnet-test": 50_000, "worker-opus": 25_000, "worker-inherit": 25_000 });
 });
 
 test("routearm g: worker and reviewer under a fable parent split at 0.5; thinking stays", () => {
@@ -164,7 +164,7 @@ test("routearm D7: routeNote only when the arm changed the model", () => {
 
 test("routearm xval 3x9v: an inherited thinking level that the new model does not accept (max) becomes high; inherit arms keep it", () => {
 	const fable = { parentModel: "it-entra-claude-fable-5-2", parentProvider: "foundry", parentThinking: "max" };
-	// eligible worker, r < 0.2 -> sonnet
+	// eligible worker, r < 0.5 -> sonnet
 	const a = pickRouteArm(inp({ agent: "worker", task: "run pytest", random: 0.1, ...fable }));
 	assert.equal(a.arm, "worker-sonnet-test");
 	assert.equal(a.thinking, "high");

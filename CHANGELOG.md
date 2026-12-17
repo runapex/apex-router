@@ -6,7 +6,7 @@ next tag will carry.
 
 ## 0.4.2 — unreleased
 
-- pi `apex-agents` (route A/B, owner-approved): when no model is set, `agent_spawn` picks a route arm (`lib/routearm.ts`): scout to sonnet (50 %), worker with a test command to sonnet (20 %), worker or reviewer under fable to opus (50 %). `meta.json` records `route_arm`, `route_eligible`, `parent_model`. `APEX_ROUTE_AB=0` stops the test.
+- pi `apex-agents` (route A/B, owner-approved): when no model is set, `agent_spawn` picks a route arm (`lib/routearm.ts`): scout to sonnet (50 %), worker with a test command to sonnet (50 %; 20 % until the owner decision of 2026-12-17), worker or reviewer under fable to opus (50 %). `meta.json` records `route_arm`, `route_eligible`, `parent_model`. `APEX_ROUTE_AB=0` stops the test.
 - **fable tier: claude-fable-5-2 on foundry.** The gateway serves `it-entra-claude-fable-5-2` (probe
   2026-11-24); `fable-5-1` was never on foundry, and the `anthropic` provider has no key here, so
   `>>fable` could not run. The `fable` tier is now `claude-fable-5-2` and the family uses `foundry`.

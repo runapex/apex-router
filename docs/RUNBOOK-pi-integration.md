@@ -343,12 +343,12 @@ Rules (the first rule that matches applies):
 | c | the caller or the agent definition sets `model` or `provider` | `explicit` | no change |
 | d | the parent provider is not `foundry` | `inherit-other` | no change |
 | e | agent `scout` | `scout-sonnet` (50 %) or `scout-inherit` | `it-entra-claude-sonnet-5-5`, thinking `medium` unless the caller sets it |
-| f | agent `worker` and the task names a test command | `worker-sonnet-test` (20 %) | `it-entra-claude-sonnet-5-5`, thinking unchanged |
+| f | agent `worker` and the task names a test command | `worker-sonnet-test` (50 %) | `it-entra-claude-sonnet-5-5`, thinking unchanged |
 | g | agent `worker` or `reviewer` and the parent model is fable | `<agent>-opus` (50 %) or `<agent>-inherit` | `it-entra-claude-opus-5-5`, thinking unchanged |
 | h | all other cases | `inherit` | no change |
 
 Test commands: `pytest`, `rspec`, `jest`, `vitest`, `npm test`, `npm run test`, `node --test`, `go test`, `cargo test`, `make test`, `bundle exec`, `unittest`, `scripts/test.sh`.
-Rules f and g use one random number. An eligible worker that is not in rule f uses `(r - 0.2) / 0.8` for rule g.
+Rules f and g use one random number. An eligible worker that is not in rule f uses `(r - 0.5) / 0.5` for rule g.
 An error in the arm choice never stops a spawn. The job then gets the old model and the arm `error`.
 
 Fields in `meta.json`:

@@ -12,16 +12,16 @@
  *   d. parent provider is not "foundry"             -> arm "inherit-other" (change nothing)
  *   e. agent "scout": r < 0.5 -> "scout-sonnet" (sonnet; thinking "medium" unless the caller set it),
  *      else "scout-inherit"
- *   f. agent "worker", task names a test command (eligible): r < 0.2 -> "worker-sonnet-test" (sonnet;
+ *   f. agent "worker", task names a test command (eligible): r < 0.5 -> "worker-sonnet-test" (sonnet;
  *      thinking unchanged)
  *   g. agent "worker" or "reviewer", parent model id contains "fable": r' < 0.5 -> "<agent>-opus" (opus;
  *      thinking unchanged), else "<agent>-inherit"
  *   h. all other cases                              -> arm "inherit"
  *
  * Random split for f and g (one number, exact probabilities): with r uniform on [0,1),
- *   an eligible worker takes rule f when r < 0.2. Else r' = (r - 0.2) / 0.8, which is uniform on [0,1)
- *   given r >= 0.2, and rule g uses r'. A worker that is not eligible uses r' = r.
- *   So P(f) = 0.2 and P(g-opus | not f) = 0.5 exactly (up to float rounding at the edge).
+ *   an eligible worker takes rule f when r < 0.5. Else r' = (r - 0.5) / 0.5, which is uniform on [0,1)
+ *   given r >= 0.5, and rule g uses r'. A worker that is not eligible uses r' = r.
+ *   So P(f) = 0.5 and P(g-opus | not f) = 0.5 exactly (up to float rounding at the edge).
  *
  * D8: any exception gives the old behaviour (caller ?? definition ?? parent) with arm "error".
  */
@@ -32,7 +32,7 @@ export const MODEL_OPUS = "it-entra-claude-opus-5-5";
 export const MODEL_FABLE = "it-entra-claude-fable-5-2";
 
 export const P_SCOUT_SONNET = 0.5;
-export const P_WORKER_SONNET_TEST = 0.2;
+export const P_WORKER_SONNET_TEST = 0.5; // owner decision 2026-12-17: 0.2 -> 0.5 (the test-command regex matches few briefs)
 export const P_OPUS = 0.5;
 
 /** Test commands (D4). Case-insensitive, word boundaries on both ends. */
