@@ -1,0 +1,295 @@
+# Harness review: routing, caching, decisions, local models, cost, quality (2026-12-17)
+
+Status: research. Task class X0 (read-only analysis, local file). No xval. No code changed.
+
+## 1. Data used
+
+| Source | Size | Span |
+|---|---|---|
+| `~/.pi/agent/sessions` (main sessions and sub-agent sessions) | 1,359 files, 94,986 model calls | 2026-08 to 2026-12-17 |
+| `~/.apex-router/pi-jobs` + `pi-jobs-archive` (`meta.json`) | 2,212 jobs (1,186 pi, 1,026 xval) | 2026-10-14 to 2026-12-17 |
+| `apex-router` readouts: `route-readout`, `route-advise`, `route-check`, `xval stats`, `labels report`, `agent-runs report`, `zeno report`, `retry-ab report`, `cache_report.py` | - | run 2026-12-17 |
+| Docs digest (17 files in `docs/`, `POLICY.md`, `CHANGELOG.md`) | sonnet scout, job `ir5c` | - |
+| Other projects (`~/dev/ml/rsi`, `logmine`, `sec`, `ornith`, `wsp_check`, `~/.apex-router/{panel,overthink,labels,...}`) | sonnet scout, job `x2s5` | - |
+| Local-model search (Hugging Face API, arXiv API) | sonnet scout, job `x21x` | - |
+
+The scout tables are not checked by hand. The numbers in sections 2 to 4 are from my own scripts on the raw files.
+
+## 2. Findings
+
+### F1. The two price tables disagree. The routing direction depends on which one is correct.
+
+| Model | `~/.pi/agent/models.json` (in / cache read / out, USD per 1M) | `model_registry.py` `prices` (read 2026-10-17) |
+|---|---|---|
+| opus-5-5 | 15 / 1.50 / 75 | 4 / 0.20 / 20 |
+| sonnet-5-5 | 3 / 0.30 / 15 | 2 / 0.10 / 10 |
+| fable-5-2 | 10 / 0.25 / 50 (provisional) | 10 / 0.25 / 50 (provisional, 5.1 list price) |
+
+Effects:
+- All pi cost numbers (`usage.cost`, `agent-runs report`, `max_cost` caps) use the pi table.
+- With the pi table, a fable call costs less than an opus call ($0.17 against $0.47).
+- With the registry table, a fable call costs 2.0 to 3.6 times an opus call ($0.172 against $0.048 for sub-agents).
+- 175 jobs hit the 85 % cost cap and 46 jobs were killed on cost. If the pi opus price is too high, the opus caps fired 3 to 4 times too early.
+- An earlier doc names a third opus price: 5 / 0.50 / 25 (`2026-09-07-cache-routing.md:70`, open).
+- pi prices a cache write at 1.25 x input. All writes are 1-hour writes now (`cacheWrite1h` = 100 % of `cacheWrite`). The real factor is 2 x.
+
+### F2. Spend, last 30 days (2026-11-17 to 2026-12-17)
+
+| Group | Calls | Cache read | Cache write | Output | USD (pi table) | USD (registry table, write at 2 x) |
+|---|---|---|---|---|---|---|
+| sub-agents, fable-5-2 | 19,535 | 2,779 M | 74 M | 23.6 M | 3,353 | 3,353 |
+| main, fable-5-2 | 9,101 | 1,772 M | 34 M | 10.2 M | 1,637 | 1,637 |
+| sub-agents, opus-5-5 | 6,302 | 523 M | 14 M | 4.3 M | 1,524 | 302 |
+| main, opus-5-5 | 2,097 | 393 M | 8 M | 1.8 M | 968 | 180 |
+| sub-agents, sonnet-5-5 | 97 | 4 M | 0 | 0.1 M | 5 | 3 |
+| Total | | | | | 7,486 | 5,474 |
+
+- Sub-agents are 67 % of the spend (registry table). In the full history the main sessions were 70 %.
+- Fable is 91 % of the spend (registry table). It became the session model in week 47. Each child gets the parent model.
+- Cost parts for fable: write 43 %, output 34 %, read 23 %.
+
+### F3. Sub-agent routing: the rule is prose, the default is the parent model
+
+All 1,186 pi jobs got an explicit `--model`. The value is the parent model when the caller sets none.
+
+| Role | Model | Jobs | Done rate | Median USD (pi table) | Sum USD |
+|---|---|---|---|---|---|
+| worker | opus-5-5 | 485 | 0.83 | 12.15 | 6,892 |
+| worker | fable-5-2 | 258 | 0.82 | 10.41 | 2,857 |
+| worker | sonnet-5-5 | 65 | 0.91 | 0.90 | 128 |
+| scout | fable-5-2 | 142 | 0.95 | 0.19 | 261 |
+| scout | opus-5-5 | 53 | 0.94 | 4.45 | 256 |
+| scout | sonnet-5-5 | 19 | 1.00 | 0.27 | 9 |
+| scout | haiku-4-5 | 13 | 1.00 | 0.01 | 0.13 |
+| reviewer | fable-5-2 | 30 | 1.00 | 6.48 | 218 |
+| reviewer | opus-5-5 | 47 | 0.94 | 2.79 | 187 |
+| reviewer | sonnet-5-5 | 41 | 1.00 | 0.33 | 15 |
+
+- 195 of 228 scouts (86 %) ran on a heavy model. The coordinator table says haiku or sonnet.
+- 92 % of the workers ran on a heavy model.
+- Sonnet workers cost 4 to 6 times less at the same number of turns. The tasks are not the same (selection), so the done rate proves nothing.
+- Other evidence for cheap tiers: sonnet reviewer $1.01 against $16.54 with 10 % false findings (pd_po, n=15). Haiku 8/8 = opus 8/8 on small codegen with tests (AMR bench). `route-advise`: debug (n=152) and review (n=56) favour a cheap start on cost.
+- `route-readout` has 20 task types; 8 are one-off `xval-*` names. The type field has no fixed list.
+
+### F4. Waste in sub-agent jobs (full history, pi table)
+
+| Item | Jobs | USD | Share of sub-agent spend |
+|---|---|---|---|
+| Capped (85 % cap, final report written) | 175 | 3,495 | 32 % |
+| Not done (all causes) | 156 | 1,672 | 15 % |
+| of these: killed on cost, no report | 46 | 756 | 7 % |
+| of these: idle or wall time-out | 49 | 481 | 4 % |
+| of these: API key auth failed | 20 | 142 | 1 % |
+
+The top 20 % of jobs make 53 % of the cost. A job that goes above 50 turns has a median cost of $12 to $18.
+
+### F5. Caching
+
+| Item | Value | State |
+|---|---|---|
+| Cache hit rate, all pi calls | 94 % to 98 % by model | good |
+| Cold rewrite after a 5 to 60 min gap | 85 % of gaps until 2026-11-03; 1 % from 2026-11-16 | fixed (1-hour TTL) |
+| Write / read token ratio | 0.05 to 0.08 before; 0.02 now | good |
+| 1-hour TTL, main sessions, December | premium 10 M, saving 36 M (base-token units) | net +26 M: keep |
+| 1-hour TTL, sub-agents, December | premium 52 M, saving 30 M | net -22 M: change to 5 min |
+| Compaction summary calls | 82 events, $183, cache read 0 | P3 (cache-prefix summary) is open |
+| Compaction trigger | 351 k tokens (400 k - 49,152) | calls above 200 k: 18 % of spend now |
+
+Note: I found the 5 to 60 min rewrite first as "57 % of all write tokens". The split by month showed that the 1-hour TTL removed it in November.
+The sub-agent result is new. Sub-agents wait more than 5 min in only 195 of 18,975 calls, but all their writes pay the 1-hour price.
+
+### F6. Decision making
+
+| Item | Value | Effect |
+|---|---|---|
+| Outcome labels | 16 of 818 tasks labelled (2 %); all 16 are "success" | No quality signal. `route-advise` is cost-only. |
+| Judge | 0.90 on gold; always-success baseline 0.86 to 0.93; fail recall 1/3 | The judge adds almost nothing on failures. |
+| `route_log` | `passed: null`, `label_pending: true` on agent rows | The outcome is never joined. |
+| `review-gate report` | empty | No reviewer precision. |
+| xval | 1,021 judge runs; 35 % NO-GO; policy X0 to X3 active since 12-10 | `xclass` is in only 19 `meta.json` files. No "defect after GO" measure. |
+| xval class | from keywords; about 5 of 14 wrong in a sample | A classifier is a real use for a local model. |
+| RSI outside score | 1 of 4 loops has one (pd_po, at ceiling); no held-out set for any loop (R5) | R2 and R5 are not met for 3 loops. |
+| `retry-ab` | 0 randomised rows; `APEX_RETRY_AB` is off | No result possible. |
+| `apex-router status` | "ornith=available (tier=27b)"; port 8080 gives no reply; owner unloaded the model on 11-03 | The status is stale. |
+| Working tree | fable-5-2 change (6 files) not committed since 11-24 | Installed code and repo differ. |
+| Docs | 16 statements conflict between files (list in the scout result, job `ir5c`) | Decisions are hard to find. |
+
+### F7. Local models
+
+Measured here:
+
+| Model | Use | Result |
+|---|---|---|
+| ornith:35b | outcome judge | 0.90 (64/71), 1.3 s per task; fail recall 1/3 |
+| ornith:35b | codegen, thinking off | 4/4 on small functions |
+| qwen3.8:27b-mlx | security audit | 3/6; said "real" for all 6 |
+| qwen3.8:27b-mlx | review pre-filter | p90 43 s; 35/35 review jobs escalated |
+| gpt-oss:20b | judge | 0.46 to 0.77 |
+| Qwen3.5-0.8B | maths, thinking on | loops in 86 % of items |
+| nomic-embed-text | P6 world model | 1.5 % gain: rejected |
+| Offload lanes | saving | 1 saving call in 92 |
+
+Not measured: ModernBERT, bge-small, LFM2, Falcon-H1, granite, Jamba (all in the Hugging Face cache).
+
+Literature (in `2026-10-12-lit-routing.md` and new arXiv ids 2612.19911, 2605.02241, 2610.07354):
+1. A router that sees only the prompt gives little gain above random.
+2. kNN on embeddings is as good as a trained router at about 500 labels.
+3. The confidence of the cheap model on its own answer is the stronger escalation signal.
+
+Candidates (no published latency for any; a local bench is necessary):
+
+| Decision | First choice | Second | Why |
+|---|---|---|---|
+| Brief class, xval class X0 to X3 | ModernBERT-base (149 M, Apache, cached) + kNN or a linear head | LFM2.5-Encoder-350M (GLUE mean 81.0 against 78.2; LFM licence) | encoder: one forward pass, no generation |
+| Embedding for memory and code search | Qwen3-Embedding-0.6B (Apache, MLX 4-bit) | embeddinggemma-300m (MLX; Gemma licence) | compare with nomic-embed-text on our queries |
+| Rule or id match in a compaction summary | Qwen3-Reranker-0.6B (MLX) | NLI head on ModernBERT | the word-overlap check was wrong in both directions |
+| Outcome judge | Qwen3-4B-Instruct-2507 (no thinking mode) | Qwen3.5-2B | must beat fail recall 1/3; else do not build |
+
+The limit is labels, not the model: 16 weak labels, 84 gold rows, 19 jobs with `xclass`.
+
+## 3. Proposals, in order of value
+
+| # | Change | Class | Effect (30 days, estimate) | Proof needed |
+|---|---|---|---|---|
+| P1 | Settle the price table (D1). Use one table for pi, the registry and the caps. Price 1-hour writes at 2 x. | owner decision | Makes every cost number and cap correct. | The invoice or the gateway rate card. |
+| P2 | Role defaults in `integrations/pi/lib/agentdefs.ts`: scout = sonnet-5-5 medium; reviewer and worker = opus-5-5 high; fable only when the caller names it. The parent model is no longer the default. | X2 | Registry table: about -$2,400 of $3,353 (sub-agent fable calls at the opus rate). Scout part alone: about -85 % of scout cost with both tables. | D1. Then 2 weeks of done rate and capped rate by role, before and after. |
+| P3 | Cheap-start for workers with a test oracle: start on sonnet when the brief names a test command; escalate on a failed test. Randomise 1 in 5 eligible jobs first (`explore` note in `route-log`). | X2 | Unknown. Sonnet costs 4 to 6 times less at equal turns. | Randomised arm: pass rate of the named test, cost, turns. Minimum 30 jobs in each arm. |
+| P4 | 5-minute cache TTL for sub-agents (`cacheRetention` short for children), 1-hour TTL for main sessions. | X2 | +22 M base-token units in 17 days: about $13 each day at the fable price. | Find where pi sets `long` now (the env var is not set). Compare write premium and gap savings one week later. |
+| P5 | Join outcomes: write `state`, `capped`, turns, cost and the test result of each job into `route_log` (`passed` field). Fixed list for `task_type`. Record `xclass` on each spawn, not only on xval jobs. | X2 | No direct saving. Gives the label that P3, P7 and `route-advise` need. | `labels report` shows more than 2 % labelled after 2 weeks. |
+| P6 | Cost cap from the brief: set `max_cost` from the role and the median of earlier jobs in that folder; give a turn budget in the brief. Stop "killed on cost with no report": write the report at the hard stop too. | X2 | Part of $756 (killed, no report) and of the 32 % capped spend. | Capped share and killed share by role, 30 days. |
+| P7 | Local classifier bench (1 day): label 300 briefs by hand (role, tier needed, X class). Compare kNN on nomic, kNN on Qwen3-Embedding-0.6B, ModernBERT-base head. Record accuracy, p50 latency, memory. | X0 | Replaces the keyword X class (about 36 % wrong in the sample). | Held-out accuracy above the keyword rule by more than the CI; latency below 300 ms. |
+| P8 | Compaction: build P3 (cache-prefix summary) and test a 250 k trigger on main sessions. | X2 | Summary cost $183 -> about $56. Trigger: up to 20 % of main input tokens (older estimate). | 5 live events for the summary; one week A/B for the trigger with the id-recall check. |
+| P9 | Hygiene: commit or drop the fable-5-2 diff; correct `status` for the local model; set `APEX_RETRY_AB=1` or delete the readout; resolve the 16 doc conflicts in one decisions file. | X1/X2 | Trust in the readouts. | - |
+
+Not proposed:
+- A prompt-only difficulty router. The literature and the teacher experiment (student rho 0.71 = length only) say it does not work.
+- More local generation lanes. The offload data shows 1 saving call in 92, and the 27 B model does not fit this machine.
+- A keep-alive ping. It was measured as not worth it (`PLAN-system-design-optimizations.md:125`).
+
+## 4. Owner decisions needed
+
+| # | Decision |
+|---|---|
+| D1 | Which opus-5-5 and sonnet-5-5 prices are correct: 15/1.50/75 and 3/0.30/15 (pi), or 4/0.20/20 and 2/0.10/10 (registry)? What is the fable-5-2 price? |
+| D2 | P2: may sub-agents stop inheriting fable? Which model is the worker default? |
+| D3 | P3: OK for a randomised sonnet arm on test-verified worker jobs? |
+| D4 | P7: who labels the 300 briefs (owner blind sample or a second model family)? |
+
+## 5. Limits of this review
+
+1. All USD values are recorded estimates from a price table, not billing.
+2. Savings in section 3 are estimates. P2 assumes equal calls and tokens on the new model.
+3. Done rate is not quality. No finding here measures answer correctness.
+4. The three scout results were not checked line by line. The local-model table has no local latency numbers.
+5. Claude Code and Codex traffic is only in the proxy readouts (7 days, $1,622 modeled), not in sections F2 to F5.
+
+## 6. Part 2: work done after the owner decisions (2026-12-17)
+
+Owner decisions: D1 use approximate ratios; D2 my decision, as an A/B test; D3 yes; D4 a fleet of agents with cross-validation; plus "try haiku for the labels and compare".
+
+### 6.1 Prices (P1)
+
+Source: the pricing page `platform.claude.com/docs/en/about-claude/pricing`, read 2026-12-17 (USD per 1M tokens).
+
+| Model | Input | Output | Cache read | 5-min write | 1-hour write | Ratio class (input, write, output) | Ratio class (read) |
+|---|---|---|---|---|---|---|---|
+| haiku-5-5 | 0.10 | 0.50 | 0.01 | 0.125 | 0.20 | 0.05 | 0.1 |
+| haiku-4-5 | 1 | 5 | 0.10 | 1.25 | 2 | 0.5 | 1 |
+| sonnet-5-5 | 2 | 10 | 0.10 | 2.50 | 4 | 1 | 1 |
+| opus-5-5 | 4 | 20 | 0.20 | 5 | 8 | 2 | 2 |
+| fable-5-2 | 8 | 40 | 0.20 | 10 | 16 | 4 | 2 |
+
+- The registry table was correct for opus and sonnet. The pi table was wrong (opus 3.75 times too high, cache read 7.5 times).
+- Changed: `~/.pi/agent/models.json` cost fields of the 5 models (`cacheWrite` = the 1-hour price). Backup: `models.json.bak-20261217-prices`.
+- Changed: `model_registry.py` fable-5-2 = 8 / 0.20 / 40.
+- Effect: a `max_cost` value now lets an opus job do about 3 to 4 times more work than before. The cap is now in real USD.
+
+### 6.2 Cache TTL for sub-agents (P4): not possible from the client
+
+Probe through the proxy (one request each, new prefix of 19.8 k tokens):
+
+| Model | `cache_control` with no ttl | with `ttl: "5m"` |
+|---|---|---|
+| haiku-5-5 | 5-minute write | 5-minute write |
+| sonnet-5-5, opus-5-5, fable-5-2 | 1-hour write | 1-hour write |
+
+The upstream writes a 1-hour entry for the three large models also when the request asks for 5 minutes. P4 is closed. Each write on these models costs 2 x input.
+
+### 6.3 Labels (D4, P5, P7): 300 jobs, 4 labelers
+
+Data: `~/dev/ml/rsi/route_labels` (`LABEL_GUIDE.md`, `batch_*.jsonl`, `labels_*`, `consensus.json`, `compare.py`, `bench_local.py`).
+Sample: 300 of 1,172 pi jobs, stratified by role, model family and end state (cheap models and not-done jobs sampled 2 x). The labelers did not see the model.
+
+Agreement and cost (reference = the items where sonnet and gpt agree):
+
+| Labeler | task_type | difficulty | xclass | test oracle | outcome | Fail recall | List USD for 300 items |
+|---|---|---|---|---|---|---|---|
+| sonnet-5-5 vs gpt-6.1-sol (kappa) | 0.82 | 0.56 | 0.66 | 0.56 | 0.75 | - | 3.69 (sonnet) |
+| haiku-5-5 (accuracy) | 0.89 | 0.81 | 0.91 | 0.97 | 0.96 | 57/57 | 0.22 |
+| haiku-4-5 (accuracy) | 0.67 | 0.59 | 0.82 | 0.89 | 0.80 | 29/57 | 1.58 |
+
+- haiku-5-5 agrees with gpt as well as sonnet does (outcome: 0.88 against 0.85) at 6 % of the sonnet cost.
+- haiku-4-5 is not good enough: it finds half of the failures and gave "unknown" 39 times.
+- haiku-5-5 is a usable outcome judge. The local judge (ornith:35b) had fail recall 1/3.
+- Limit: haiku-5-5 and sonnet are one model family. The reference has no human label.
+
+Outcome against the end state (consensus of sonnet, gpt, haiku-5-5):
+
+| End state | n | success | partial | fail |
+|---|---|---|---|---|
+| done, not capped | 203 | 0.83 | 0.15 | 0.02 |
+| done, capped | 41 | 0.05 | 0.93 | 0.02 |
+| not done | 56 | 0.00 | 0.02 | 0.98 |
+
+Worker outcome by model (labels weighted back to the population mix of end states):
+
+| Model | Labels | success | partial | fail | Capped share (all jobs) |
+|---|---|---|---|---|---|
+| opus | 114 | 0.46 | 0.33 | 0.21 | 0.22 (+0.09 killed on cost) |
+| fable | 58 | 0.47 | 0.35 | 0.18 | 0.19 |
+| sonnet | 28 | 0.77 | 0.15 | 0.08 | 0.00 |
+
+Workers that finished clean, difficulty 3: opus 0.72 (n=40), fable 0.64 (n=25), sonnet 0.71 (n=14).
+
+- Fable workers are not better than opus workers. Fable costs 2 x on writes and output.
+- Sonnet workers are not worse on the tasks they got. This is not a randomised result.
+- The cost cap made the partial results: 93 % of capped jobs are "partial". The cap was in wrong USD (6.1).
+- X0 work: 0.80 success. X2 work: 0.41. X3 work: 0.00 (n=7).
+
+### 6.4 Local classifier bench (P7)
+
+Input: the brief (2,000 characters) and the role. 5 folds, grouped by folder (no folder is in train and test). Accuracy:
+
+| Method | task_type | difficulty | xclass | test oracle | Time per brief |
+|---|---|---|---|---|---|
+| Majority class | 0.21 | 0.76 | 0.56 | 0.66 | - |
+| Regex for test commands (in the A/B code) | - | - | - | 0.45 | 0 |
+| TF-IDF + logistic regression | 0.74 | 0.75 | 0.86 | 0.91 | below 1 ms |
+| nomic-embed-text + logistic regression | 0.80 | 0.81 | 0.89 | 0.95 | 46 ms |
+| Qwen3-Embedding-0.6B 4-bit (MLX) + logistic regression | 0.77 | 0.77 | 0.87 | 0.92 | 441 ms (not tuned) |
+| bge-small-en-v1.5 (MLX) + logistic regression | 0.72 | 0.79 | 0.88 | 0.94 | 240 ms (not tuned) |
+| haiku-5-5 (remote) | 0.89 | 0.81 | 0.91 | 0.97 | seconds |
+| haiku-4-5 (remote) | 0.67 | 0.59 | 0.82 | 0.89 | seconds |
+
+- nomic-embed-text with a logistic head is the best local method. It is in use already. No new model is necessary.
+- It is better than haiku-4-5 and near haiku-5-5 for xclass and the test oracle.
+- "Difficulty" has almost no signal above the majority class. This agrees with the literature.
+- ModernBERT-base and embeddinggemma did not run in `mlx-embeddings` 0.1.0. They are not measured.
+- The regex finds 15 % of the briefs with a test oracle (precision 0.93).
+
+### 6.5 Route arm A/B (P2, P3)
+
+- Code: `integrations/pi/lib/routearm.ts`, call in `apex-agents.ts`, fields `route_arm`, `route_eligible`, `parent_model` in `meta.json`. Readout: `python3 scripts/route_ab_report.py`.
+- Arms: scout to sonnet 50 %; worker with a test command (regex) to sonnet 20 %; worker or reviewer under a fable parent to opus 50 %. An explicit model is never changed. `APEX_ROUTE_AB=0` stops the test.
+- Review: xval X2 round 1 NO-GO (1 P1: inherited thinking `max` went to sonnet or opus). Fixed. Round 2 on the diff: GO. Tests: 260 pass (245 before).
+- State: merged to local `main` (`7eb10dc`). Not pushed. It is active in each pi session that starts or reloads after the merge.
+
+### 6.6 Open
+
+| # | Item |
+|---|---|
+| 1 | The sonnet arm for workers will fill slowly: the regex matches about 18 % of worker briefs, and the arm takes 20 % of these. |
+| 2 | P5: a nightly outcome label with haiku-5-5 (one job in each call is not validated; the 0.96 is for 50 jobs in one context). |
+| 3 | P6: measure the capped share again after one week with the corrected prices, before a change to the cap code. |
+| 4 | P8: compaction (cache-prefix summary, 250 k trigger) is not started. |
+| 5 | P9: `apex-router status` for the local model, `APEX_RETRY_AB`, the 16 doc conflicts. |
