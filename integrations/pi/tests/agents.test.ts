@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { JobManager, killTargets, resumeArgv, RESUME_TASK, TRANSIENT_START, type Meta, type Proc, type Spec } from "../lib/agents.ts";
+import { JobManager, killTargets, RESUME_DELAY_MS, RESUME_DELAYS, RESUME_OUTAGE_DELAY_MS, resumeArgv, resumeCause, RESUME_TASK, TRANSIENT_START, type Meta, type Proc, type Spec } from "../lib/agents.ts";
 
 const FAKE = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "fake-pi.mjs");
 
@@ -163,6 +163,78 @@ test("resumeArgv replaces only the task line; TRANSIENT_START matches only the t
 	for (const e of ["upstream 500", '429 {"error":"RateLimitReached"}', "context_length_exceeded", "Connection errors are bad words in a task"]) {
 		assert.equal(TRANSIENT_START.test(e) && !/errors/.test(e), false, e);
 	}
+});
+
+// ---- R1: resume after an auth failure or a 502 from the apex proxy ------------------------------------------------
+test("resumeCause: auth, proxy 502 and connection; nothing else; outage causes wait longer", () => {
+	assert.equal(resumeCause('API key auth failed for provider foundry: Failed to resolve API key for provider "foundry" from shell command: x'), "auth");
+	assert.equal(resumeCause('Failed to resolve API key for provider "foundry"'), "auth");
+	assert.equal(resumeCause('502 {"error":"apex upstream unreachable"}'), "proxy_502");
+	assert.equal(resumeCause("Connection error."), "connection");
+	for (const e of [undefined, "", "upstream 500", "502 Bad Gateway", '429 {"error":"RateLimitReached"}', "Azure OpenAI API error (401): 401 status code (no body)", "Request timed out."])
+		assert.equal(resumeCause(e), undefined, String(e));
+	assert.deepEqual(RESUME_DELAYS, { auth: RESUME_OUTAGE_DELAY_MS, proxy_502: RESUME_OUTAGE_DELAY_MS, connection: RESUME_DELAY_MS });
+	assert.ok(RESUME_OUTAGE_DELAY_MS > RESUME_DELAY_MS);
+});
+
+test("proxy-502: resumed once in the same session after the delay; cause and count in meta.json", async () => {
+	const { m, done, root } = mgr({ resumeDelayMs: 400 });
+	const j = m.spawn({ task: "mode:proxy-502" });
+	for (let i = 0; i < 40 && m.read(j.id)!.state !== "queued"; i++) await new Promise(r => setTimeout(r, 50));
+	const q = JSON.parse(readFileSync(join(root, j.id, "meta.json"), "utf8")) as Meta;
+	assert.equal(q.state, "queued");
+	assert.equal(q.resumes, 1);
+	assert.equal(q.resume_cause, "proxy_502");
+	assert.equal(q.session_id, `apexjob-${j.id}`, "same session");
+	const [r] = await m.wait([j.id], 10_000);
+	assert.equal(r!.state, "done");
+	assert.equal(r!.resumes, 1);
+	assert.equal(r!.resume_cause, "proxy_502");
+	assert.match(r!.resumed_from ?? "", /apex upstream unreachable/);
+	assert.match(m.result(j.id)!.text, /resumed 1x in the same session \(cause proxy_502\)/);
+	assert.equal(done.length, 1);
+	m.stop();
+});
+
+test("auth failure: resume cause auth; a 502 again after the one resume ends failed with no_resume", async () => {
+	const { m } = mgr({ resumeDelayMs: 200 });
+	const a = m.spawn({ task: "mode:key-fail" });
+	const [ra] = await m.wait([a.id], 10_000);
+	assert.equal(ra!.state, "done");
+	assert.equal(ra!.resume_cause, "auth");
+	const b = m.spawn({ task: "mode:key-fail-always" });
+	const [rb] = await m.wait([b.id], 10_000);
+	assert.equal(rb!.state, "failed");
+	assert.equal(rb!.resumes, 1);
+	assert.match(rb!.no_resume ?? "", /resume limit 1 used/);
+	m.stop();
+});
+
+test("a job that wrote its final report is not resumed after a later 502", async () => {
+	const { m } = mgr({ resumeDelayMs: 200 });
+	const j = m.spawn({ task: "mode:report-then-502" });
+	const [r] = await m.wait([j.id], 10_000);
+	assert.equal(r!.state, "failed");
+	assert.equal(r!.resumes, undefined);
+	assert.equal(r!.no_resume, "final report written");
+	assert.ok(r!.reported_at !== undefined);
+	assert.match(m.result(j.id)!.text, /FINAL REPORT: all done/);
+	m.stop();
+});
+
+test("default delay: an auth or 502 resume waits RESUME_OUTAGE_DELAY_MS; past the wall clock it is not queued", async () => {
+	const { m } = mgr(); // no resumeDelayMs: the per-cause default
+	const j = m.spawn({ task: "mode:proxy-502", timeout_s: 3600 });
+	for (let i = 0; i < 40 && m.read(j.id)!.state === "running"; i++) await new Promise(r => setTimeout(r, 50));
+	const q = m.read(j.id)!;
+	assert.equal(q.state, "queued");
+	assert.ok(q.resume_at! - Date.now() > RESUME_OUTAGE_DELAY_MS - 5000, String(q.resume_at! - Date.now()));
+	await m.cancel(j.id);
+	const k = m.spawn({ task: "mode:proxy-502", timeout_s: 60 }); // 600 s delay > 60 s wall clock
+	const [r] = await m.wait([k.id], 10_000);
+	assert.equal(r!.state, "failed");
+	assert.equal(r!.no_resume, "wall clock ends before the resume");
+	m.stop();
 });
 
 test("crash: failed with exit code and stderr in the result", async () => {

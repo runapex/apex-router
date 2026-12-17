@@ -114,6 +114,13 @@ export type Meta = {
 	resume_at?: number;
 	/** The error that caused the last resume (kept for the result). */
 	resumed_from?: string;
+	/** R1: the class of the error that caused the last resume (auth | proxy_502 | connection). */
+	resume_cause?: ResumeCause;
+	/** R1: a job that ended on a resumable error but was not resumed: why (final report, limit, soft cap, cost, wall clock). */
+	no_resume?: string;
+	/** R1: time of the last assistant message with stopReason "stop" and text (the final report); a later
+	 *  "toolUse" message clears it (the work went on). A job with a report is never resumed. */
+	reported_at?: number;
 	/** true on a "done" job that ended after the soft-cap message (the final report is a salvage report). */
 	capped?: boolean;
 	/** Spawn gates (owner order 2026-10-27): the override reason, if a refusal was passed. */
@@ -244,7 +251,7 @@ export type Options = {
 	/** Is the owner process of a job alive? Default: `kill -0 parent_pid`. */
 	ownerAlive?: (meta: Meta) => boolean;
 	now?: () => number;
-	/** D1 resume delay (default RESUME_DELAY_MS). Tests use a short one. */
+	/** D1/R1 resume delay for every cause (default: RESUME_DELAYS per cause). Tests use a short one. */
 	resumeDelayMs?: number;
 	/** Reads the text of a meta.json for list() (default: readFileSync). Tests count the reads. */
 	readMeta?: (path: string) => string;
@@ -262,7 +269,25 @@ export const RATE_LIMIT_COOLDOWN_MS = 120_000;
 export const TRANSIENT_START = /Failed to resolve API key|\bConnection error\b/i;
 export const RESUME_MAX = 1;
 export const RESUME_DELAY_MS = 30_000;
-export const RESUME_TASK = "Task: Continue the task from where you stopped. The last request failed on a temporary API-key or connection error. Do not repeat finished steps.";
+/** R1 (measured on 1,186 jobs): 20 jobs ended on "API key auth failed for provider foundry" (the token expired during
+ *  the run, mean 45 turns done) and 6 on '502 {"error":"apex upstream unreachable"}' after pi's 3 retries. Both come
+ *  from an outage of the token command or the proxy: 5 of 5 auth jobs that a 30 s resume started failed again at
+ *  once. The next good model reply in any job came 170 s to 2,200 s later (median about 700 s). So these two causes
+ *  wait RESUME_OUTAGE_DELAY_MS before the one resume. */
+export const RESUME_OUTAGE_DELAY_MS = 600_000;
+export const PROXY_502 = /\b502\b[^\n]*apex upstream unreachable/i;
+export type ResumeCause = "auth" | "proxy_502" | "connection";
+/** The resume class of a model error, or undefined (no resume). 429, other 5xx and other errors are not resumed. */
+export function resumeCause(err: string | undefined): ResumeCause | undefined {
+	if (!err) return undefined;
+	if (/API key auth failed|Failed to resolve API key/i.test(err)) return "auth";
+	if (PROXY_502.test(err)) return "proxy_502";
+	if (/\bConnection error\b/i.test(err)) return "connection";
+	return undefined;
+}
+/** Delay before the resume of each cause (Options.resumeDelayMs overrides all: tests). */
+export const RESUME_DELAYS: Readonly<Record<ResumeCause, number>> = { auth: RESUME_OUTAGE_DELAY_MS, proxy_502: RESUME_OUTAGE_DELAY_MS, connection: RESUME_DELAY_MS };
+export const RESUME_TASK = "Task: Continue the task from where you stopped. The last request failed on a temporary API-key, connection or proxy error. Do not repeat finished steps.";
 /** The command line for a resume: the same argv, with the task line replaced (pi --session-id keeps the session). */
 export function resumeArgv(argv: string[]): string[] {
 	const i = argv.findIndex(a => a.startsWith("Task: "));
@@ -415,7 +440,7 @@ function ownPgid(pid: number = process.pid): number {
 export class JobManager {
 	readonly root: string;
 	readonly self: string;
-	private o: Required<Omit<Options, "onDone" | "root" | "self">> & { onDone?: (m: Meta) => void };
+	private o: Required<Omit<Options, "onDone" | "root" | "self" | "resumeDelayMs">> & { onDone?: (m: Meta) => void; resumeDelayMs?: number };
 	private timer: NodeJS.Timeout | null = null;
 	private cancelling = new Set<string>();
 	private stopped = false;
@@ -440,7 +465,7 @@ export class JobManager {
 			now: opts.now ?? Date.now,
 			readMeta: opts.readMeta ?? (p => readFileSync(p, "utf8")),
 			onDone: opts.onDone,
-			resumeDelayMs: opts.resumeDelayMs ?? RESUME_DELAY_MS,
+			resumeDelayMs: opts.resumeDelayMs,
 			// the owner is gone when its process ended, or when it was a replaced manager in THIS process
 			// (pi /reload builds a new extension instance with a new token in the same pid)
 			ownerAlive: opts.ownerAlive ?? (m => alive(m.parent_pid) && !(m.parent_pid === process.pid && m.owner !== this.self && !JobManager.live.has(m.owner ?? ""))),
@@ -672,6 +697,9 @@ export class JobManager {
 				if (t) n.final_preview = t.slice(0, 400);
 				// A2: a final turn after the soft cap = the report is written; the cost of THIS message can pass 110 %
 				if (e.message.stopReason === "stop" && t && n.soft_cap_at !== undefined && n.final_turn_at === undefined) n.final_turn_at = this.o.now();
+				// R1: a final report exists (a later tool-use turn means the work went on)
+				if (e.message.stopReason === "stop" && t) n.reported_at = this.o.now();
+				else if (e.message.stopReason === "toolUse") delete n.reported_at;
 				if (e.message.stopReason === "error") {
 					n.model_error = e.message.errorMessage ?? "model error";
 					if (RATE_LIMIT.test(n.model_error)) n.rate_limited_at = this.o.now();
@@ -738,7 +766,9 @@ export class JobManager {
 	/** Decide the final state of a job whose process is gone, write result.md, notify. */
 	private finish(m0: Meta) {
 		const m = this.syncSteer(this.ingest(m0));
-		if (this.resumable(m)) return this.queueResume(m);
+		const why = this.whyNoResume(m);
+		if (why === "") return this.queueResume(m);
+		if (why) m.no_resume = why;
 		if (!FINAL.has(m.state)) {
 			const clean = m.kind === "pi" ? !m.model_error && m.final_preview !== undefined && (m.exit_code ?? 0) === 0 : m.exit_code === 0;
 			m.state = clean ? "done" : "failed";
@@ -758,21 +788,29 @@ export class JobManager {
 		this.notifyPending();
 	}
 
-	/** D1: a pi job that ended on a transient start error, not cancelled, under its budget, not resumed yet. */
-	private resumable(m: Meta): boolean {
-		if (m.kind !== "pi" || FINAL.has(m.state) || this.cancelling.has(m.id)) return false;
-		if ((m.resumes ?? 0) >= RESUME_MAX || !m.model_error || !TRANSIENT_START.test(m.model_error)) return false;
-		if (m.soft_cap_at !== undefined) return false;
-		if (m.max_cost !== undefined && m.usage.cost >= m.max_cost) return false;
+	private resumeDelay(cause: ResumeCause): number {
+		return this.o.resumeDelayMs ?? RESUME_DELAYS[cause];
+	}
+	/** D1/R1: "" = resume now. undefined = not a resumable error (or a cancelled / non-pi / final job).
+	 *  Else the reason a resumable error gets no resume (recorded as no_resume). */
+	private whyNoResume(m: Meta): string | undefined {
+		if (m.kind !== "pi" || FINAL.has(m.state) || this.cancelling.has(m.id)) return undefined;
+		const cause = resumeCause(m.model_error);
+		if (!cause) return undefined;
+		if (m.reported_at !== undefined) return "final report written";
+		if ((m.resumes ?? 0) >= RESUME_MAX) return `resume limit ${RESUME_MAX} used`;
+		if (m.soft_cap_at !== undefined) return "after the cost soft cap";
+		if (m.max_cost !== undefined && m.usage.cost >= m.max_cost) return "cost limit reached";
 		// the wall clock counts from the first start: a resume never extends it
-		if (m.started !== undefined && this.o.now() + this.o.resumeDelayMs - (m.first_started ?? m.started) > m.timeout_s * 1000) return false;
-		return true;
+		if (m.started !== undefined && this.o.now() + this.resumeDelay(cause) - (m.first_started ?? m.started) > m.timeout_s * 1000) return "wall clock ends before the resume";
+		return "";
 	}
 	/** Put the job back in the queue for one resume in the same session. Usage and the event offset stay. */
 	private queueResume(m: Meta) {
 		const now = this.o.now();
-		const n: Meta = { ...m, state: "queued", argv: resumeArgv(m.argv), resumes: (m.resumes ?? 0) + 1, resume_at: now + this.o.resumeDelayMs,
-			resumed_from: m.model_error!.slice(0, 200), first_started: m.first_started ?? m.started };
+		const cause = resumeCause(m.model_error)!;
+		const n: Meta = { ...m, state: "queued", argv: resumeArgv(m.argv), resumes: (m.resumes ?? 0) + 1, resume_at: now + this.resumeDelay(cause),
+			resumed_from: m.model_error!.slice(0, 200), resume_cause: cause, first_started: m.first_started ?? m.started };
 		for (const k of ["pid", "pid_start", "exit_code", "model_error", "final_preview", "ended", "reason"] as const) delete n[k];
 		this.write(n);
 		this.ensureTimer();
@@ -830,7 +868,7 @@ export class JobManager {
 			`# job ${m.id} — ${m.state}${m.reason ? ` (${m.reason})` : ""}`,
 			`agent ${m.agent} · ${secs} s · ${m.usage.turns} turns · $${m.usage.cost.toFixed(4)}${m.last_tool ? ` · last tool ${m.last_tool}` : ""}`,
 			m.resume ? `resume: ${m.resume}` : "",
-			m.resumes ? `resumed ${m.resumes}x in the same session after: ${m.resumed_from ?? "a temporary error"}` : "",
+			m.resumes ? `resumed ${m.resumes}x in the same session${m.resume_cause ? ` (cause ${m.resume_cause})` : ""} after: ${m.resumed_from ?? "a temporary error"}` : "",
 			"",
 			this.finalText(m) || "(no final answer)",
 			m.state !== "done" && err ? `\n## stderr (tail)\n${err}` : "",

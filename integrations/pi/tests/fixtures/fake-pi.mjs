@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Fake `pi --mode json -p` child for the job-manager tests. Writes scripted JSONL events to stdout.
-// argv[2] = mode: spend-big-final | xval-truncate | xval-rotate | self-steer | xval-stderr | spend | spend-ignore | normal | slow | silent | crash | grandchild | ignore-term | term-spawn | error | recover-429 | fail-429
+// argv[2] = mode: proxy-502 | report-then-502 | spend-big-final | xval-truncate | xval-rotate | self-steer | xval-stderr | spend | spend-ignore | normal | slow | silent | crash | grandchild | ignore-term | term-spawn | error | recover-429 | fail-429
 import { spawn } from "node:child_process";
 import { appendFileSync, existsSync, renameSync, truncateSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -14,11 +14,16 @@ out({ type: "agent_start" });
 if (mode === "normal") { await sleep(300); msg("FINAL ANSWER: 42"); out({ type: "agent_end" }); process.exit(0); }
 // key-fail / conn-fail: like pi when its apiKey command fails (or after its connection retries): one error message,
 // exit 0. A resume (argv has the resume task) answers normally. key-fail-always fails every run.
-if (mode === "key-fail" || mode === "conn-fail" || mode === "key-fail-always") {
+// proxy-502: like pi after its 3 retries of a 502 from the apex proxy. report-then-502: the final report is written,
+// then a later turn ends on the same 502 (no resume: the report exists).
+const E502 = '502 {"error":"apex upstream unreachable"}';
+if (mode === "key-fail" || mode === "conn-fail" || mode === "key-fail-always" || mode === "proxy-502" || mode === "report-then-502") {
   const resumed = process.argv.some(a => a.startsWith("Task: Continue the task"));
   if (resumed && mode !== "key-fail-always") { await sleep(100); msg("FINAL ANSWER: resumed"); out({ type: "agent_end" }); process.exit(0); }
-  msg("step one done");
-  const em = mode === "conn-fail" ? "Connection error." : 'API key auth failed for provider foundry: Failed to resolve API key for provider "foundry" from shell command: /x/az-token-cached';
+  msg("step one done", { stopReason: "toolUse" });
+  if (mode === "report-then-502") msg("FINAL REPORT: all done");
+  if (mode === "proxy-502") for (let a = 1; a <= 3; a++) { msg("", { stopReason: "error", errorMessage: E502 }); out({ type: "auto_retry_start", attempt: a, maxAttempts: 3, delayMs: 10, errorMessage: E502 }); }
+  const em = mode === "conn-fail" ? "Connection error." : mode === "proxy-502" || mode === "report-then-502" ? E502 : 'API key auth failed for provider foundry: Failed to resolve API key for provider "foundry" from shell command: /x/az-token-cached';
   msg("", { stopReason: "error", errorMessage: em }); out({ type: "agent_end" }); process.exit(0);
 }
 if (mode === "error") { msg("", { stopReason: "error", errorMessage: "upstream 500" }); out({ type: "agent_end" }); process.exit(0); }
