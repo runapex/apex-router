@@ -39,6 +39,13 @@ export const P_OPUS = 0.5;
 export const TEST_CMD_RE =
 	/\b(?:pytest|rspec|jest|vitest|npm\s+test|npm\s+run\s+test|node\s+--test|go\s+test|cargo\s+test|make\s+test|bundle\s+exec|unittest|scripts\/test\.sh)\b/i;
 
+/** Thinking levels that sonnet-5-5 and opus-5-5 accept. */
+export const ARM_THINKING = new Set(["off", "minimal", "low", "medium", "high", "xhigh"]);
+/** undefined stays undefined (pi default); a level outside ARM_THINKING (for example "max") becomes "high". */
+export function safeThinking(t: string | undefined): string | undefined {
+	return t === undefined || ARM_THINKING.has(t) ? t : "high";
+}
+
 export function namesTestCommand(task: string): boolean {
 	return TEST_CMD_RE.test(task);
 }
@@ -88,7 +95,8 @@ function decide(i: RouteInput): RouteResult {
 	if (i.env.APEX_ROUTE_AB === "0") return { arm: "off", ...base, eligible };
 	if (i.callerModel || i.defModel || i.callerProvider || i.defProvider) return { arm: "explicit", ...base, eligible };
 	if (i.parentProvider !== ROUTE_PROVIDER) return { arm: "inherit-other", ...base, eligible };
-	const to = (arm: string, model: string, thinking = base.thinking): RouteResult => ({ arm, model, provider: ROUTE_PROVIDER, thinking, eligible });
+	// A replaced model gets only a level that sonnet-5-5 and opus-5-5 accept: an inherited "max" (fable) becomes "high".
+	const to = (arm: string, model: string, thinking = base.thinking): RouteResult => ({ arm, model, provider: ROUTE_PROVIDER, thinking: safeThinking(thinking), eligible });
 	if (i.agent === "scout") {
 		return r < P_SCOUT_SONNET ? to("scout-sonnet", MODEL_SONNET, i.callerThinking ?? "medium") : { arm: "scout-inherit", ...base, eligible };
 	}

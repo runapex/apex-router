@@ -161,3 +161,29 @@ test("routearm D7: routeNote only when the arm changed the model", () => {
 	assert.equal(routeNote(pickRouteArm(inp({ agent: "scout", random: 0.7 })), MODEL_FABLE), "");
 	assert.equal(routeNote({ arm: "none", eligible: false }, undefined), "");
 });
+
+test("routearm xval 3x9v: an inherited thinking level that the new model does not accept (max) becomes high; inherit arms keep it", () => {
+	const fable = { parentModel: "it-entra-claude-fable-5-2", parentProvider: "foundry", parentThinking: "max" };
+	// eligible worker, r < 0.2 -> sonnet
+	const a = pickRouteArm(inp({ agent: "worker", task: "run pytest", random: 0.1, ...fable }));
+	assert.equal(a.arm, "worker-sonnet-test");
+	assert.equal(a.thinking, "high");
+	// worker with no test command, r < 0.5 -> opus
+	const b = pickRouteArm(inp({ agent: "worker", task: "change the file", random: 0.1, ...fable }));
+	assert.equal(b.arm, "worker-opus");
+	assert.equal(b.thinking, "high");
+	// reviewer -> opus
+	const c = pickRouteArm(inp({ agent: "reviewer", task: "review", random: 0.1, ...fable }));
+	assert.equal(c.arm, "reviewer-opus");
+	assert.equal(c.thinking, "high");
+	// the inherit arm keeps the parent model and its level
+	const d = pickRouteArm(inp({ agent: "worker", task: "change the file", random: 0.9, ...fable }));
+	assert.equal(d.arm, "worker-inherit");
+	assert.equal(d.thinking, "max");
+	assert.equal(d.model, "it-entra-claude-fable-5-2");
+	// a valid level and undefined stay as they are
+	assert.equal(pickRouteArm(inp({ agent: "worker", task: "x", random: 0.1, ...fable, parentThinking: "xhigh" })).thinking, "xhigh");
+	assert.equal(pickRouteArm(inp({ agent: "worker", task: "x", random: 0.1, ...fable, parentThinking: undefined })).thinking, undefined);
+	// scout with a caller level outside the set
+	assert.equal(pickRouteArm(inp({ agent: "scout", task: "x", random: 0.1, ...fable, callerThinking: "max" })).thinking, "high");
+});
