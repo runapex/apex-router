@@ -312,3 +312,62 @@ Judge in script mode (10 jobs in one call, no agent, no thinking), 300 jobs, ref
 - The agent mode (50 jobs in one context) gave 0.96. The script mode calls some "success" jobs "partial". It finds the failures as well as before.
 - Group size 25 and adaptive thinking gave the same result (0.89 to 0.90).
 - Cost: about $0.26 for 1,000 jobs at the list price.
+
+## 7. Part 4 (2026-12-17): improvements and architecture changes that are in `main`
+
+The owner ordered all items of the proposal list. The numbers below are measured on this machine. All USD
+values are price-table estimates.
+
+### 7.1 New findings
+
+| Finding | Numbers |
+|---|---|
+| Task size and the harness decide more than the model | Worker jobs above 60 turns: 57 % of the worker cost, success 0.19 to 0.31. Jobs of 16 to 60 turns: 0.51 to 0.55. |
+| Most failed jobs are not wrong work | Of about 160 failed worker jobs, 10 ended normally with a bad result. The others: cost kill, time-out, cancel, auth failure, 502. |
+| The cost kill with no report is an old defect | 47 jobs, none after 2026-10-27. The soft cap corrected it. No cap code changed. |
+| A long context is not the cost driver on fable | Cost for each turn, turns 1-20 against 81-120: fable $0.138 and $0.140; opus $0.045 and $0.090; sonnet $0.025 and $0.068 (126 jobs of 81 turns or more). |
+| A fable worker turn costs about 3 times an opus worker turn | Same table. The worker success is equal (0.41 and 0.42). |
+| A compaction used no cache | 80 compactions, about 213,000 full-price input tokens each. The cache-prefix summary uses 245 input tokens and reads the context from the cache. |
+| Auth failures come in the middle of a run | 20 jobs, 45 turns done on average. After a failure the next good reply came 0 to 2,200 s later; 7 of 19 within 40 s. |
+
+### 7.2 Changes
+
+| Item | Change | Where | State |
+|---|---|---|---|
+| 1 | Brief size advice at `agent_spawn` (more than 10 steps or 5,000 characters); `brief_steps`, `brief_chars` in `meta.json` | `lib/briefsize.ts` | Live after `/reload` |
+| 2 | Thinking arm: a worker with inherited thinking high, xhigh or max gets medium with probability 0.5 (`think_arm`) | `lib/routearm.ts` | Live after `/reload`; collects data |
+| 3 | One resume after an auth failure or a proxy 502 (600 s delay, same session, not after the final report) | `lib/agents.ts` | Live after `/reload` |
+| 4 | `result.md` of a cost-killed job starts with a PARTIAL line, the last assistant text and the resume command | `lib/agents.ts` | Live after `/reload` |
+| 5 | Local brief classifier in shadow mode (`pred_xclass`, `pred_test_oracle`, `pred_task_type`); 22 to 70 ms | `lib/routeclassifier.ts`, `scripts/train_route_classifier.py` | Live after `/reload`; no decision uses it |
+| 6 | `model-routing` skill: current model ids, price classes, measured rules | `~/.agents/skills/model-routing/SKILL.md` | Done (backup `SKILL.md.bak-20261217`) |
+| A1 | Checkpoint and hand-off: design only. The addendum shows a small cost gain, so it is not built | `docs/DESIGN-checkpoint-handoff.md` | Proposal |
+| A2 | Tool `wait_until`: a shell check in a loop with no model calls; progress events keep the parent job from an idle time-out | `apex-wait.ts`, `lib/waituntil.ts` | Live in new pi sessions |
+| A3 | One job record: `apex-router job-record build` and `report --by <field>` | `src/apex_router/job_record.py` | Live; nightly step |
+| A4 | Route table as data: `route_arms` in the model registry, built-in defaults | `lib/routetable.ts`, `model_registry.py` | Live after `/reload` |
+| A5 | Decision tier: local classifier before a call (item 5), haiku-5-5 judge after a call (nightly labels) | see items 5 and A3 | Shadow mode |
+| A6 | Outcome with no model: git class of each job (`no_commit`, `not_merged`, `reverted`, `fixed_later`, `kept`) from `git_head_start`, `git_head_end`, `git_dir` | `job_record.py`, `lib/agents.ts` | Collects data from now |
+| A7 | Cache-prefix compaction summary is the default (time limit 180 s, stop after a cache miss, replay only after a good reply) | `apex-compact.ts`, `lib/compactrun.ts` | Live in new pi sessions |
+
+### 7.3 Reviews
+
+| Change | Class | Rounds | Result |
+|---|---|---|---|
+| Cache-prefix compaction default | X2 | 1 | GO; 2 P2 corrected (replay after a failed request; replay call for an aborted compaction) |
+| All other code | X2 | 2 | Round 1 NO-GO: 2 P1 (the training script accepted a remote embedding URL; a slow `wait_until` pattern blocked the agent process) and 3 P2. Round 2 GO; 1 P2 and 1 P3 corrected. |
+
+Tests: 324 pi tests pass (260 before). The Python suite: 4,106 passed before the review corrections; the changed
+test files pass after them.
+
+### 7.4 Not done, and why
+
+1. The hand-off for long jobs is not built (7.1: small cost gain; the size advice and the thinking arm come first).
+2. No decision uses the classifier. Compare `job-record report --by pred_test_oracle` with the regex arm first.
+3. The local generation lanes and the local judge are not removed. This needs an owner decision.
+4. A bandit does not replace the fixed 50 % arms. The A/B needs 30 jobs in each arm first.
+5. The owner blind sample (20 jobs each week) is an owner action.
+
+### 7.5 Read the results (after about one week)
+
+1. `python3 scripts/route_ab_report.py` (model arms and the thinking pair).
+2. `apex-router job-record build`, then `apex-router job-record report --by think_arm --since 14` and `--by git`.
+3. `~/.apex-router/pi-compact/*.jsonl`: `path` must be `p3-replay`, and `p3_cache_read` must be near `tokens_before`.
