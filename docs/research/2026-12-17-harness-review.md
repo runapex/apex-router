@@ -130,6 +130,7 @@ Measured here:
 | Offload lanes | saving | 1 saving call in 92 |
 
 Not measured: ModernBERT, bge-small, LFM2, Falcon-H1, granite, Jamba (all in the Hugging Face cache).
+Correction (7.7): most of these cache entries are 8 KB stubs with no weights. Only bge-small and Ornith-1.0-35B (19 GB) are complete.
 
 Literature (in `2026-10-12-lit-routing.md` and new arXiv ids 2612.19911, 2605.02241, 2610.07354):
 1. A router that sees only the prompt gives little gain above random.
@@ -391,3 +392,53 @@ Use in the last 30 days, from the lane telemetry, the Ollama log and the pi sess
 The retired parts are in `~/.apex-router/retired/local-lanes-20261217/` with a `README.md` and a `restore.sh`.
 No data was deleted. Task class X1 (reversible, this machine only): no xval; self-check done (no job in launchd,
 port 8789 closed, queue empty, Ollama, the classifier, the main proxy and the mesh jobs still run).
+
+### 7.7 Local models: state and proposal (owner: "think about better, lighter and faster alternatives")
+
+Status: proposal. No model was pulled, changed or deleted. Machine: Apple M4 Pro, 48 GB; 6.8 of 8 GB swap in
+use with no chat model loaded.
+
+Measured state of the three roles:
+
+| Role | Model now | Measured | Verdict |
+|---|---|---|---|
+| Embedding and classification | `nomic-embed-text` (137 M, 370 MB loaded) | 36 to 60 ms warm, 321 ms cold; xclass 0.89, test oracle 0.95; 17,345 calls in December | Good. Best of 3 local options. haiku-5-5 is 2 points higher, so the room is small. |
+| Chat, agent in pi, codeqa | `qwen3.8:27b-mlx` (27.8 B, 17 GB) | 181 calls in December: p50 86 s, p90 120 s. codeqa: p50 110 s for a 9,400-token prompt. pi session 12-09: 1 to 4 minutes for each turn, then 6 time-outs of 5 minutes at about 57,000 tokens of context. | Too heavy for this machine. This is the model to replace. |
+| Judge and review | none in use | qwen 27 B: 35 of 35 reviews escalated, audit 3/6. ornith 35 B judge: fail recall 1/3. haiku-5-5: fail recall 55/57 at about $0.26 for 1,000 jobs. | No cost reason for a local judge. The only reasons are privacy and offline use. |
+
+Candidates in the Ollama registry (read on 2026-12-17; size is the default tag; no quality number is known here):
+
+| Role | Candidate | Size | Note from the registry |
+|---|---|---|---|
+| Chat and agent | `qwen3.5:9b` | 6.6 GB | same family as the model now; 256K context |
+| Chat and agent | `ornith-1.5:9b` | 6.6 GB | "agentic coding"; `install.sh` names it as the small tier |
+| Chat and agent | `mimo-v2.6:9b` | 6.6 GB | "code and agent workflows" |
+| Chat and agent | `lfm2.5:8b` (8B-A1B) | 5.2 GB | "fast, reliable tool calling"; 1 B active parameters; 125K context |
+| Chat and agent | `gemma4:12b` | 7.7 GB | 256K context |
+| Chat and agent | `nemotron-3-nano:4b` | 2.8 GB | 256K context |
+| Judge, decision | `tev1:0.8b`, `tev1:4b` | 0.8 GB, 2.8 to 4.4 GB | "decision model for fast classification" |
+| Judge, decision | `nimble-v3:9b` | 5.6 to 9.3 GB | "classification, routing, and scoring"; 32K context |
+| Embedding | `granite-embedding:30m` | 63 MB | English only |
+| Embedding | `embeddinggemma-2:270m` | 304 MB | 256K context |
+| Embedding, decision | `laya` | 844 MB | ModernBERT-large fine-tune |
+
+Proposal:
+
+1. Embedding: keep `nomic-embed-text`. Add `keep_alive` of 24 h to the classifier request (the model then stays
+   loaded; 370 MB), and a TF-IDF fallback (below 1 ms, xclass 0.86, test oracle 0.91) for the time when Ollama is
+   down. Bench `granite-embedding:30m` and `embeddinggemma-2:270m` only because the bench exists already.
+2. Chat and agent: replace the 27 B model with a model of 9 B or less after a bench. Expected speed gain from the
+   parameter count: about 3 times (assumption, not measured).
+3. Judge: bench `tev1` and `nimble-v3` on the 300 labelled jobs only if job text must stay on this machine.
+   Pass limit: accuracy 0.89 and fail recall 50 of 57.
+4. Disk: `Ornith-1.0-35B-4bit` (19 GB, its server is retired) can go now. The 27 B model (17 GB) can go after item 2.
+
+Bench for item 2 (all local, about 25 GB of downloads):
+
+| Test | Input | Measure | Baseline (27 B) |
+|---|---|---|---|
+| Speed | prompts of 10,000 and 50,000 tokens; the same prefix two times | load time, prompt tokens/s, output tokens/s, time of the second call, memory | p50 86 s for each call |
+| Agent | 10 fixed read-only tasks with `pi -p --provider ollama` | tasks done, turns, time, errors | 6 time-outs in 18 turns |
+| codeqa | the 8 fixed questions | grounded and hallucinated citations, time | 300 hallucinated of 3,549 citations; p50 110 s |
+
+Replace the 27 B model if a candidate is 2 times faster or more and not worse in the agent test and the codeqa test.
