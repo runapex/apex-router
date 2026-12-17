@@ -28,6 +28,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 HOME = os.path.expanduser("~")
@@ -97,15 +98,44 @@ def proxy() -> tuple[str, str]:
     """Base URL and key of pi's `foundry` provider (the local apex proxy). The key is never printed."""
     with open(MODELS_JSON) as fh:
         p = json.load(fh)["providers"]["foundry"]
-    key = p.get("apiKey", "")
+    base = str(p.get("baseUrl", ""))
+    if not is_local_url(base):  # check the URL first: no key command runs for a URL we will not use
+        raise RuntimeError("foundry baseUrl is not the local proxy; refusing to send job text")
+    key = str(p.get("apiKey", ""))
     if key.startswith("!"):
-        key = subprocess.run(key[1:], shell=True, capture_output=True, text=True, timeout=60).stdout.strip()
+        try:  # the command is the same one pi runs for this provider (models.json `!command` form)
+            key = subprocess.run(key[1:], shell=True, capture_output=True, text=True, timeout=60).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            # never pass the exception on: its text holds the command line and can hold the key
+            raise RuntimeError("the key command of the foundry provider failed") from None
     elif key in os.environ:
         key = os.environ[key]
-    base = p["baseUrl"]
-    if not base.startswith("http://127.0.0.1") and not base.startswith("http://localhost"):
-        raise RuntimeError("foundry baseUrl is not the local proxy; refusing to send job text")
-    return base, key
+    return base.rstrip("/"), key
+
+
+LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+MAX_REPLY_BYTES = 2_000_000
+
+
+def is_local_url(url: str) -> bool:
+    """True only for http://<loopback host>[:port][/path] with no user info. A prefix test is not enough:
+    http://127.0.0.1.evil.example and http://127.0.0.1@evil.example are remote hosts."""
+    try:
+        u = urllib.parse.urlsplit(url)
+        return u.scheme == "http" and u.hostname in LOCAL_HOSTS and u.username is None and u.password is None
+    except ValueError:
+        return False
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect could send the job text and the key to a host that is not local: refuse every redirect."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D102
+        return None
+
+
+def _open(req, timeout):
+    return urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout)
 
 
 def ask(base: str, key: str, items: list[dict], timeout: int = 180) -> tuple[list[dict], dict]:
@@ -122,9 +152,18 @@ def ask(base: str, key: str, items: list[dict], timeout: int = 180) -> tuple[lis
         base + "/v1/messages", data=json.dumps(body).encode(),
         headers={"content-type": "application/json", "anthropic-version": "2023-06-01",
                  "authorization": "Bearer " + key, "x-api-key": key})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        reply = json.load(r)
-    text = "".join(b.get("text", "") for b in reply.get("content", []) if b.get("type") == "text")
+    if not is_local_url(base):
+        raise ValueError("not a local URL")
+    with _open(req, timeout) as r:
+        raw = r.read(MAX_REPLY_BYTES + 1)
+    if len(raw) > MAX_REPLY_BYTES:
+        raise ValueError("judge reply too large")
+    reply = json.loads(raw)
+    if not isinstance(reply, dict):
+        raise ValueError("judge reply is not an object")
+    content = reply.get("content")
+    text = "".join(b["text"] for b in (content if isinstance(content, list) else [])
+                   if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str))
     want = {i["item"] for i in items}
     rows: dict[str, dict] = {}
     for line in text.splitlines():
@@ -135,17 +174,21 @@ def ask(base: str, key: str, items: list[dict], timeout: int = 180) -> tuple[lis
             r = json.loads(line)
         except ValueError:
             continue
-        r["difficulty"] = str(r.get("difficulty"))
-        if r.get("item") not in want or r["item"] in rows:
+        if not isinstance(r, dict) or not isinstance(r.get("item"), str):
             continue
-        if any(r.get(k) not in v for k, v in ENUMS.items()):
+        d = r.get("difficulty")
+        r["difficulty"] = str(d) if isinstance(d, (int, str)) and not isinstance(d, bool) else None
+        if r["item"] not in want or r["item"] in rows:
+            continue
+        if any(not isinstance(r.get(k), str) or r[k] not in v for k, v in ENUMS.items()):
             continue
         try:
             conf = float(r.get("conf", 0.5))
         except (TypeError, ValueError):
             conf = 0.5
         rows[r["item"]] = {**{k: r[k] for k in ENUMS}, "item": r["item"], "conf": round(min(1.0, max(0.0, conf)), 2)}
-    return list(rows.values()), reply.get("usage", {})
+    usage = reply.get("usage")
+    return list(rows.values()), (usage if isinstance(usage, dict) else {})
 
 
 def labelled_ids() -> set[str]:
@@ -174,7 +217,9 @@ def pending(max_age_days: float, limit: int) -> list[tuple[dict, dict]]:
                     m = json.load(fh)
             except (OSError, ValueError):
                 continue
-            if m.get("kind") != "pi" or m.get("state") not in ENDED or m.get("id") in done:
+            if not isinstance(m, dict) or not isinstance(m.get("id"), str):
+                continue
+            if m.get("kind") != "pi" or m.get("state") not in ENDED or m["id"] in done:
                 continue
             if m.get("created", 0) < floor or len(m.get("task") or "") < 40:
                 continue
@@ -198,6 +243,7 @@ def pending(max_age_days: float, limit: int) -> list[tuple[dict, dict]]:
                 "turns": usage.get("turns", 0), "route_arm": m.get("route_arm"), "route_eligible": m.get("route_eligible"),
                 "parent_model": m.get("parent_model"),
             }
+            done.add(m["id"])  # one job id gives one item, also when pi-jobs and the archive both hold it
             out.append((item, facts))
     out.sort(key=lambda x: x[1]["created"] or 0)
     return out[:limit] if limit else out
@@ -216,12 +262,13 @@ def run(a) -> int:
         part = todo[k:k + a.group]
         try:
             rows, usage = ask(base, key, [i for i, _ in part])
-        except (urllib.error.URLError, OSError, ValueError, KeyError) as e:
+        except Exception as e:  # noqa: BLE001 - one bad group (network, bad reply) never stops the others
             n_fail += len(part)
             print(f"  group {k // a.group + 1}: call failed ({type(e).__name__}); skipped", file=sys.stderr)
             continue
         for u in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"):
-            tok[u] += usage.get(u, 0) or 0
+            v = usage.get(u, 0)
+            tok[u] += v if isinstance(v, int) else 0
         by = {r["item"]: r for r in rows}
         with open(OUT, "a") as fh:
             for _, facts in part:
@@ -255,11 +302,12 @@ def evaluate(a) -> int:
         try:
             rows, usage = ask(base, key, items[k:k + a.group])
             calls += 1
-        except (urllib.error.URLError, OSError, ValueError, KeyError) as e:
+        except Exception as e:  # noqa: BLE001
             print(f"  group {k // a.group + 1}: call failed ({type(e).__name__})", file=sys.stderr)
             continue
         for u in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"):
-            tok[u] += usage.get(u, 0) or 0
+            v = usage.get(u, 0)
+            tok[u] += v if isinstance(v, int) else 0
         got.update({r["item"]: r for r in rows})
     print(f"eval: thinking={THINK} {len(items)} items, {len(got)} labelled, group {a.group}, {calls} calls, {time.time() - t0:.0f} s, tokens {dict(tok)}")
     usd = (tok["input_tokens"] * 0.10 + tok["cache_read_input_tokens"] * 0.01 + tok["cache_creation_input_tokens"] * 0.125 + tok["output_tokens"] * 0.50) / 1e6
@@ -329,7 +377,8 @@ def main() -> int:
     try:
         return evaluate(a) if a.eval else run(a)
     except Exception as e:  # fail-open: the nightly pass must not stop on this tool
-        print(f"job outcome labels: stopped ({type(e).__name__}: {str(e)[:120]})", file=sys.stderr)
+        # the type only: an exception text can hold a command line or a key
+        print(f"job outcome labels: stopped ({type(e).__name__})", file=sys.stderr)
         return 1 if a.strict else 0
 
 

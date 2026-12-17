@@ -34,7 +34,7 @@ def _fake_urlopen(text):
 
         def __exit__(self, *a):
             return False
-    return lambda req, timeout=0: R(json.dumps({"content": [{"type": "text", "text": text}], "usage": {"input_tokens": 5}}).encode())
+    return lambda req, timeout=0: R(text if isinstance(text, bytes) else json.dumps({"content": [{"type": "text", "text": text}], "usage": {"input_tokens": 5}}).encode())
 
 
 def test_ask_keeps_only_valid_rows_of_the_asked_items(mod, monkeypatch):
@@ -47,7 +47,7 @@ def test_ask_keeps_only_valid_rows_of_the_asked_items(mod, monkeypatch):
         "{not json",                        # broken line: ignored
         "```" + _row("c", conf="x") + "```",  # code fence and a bad conf: kept, conf 0.5
     ])
-    monkeypatch.setattr(mod.urllib.request, "urlopen", _fake_urlopen(text))
+    monkeypatch.setattr(mod, "_open", _fake_urlopen(text))
     rows, usage = mod.ask("http://127.0.0.1:1", "k", [{"item": "a"}, {"item": "b"}, {"item": "c"}])
     got = {r["item"]: r for r in rows}
     assert set(got) == {"a", "c"}
@@ -91,7 +91,7 @@ def test_run_writes_labels_without_text_and_is_fail_open(mod, tmp_path, monkeypa
     _job(tmp_path, "j1")
     _job(tmp_path, "j2")
     monkeypatch.setattr(mod, "proxy", lambda: ("http://127.0.0.1:1", "k"))
-    monkeypatch.setattr(mod.urllib.request, "urlopen", _fake_urlopen(_row("j1", outcome="partial")))  # j2 gets no row
+    monkeypatch.setattr(mod, "_open", _fake_urlopen(_row("j1", outcome="partial")))  # j2 gets no row
     a = type("A", (), {"max_age_days": 30, "limit": 0, "group": 10, "dry_run": False, "strict": False})()
     assert mod.run(a) == 0
     rows = [json.loads(x) for x in Path(mod.OUT).read_text().splitlines()]
@@ -120,3 +120,88 @@ def test_nightly_step_is_opt_in(tmp_path, monkeypatch):
     (tmp_path / "labels" / "job_outcomes.on").write_text("")
     assert "ok" in nightly._job_outcomes_section(tmp_path)
     assert calls and calls[0][0] == "job_outcome_labels.py"
+
+
+# --- xval h1dg (2026-12-17) ---
+
+@pytest.mark.parametrize("url,ok", [
+    ("http://127.0.0.1:8788", True), ("http://localhost:8788/x", True), ("http://[::1]:8788", True),
+    ("http://127.0.0.1.evil.example", False), ("http://127.0.0.1@evil.example", False), ("http://localhost.evil.example:80", False),
+    ("https://127.0.0.1:8788", False), ("http://user:pw@127.0.0.1:8788", False), ("ftp://127.0.0.1", False), ("", False), ("127.0.0.1:8788", False),
+])
+def test_is_local_url_needs_an_exact_loopback_host(mod, url, ok):
+    assert mod.is_local_url(url) is ok
+
+
+def test_proxy_checks_the_url_before_it_runs_the_key_command(mod, tmp_path, monkeypatch):
+    p = tmp_path / "models.json"
+    p.write_text(json.dumps({"providers": {"foundry": {"baseUrl": "http://127.0.0.1.evil.example", "apiKey": "!echo k"}}}))
+    monkeypatch.setattr(mod, "MODELS_JSON", str(p))
+    monkeypatch.setattr(mod.subprocess, "run", lambda *a, **k: pytest.fail("the key command ran for a remote URL"))
+    with pytest.raises(RuntimeError):
+        mod.proxy()
+    with pytest.raises(ValueError):
+        mod.ask("http://127.0.0.1.evil.example", "k", [{"item": "a"}])
+
+
+def test_a_failed_key_command_never_prints_the_command_or_the_key(mod, tmp_path, monkeypatch, capsys):
+    import subprocess
+    p = tmp_path / "models.json"
+    p.write_text(json.dumps({"providers": {"foundry": {"baseUrl": "http://127.0.0.1:1", "apiKey": "!printf sk-review-canary; sleep 61"}}}))
+    monkeypatch.setattr(mod, "MODELS_JSON", str(p))
+
+    def boom(cmd, **k):
+        raise subprocess.TimeoutExpired(cmd, 60)
+    monkeypatch.setattr(mod.subprocess, "run", boom)
+    with pytest.raises(RuntimeError) as ei:
+        mod.proxy()
+    assert "canary" not in str(ei.value) and ei.value.__cause__ is None
+    monkeypatch.setattr(mod.time, "time", lambda: 2_000_000_100.0)
+    _job(tmp_path, "j1")
+    monkeypatch.setattr(mod.sys, "argv", ["x", "--strict"])
+    assert mod.main() == 1
+    out = capsys.readouterr()
+    assert "canary" not in out.out + out.err and "printf" not in out.out + out.err
+
+
+def test_bad_judge_replies_do_not_stop_the_run_or_write_a_row(mod, tmp_path, monkeypatch):
+    monkeypatch.setattr(mod.time, "time", lambda: 2_000_000_100.0)
+    _job(tmp_path, "j1")
+    monkeypatch.setattr(mod, "proxy", lambda: ("http://127.0.0.1:1", "k"))
+    a = type("A", (), {"max_age_days": 30, "limit": 0, "group": 10, "dry_run": False, "strict": False})()
+    hostile = "\n".join(['{"item": []}', '{"item": {"a": 1}}', "[1, 2]", '"text"', "null",
+                         _row("j1", outcome=["success"]), _row("j1", xclass=None), _row("j1", difficulty=True)])
+    monkeypatch.setattr(mod, "_open", _fake_urlopen(hostile))
+    assert mod.run(a) == 0
+    assert not Path(mod.OUT).exists() or Path(mod.OUT).read_text() == ""
+    for raw in (b"[]", b"not json", b'{"content": "x", "usage": []}', b"x" * (mod.MAX_REPLY_BYTES + 5)):
+        monkeypatch.setattr(mod, "_open", _fake_urlopen(raw))
+        assert mod.run(a) == 0
+    assert not Path(mod.OUT).exists() or Path(mod.OUT).read_text() == ""
+    assert [f["job"] for _, f in mod.pending(30, 0)] == ["j1"]
+
+
+def test_one_job_id_in_two_folders_gives_one_row(mod, tmp_path, monkeypatch):
+    monkeypatch.setattr(mod.time, "time", lambda: 2_000_000_100.0)
+    _job(tmp_path, "j1")
+    arch = tmp_path / "pi-jobs-archive" / "j1"
+    arch.mkdir(parents=True)
+    (arch / "meta.json").write_text((tmp_path / "pi-jobs" / "j1" / "meta.json").read_text())
+    monkeypatch.setattr(mod, "JOB_GLOBS", [f"{tmp_path}/pi-jobs/*/meta.json", f"{tmp_path}/pi-jobs-archive/*/meta.json"])
+    assert [f["job"] for _, f in mod.pending(30, 0)] == ["j1"]
+    monkeypatch.setattr(mod, "proxy", lambda: ("http://127.0.0.1:1", "k"))
+    monkeypatch.setattr(mod, "_open", _fake_urlopen(_row("j1")))
+    a = type("A", (), {"max_age_days": 30, "limit": 0, "group": 10, "dry_run": False, "strict": False})()
+    assert mod.run(a) == 0 and mod.run(a) == 0
+    assert len(Path(mod.OUT).read_text().splitlines()) == 1
+
+
+def test_nightly_step_never_raises(tmp_path, monkeypatch):
+    from apex_router import nightly
+    (tmp_path / "labels").mkdir()
+    (tmp_path / "labels" / "job_outcomes.on").write_text("")
+
+    def boom(*a, **k):
+        raise RuntimeError("x")
+    monkeypatch.setattr(nightly, "_run_script", boom)
+    assert "unavailable" in nightly._job_outcomes_section(tmp_path)
