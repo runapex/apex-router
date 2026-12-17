@@ -116,8 +116,9 @@ P6 only after P1+P2 measure well.
 | `APEX_COMPACT` | on | `0` turns off all compaction work (pi default) |
 | `APEX_COMPACT_SUMMARY_TOKENS` | 6000 | P4 summary budget; the ledger is outside it |
 | `APEX_COMPACT_LEDGER_TOKENS` | 3000 | P1 ledger cap |
-| `APEX_COMPACT_CACHE` | off | `1` turns on P3 (cache-prefix replay); logs `p3_cache_read` |
-| `APEX_COMPACT_CACHE_MAX_AGE_S` | 300 | P3 does not use an older payload copy |
+| `APEX_COMPACT_CACHE` | on (since 2026-12-17) | `0` turns off P3 (cache-prefix replay); logs `p3_cache_read`, `p3_miss`, `p3_error` |
+| `APEX_COMPACT_CACHE_MAX_AGE_S` | 3000 | P3 does not use an older payload copy (the provider cache lives 1 hour) |
+| `APEX_COMPACT_CACHE_TIMEOUT_S` | 180 | P3 time limit; then the default path makes the summary (`p3-timeout`) |
 | `APEX_COMPACT_MODEL` | off | P5: `provider/model` writes the summary text |
 | `APEX_COMPACT_KEEP_TOKENS` | off | P6: keep more recent raw tokens (max half the window) |
 | `APEX_GUARD` | on | `0` turns off P0 |
@@ -126,8 +127,22 @@ P6 only after P1+P2 measure well.
 Telemetry: `~/.apex-router/pi-compact/YYYY-MM-DD-<pid>.jsonl` and `~/.apex-router/pi-guard/...` (counts,
 rule ids and reason codes only; no message text; mode 0600; 14 days).
 
-Not done yet: P3 is not measured on a live provider. Before `APEX_COMPACT_CACHE=1` is a default,
-measure 5 events (`p3_cache_read > 0`, cost per event, summary quality by the probe questions).
+P3 live measurement (2026-12-17, `pi --mode rpc`, 5 files read, then `compact`; about 52,000 tokens):
+
+| Model, thinking | Runs | Replay result | Input / cache read (tokens) | Time |
+|---|---|---|---|---|
+| sonnet-5-5, off and high | 5 | 5 ok | 245 / 51,700 | 9 to 13 s |
+| opus-5-5, high | 1 | 1 ok | 245 / 51,845 | 13 s |
+| fable-5-2, high | 2 | 1 ok, 1 stream error after 318 s (the default path made the summary) | 245 / 51,900 | 13 s |
+
+Each ok summary had the section headings, the user rule and the id. The session continued after each one.
+The 80 compactions before this date (all at about 352,000 tokens) used no cache: about 213,000 input tokens
+each at the full price. With the cache read price, the same call costs about 4 % of that input cost.
+The measurement did not cover a 350,000-token context. Read `p3_cache_read` and `path` in the telemetry.
+
+Guards added with the default: a time limit (180 s), a stop for the session after a replay that missed the
+cache (`p3_miss`: less than half of a prefix of 20,000 tokens or more came from the cache), and an error
+class in the row (`p3_error`: `http-502`, `timeout`, `abort`, `network`, `other`; never the message text).
 Retire rule (after 5 xval passes): a pinned rule ends only by its label (`forget R3`, `R3 done`,
 `replace R3: <text>`) or `forget that` (the newest rule). The command must be the whole message: a label
 inside other text ("Do not mark R3 as done") changes nothing (xval pass 6). The rule text itself never ends a rule: every

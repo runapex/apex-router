@@ -6,13 +6,15 @@
  *   "## Pinned (verbatim)" block from the ledger (carried in CompactionEntry.details.apexLedger). On any
  *   failure it returns nothing and pi compacts as before. Telemetry: ~/.apex-router/pi-compact/
  *   YYYY-MM-DD-<pid>.jsonl (counts and reason codes only, never text; mode 0600; 14 days).
- * before_provider_request (P3 only, APEX_COMPACT_CACHE=1): keeps a reference to the last payload and the branch
- *   leaf id. session_start, session_tree and model_select clear it (no replay of another branch or model).
+ * before_provider_request (P3, default on; APEX_COMPACT_CACHE=0 off): keeps a reference to the last payload and
+ *   the branch leaf id. session_start, session_tree and model_select clear it (no replay of another branch or
+ *   model). A replay that misses the provider cache stops P3 for the session (row field p3_miss).
  * tool_call (P0): blocks a call that matches an active deny rule of ~/.apex-router/pi-guardrules.json or of
  *   /guard (session). Example rules: integrations/pi/guardrules.example.json.
  *
  * Env (defaults): APEX_COMPACT=0 off · APEX_COMPACT_SUMMARY_TOKENS 6000 · APEX_COMPACT_LEDGER_TOKENS 3000 ·
- * APEX_COMPACT_CACHE unset (P3 off) · APEX_COMPACT_CACHE_MAX_AGE_S 300 · APEX_COMPACT_MODEL unset (P5 off) ·
+ * APEX_COMPACT_CACHE unset (P3 on) · APEX_COMPACT_CACHE_MAX_AGE_S 3000 · APEX_COMPACT_CACHE_TIMEOUT_S 180 ·
+ * APEX_COMPACT_MODEL unset (P5 off) ·
  * APEX_COMPACT_KEEP_TOKENS unset (P6 off) · APEX_GUARD=0 off · APEX_GUARDRULES_FILE ~/.apex-router/pi-guardrules.json.
  */
 import { readFileSync, statSync } from "node:fs";
@@ -38,6 +40,7 @@ type AnyModel = any;
 
 export default function (pi: ExtensionAPI) {
 	let captured: Captured | undefined;
+	let p3Off = false; // set by a replay that missed the provider cache; session_start clears it
 	let sessionRules: GuardRule[] = [];
 	let fileCache: { file: string; mtime: number; rules: Compiled[] } | undefined;
 	let warned = "";
@@ -86,6 +89,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_start", async (_e, ctx) => {
 		captured = undefined;
+		p3Off = false;
 		restoreSession(ctx);
 		if (!pruned) {
 			pruned = true;
@@ -99,6 +103,7 @@ export default function (pi: ExtensionAPI) {
 	});
 	pi.on("model_select", async () => {
 		captured = undefined;
+		p3Off = false; // another model has another cache
 	});
 
 	pi.on("tool_call", async (event, ctx) => {
@@ -141,7 +146,7 @@ export default function (pi: ExtensionAPI) {
 
 	// ---- P3 capture -----------------------------------------------------------------------------------------
 	pi.on("before_provider_request", (event, ctx) => {
-		if (process.env.APEX_COMPACT_CACHE !== "1" || process.env.APEX_COMPACT === "0" || !ctx.model) return;
+		if (process.env.APEX_COMPACT_CACHE === "0" || process.env.APEX_COMPACT === "0" || p3Off || !ctx.model) return;
 		captured = { payload: event.payload, provider: ctx.model.provider, id: ctx.model.id, at: Date.now(), leafId: ctx.sessionManager.getLeafId() };
 		return undefined; // never changes the request
 	});
@@ -186,6 +191,7 @@ export default function (pi: ExtensionAPI) {
 						return k > 0 ? ref(reg.find(spec.slice(0, k), spec.slice(k + 1))) : undefined;
 					},
 					captured: () => captured,
+					p3Off: () => p3Off,
 					replay: async (m, payload, maxTokens, signal): Promise<Reply> =>
 						(await reg.complete(real(m), { systemPrompt: "", messages: [{ role: "user", content: [{ type: "text", text: "." }], timestamp: Date.now() }] }, {
 							maxTokens, signal, cacheRetention: "short", sessionId: ctx.sessionManager.getSessionId(),
@@ -197,6 +203,10 @@ export default function (pi: ExtensionAPI) {
 			);
 		} catch {
 			return; // pi default
+		}
+		if ((out.row as { p3_miss?: boolean }).p3_miss) {
+			p3Off = true;
+			captured = undefined;
 		}
 		appendLog(COMPACT_LOG, out.row, Date.now());
 		if (!out.compaction) return;

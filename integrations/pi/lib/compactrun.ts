@@ -3,7 +3,7 @@
  * through `deps`, so the tests run it with fakes. apex-compact.ts gives the real pi functions.
  *
  * Order of the summary text (first that works wins; each failure is a reason code in telemetry):
- *   P3 replay   — APEX_COMPACT_CACHE=1: the last captured provider payload + one instruction (cache prefix).
+ *   P3 replay   — default on (APEX_COMPACT_CACHE=0 off): the last captured provider payload + one instruction (cache prefix).
  *                 Only when the capture's branch leaf id is the leaf at compaction (the last branch entry):
  *                 a capture of another branch, or one with a user message after it, is not used (p3-branch-changed). The /compact
  *                 custom instructions are appended to the replay instruction (as pi does: "Additional focus").
@@ -44,6 +44,8 @@ export type Deps = {
 	defaultSummary: (model: ModelRef, prep: PrepLike, instructions: string | undefined, signal?: AbortSignal) => Promise<Summary>;
 	/** P5: resolve "provider/model" (undefined = not found). */
 	findModel?: (spec: string) => ModelRef | undefined;
+	/** P3: true when an earlier replay of this session missed the cache (no more replays). */
+	p3Off?: () => boolean;
 	/** P3: the last captured payload of the session model. */
 	captured?: () => Captured | undefined;
 	/** P3: send `payload` unchanged for `model` (ctx.modelRegistry.complete with onPayload). */
@@ -59,6 +61,24 @@ export type CompactOut = {
 };
 
 const n = (x: unknown): number | null => (typeof x === "number" && Number.isFinite(x) ? x : null);
+
+/** P3 defaults. The provider cache of the large models lives 1 hour; 50 minutes keeps a margin. */
+export const DEFAULT_P3_MAX_AGE_S = 3000;
+export const DEFAULT_P3_TIMEOUT_S = 180;
+/** P3 miss: less than half of a prefix of 20,000 tokens or more came from the cache. */
+export const P3_MISS_MIN_TOKENS = 20_000;
+export const P3_MISS_RATIO = 0.5;
+
+/** A reason code for telemetry. The message text is never stored. */
+export function errorClass(message: string): string {
+	const m = String(message);
+	if (/abort/i.test(m)) return "abort";
+	if (/time.?out|timed out|ETIMEDOUT/i.test(m)) return "timeout";
+	const http = /\b([45]\d\d)\b/.exec(m);
+	if (http) return `http-${http[1]}`;
+	if (/ECONN|socket|network|fetch failed|connection/i.test(m)) return "network";
+	return "other";
+}
 
 /** The newest compaction on the branch that carries a ledger, and the newest compaction at all. */
 export function previousCompactions(entries: EntryLike[]): { last?: EntryLike; ledger: Ledger | null } {
@@ -116,11 +136,14 @@ export async function runCompaction(ev: CompactEventLike, deps: Deps): Promise<C
 	let out: Summary | undefined;
 	let path = "pi-default";
 
-	// P3: replay the cached prefix (opt-in)
-	if (env.APEX_COMPACT_CACHE === "1") {
+	// P3: replay the cached prefix (default on; APEX_COMPACT_CACHE=0 turns it off)
+	// With no explicit "1", a caller that gives no replay function gets no P3 and no fail code.
+	const p3Wanted = env.APEX_COMPACT_CACHE === "1" || (env.APEX_COMPACT_CACHE !== "0" && !!deps.model && !!deps.replay);
+	if (p3Wanted && !deps.p3Off?.()) {
 		row.p3 = "skip";
 		const cap = deps.captured?.();
-		const maxAge = envInt(env, "APEX_COMPACT_CACHE_MAX_AGE_S", 300, 1)! * 1000;
+		const maxAge = envInt(env, "APEX_COMPACT_CACHE_MAX_AGE_S", DEFAULT_P3_MAX_AGE_S, 1)! * 1000;
+		const limitMs = envInt(env, "APEX_COMPACT_CACHE_TIMEOUT_S", DEFAULT_P3_TIMEOUT_S, 1)! * 1000;
 		// The capture must be on THIS branch, and only the reply to it (assistant + tool results) may follow:
 		// a new user message, or a leaf of another branch, means the payload does not cover the context.
 		const at = cap?.leafId ? ev.branchEntries.findIndex(e => e.id === cap.leafId) : -1;
@@ -140,21 +163,46 @@ export async function runCompaction(ev: CompactEventLike, deps: Deps): Promise<C
 			const payload = buildReplayPayload(cap.payload, ri, budget);
 			if (!payload) fails.push("p3-shape");
 			else {
+				// One time limit for the replay: a stream that hangs must not hold the compaction (measured: 318 s).
+				const ac = new AbortController();
+				const onAbort = () => ac.abort();
+				if (ev.signal?.aborted) ac.abort();
+				else ev.signal?.addEventListener("abort", onAbort, { once: true });
+				let timedOut = false;
+				let timer: ReturnType<typeof setTimeout> | undefined;
+				const limit = new Promise<never>((_, reject) => {
+					timer = setTimeout(() => {
+						timedOut = true;
+						ac.abort();
+						reject(new Error("p3 time limit"));
+					}, limitMs);
+				});
 				try {
-					const reply = await deps.replay(deps.model, payload, budget, ev.signal);
+					const call = deps.replay(deps.model, payload, budget, ac.signal);
+					call.catch(() => {}); // a late rejection after the time limit must not be unhandled
+					const reply = await Promise.race([call, limit]);
 					const text = replyText(reply);
 					row.p3_input = n(reply.usage?.input);
 					row.p3_cache_read = n(reply.usage?.cacheRead);
 					row.p3_cache_write = n(reply.usage?.cacheWrite);
 					row.p3_stop = reply.stopReason ?? null;
+					if (reply.errorMessage) row.p3_error = errorClass(reply.errorMessage);
+					// A cold prefix makes the replay cost more than the default path: the extension stops P3 for the session.
+					const read = n(reply.usage?.cacheRead) ?? 0;
+					const sent = read + (n(reply.usage?.input) ?? 0) + (n(reply.usage?.cacheWrite) ?? 0);
+					if (sent >= P3_MISS_MIN_TOKENS && read < sent * P3_MISS_RATIO) row.p3_miss = true;
 					if (text) {
 						const fl = fileLists(prep.fileOps);
 						out = { text: text + fl.text, usage: reply.usage, details: { readFiles: fl.readFiles, modifiedFiles: fl.modifiedFiles } };
 						path = "p3-replay";
 						row.p3 = "ok";
 					} else fails.push("p3-bad-reply");
-				} catch {
-					fails.push("p3-error");
+				} catch (e) {
+					fails.push(timedOut ? "p3-timeout" : "p3-error");
+					if (!timedOut) row.p3_error = errorClass(e instanceof Error ? e.message : String(e));
+				} finally {
+					if (timer) clearTimeout(timer);
+					ev.signal?.removeEventListener("abort", onAbort);
 				}
 			}
 		}

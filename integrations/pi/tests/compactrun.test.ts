@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { PINNED_MARKER, readLedger, reserveForBudget, type PrepLike } from "../lib/compact.ts";
-import { runCompaction, type Deps, type ModelRef } from "../lib/compactrun.ts";
+import { DEFAULT_P3_MAX_AGE_S, DEFAULT_P3_TIMEOUT_S, errorClass, runCompaction, type Deps, type ModelRef } from "../lib/compactrun.ts";
 import { FakeSession, fakeTokens, fakeToMessage } from "./fixtures/fakesession.ts";
 
 const SESSION: ModelRef = { provider: "anthropic", id: "opus", contextWindow: 200_000 };
@@ -157,7 +157,7 @@ test("P3 fallback: error, bad reply, stale capture, model change, no capture -> 
 	const cases: [string, Partial<Deps>][] = [
 		["p3-error", { captured: () => ({ payload: PAYLOAD, provider: "anthropic", id: "opus", at: 1_000_000, leafId: leaf }), replay: async () => { throw new Error("400 bad request"); } }],
 		["p3-bad-reply", { captured: () => ({ payload: PAYLOAD, provider: "anthropic", id: "opus", at: 1_000_000, leafId: leaf }), replay: async () => ({ content: [{ type: "text", text: "partial" }], stopReason: "length" }) }],
-		["p3-stale", { captured: () => ({ payload: PAYLOAD, provider: "anthropic", id: "opus", at: 1_000_000 - 301_000, leafId: leaf }), replay: async () => { throw new Error("not called"); } }],
+		["p3-stale", { captured: () => ({ payload: PAYLOAD, provider: "anthropic", id: "opus", at: 1_000_000 - 3_001_000, leafId: leaf }), replay: async () => { throw new Error("not called"); } }],
 		["p3-model-changed", { captured: () => ({ payload: PAYLOAD, provider: "anthropic", id: "sonnet", at: 1_000_000, leafId: leaf }), replay: async () => { throw new Error("not called"); } }],
 		["p3-no-capture", { captured: () => undefined, replay: async () => { throw new Error("not called"); } }],
 		["p3-shape", { captured: () => ({ payload: { contents: [] }, provider: "anthropic", id: "opus", at: 1_000_000, leafId: leaf }), replay: async () => { throw new Error("not called"); } }],
@@ -283,4 +283,101 @@ test("xval pass 2 P3: a custom_message or bashExecution after the capture is not
 		const out = await runCompaction({ ...e1, branchEntries: [...e1.branchEntries, extra] as never }, d.d);
 		assert.deepEqual(out.row.fails, ["p3-branch-changed"], extra.type);
 	}
+});
+
+// ---- P3 default on, time limit, cache miss (2026-12-17) ----------------------------------------------------
+const HIT = { content: [{ type: "text", text: "## Goal\nfrom cache" }], stopReason: "stop", usage: { input: 245, cacheRead: 51_749, cacheWrite: 0, output: 900 } };
+
+test("P3 default: on with no env, off with APEX_COMPACT_CACHE=0, and no fail code when the caller has no replay", async () => {
+	const { s, keep, leaf } = session();
+	const cap = () => ({ payload: PAYLOAD, provider: "anthropic", id: "opus", at: 1_000_000, leafId: leaf });
+	const on = deps({ captured: cap, replay: async () => HIT });
+	assert.equal((await runCompaction(ev(s, keep), on.d)).row.path, "p3-replay");
+	let called = 0;
+	const off = deps({ captured: cap, replay: async () => { called++; return HIT; } }, { APEX_COMPACT_CACHE: "0" });
+	const o = await runCompaction(ev(s, keep), off.d);
+	assert.equal(o.row.path, "budget");
+	assert.equal(o.row.p3, undefined);
+	assert.equal(called, 0);
+	const none = await runCompaction(ev(s, keep), deps().d);
+	assert.equal(none.row.p3, undefined);
+	assert.deepEqual(none.row.fails, []);
+	const explicit = await runCompaction(ev(s, keep), deps({}, { APEX_COMPACT_CACHE: "1" }).d);
+	assert.deepEqual(explicit.row.fails, ["p3-no-deps"]);
+});
+
+test("P3 max age: the default is 50 minutes (the cache lives 1 hour)", async () => {
+	assert.equal(DEFAULT_P3_MAX_AGE_S, 3000);
+	const { s, keep, leaf } = session();
+	const at = (ageS: number) => () => ({ payload: PAYLOAD, provider: "anthropic", id: "opus", at: 1_000_000 - ageS * 1000, leafId: leaf });
+	assert.equal((await runCompaction(ev(s, keep), deps({ captured: at(2999), replay: async () => HIT }).d)).row.path, "p3-replay");
+	const old = await runCompaction(ev(s, keep), deps({ captured: at(3001), replay: async () => { throw new Error("not called"); } }).d);
+	assert.deepEqual(old.row.fails, ["p3-stale"]);
+	assert.equal(old.row.path, "budget");
+});
+
+test("P3 time limit: a replay that hangs is aborted and the default path makes the summary", async () => {
+	assert.equal(DEFAULT_P3_TIMEOUT_S, 180);
+	const { s, keep, leaf } = session();
+	let sig: AbortSignal | undefined;
+	const { d, calls } = deps({
+		captured: () => ({ payload: PAYLOAD, provider: "anthropic", id: "opus", at: 1_000_000, leafId: leaf }),
+		replay: (_m, _p, _t, signal) => { sig = signal; return new Promise((_, reject) => signal?.addEventListener("abort", () => reject(new Error("aborted")))); },
+	}, { APEX_COMPACT_CACHE_TIMEOUT_S: "1" });
+	const t = Date.now();
+	const out = await runCompaction(ev(s, keep), d);
+	assert.ok(Date.now() - t < 5000);
+	assert.equal(sig?.aborted, true, "the replay request is aborted");
+	assert.deepEqual(out.row.fails, ["p3-timeout"]);
+	assert.equal(out.row.p3, "fallback");
+	assert.equal(out.row.path, "budget");
+	assert.equal(calls.length, 1);
+});
+
+test("P3 abort: the abort of the compaction reaches the replay", async () => {
+	const { s, keep, leaf } = session();
+	const ac = new AbortController();
+	let sig: AbortSignal | undefined;
+	const { d } = deps({
+		captured: () => ({ payload: PAYLOAD, provider: "anthropic", id: "opus", at: 1_000_000, leafId: leaf }),
+		replay: (_m, _p, _t, signal) => { sig = signal; setTimeout(() => ac.abort(), 20); return new Promise((_, reject) => signal?.addEventListener("abort", () => reject(new Error("request aborted")))); },
+	});
+	const out = await runCompaction({ ...ev(s, keep), signal: ac.signal }, d);
+	assert.equal(sig?.aborted, true);
+	assert.equal(out.row.p3_error, "abort");
+	assert.ok((out.row.fails as string[]).includes("p3-error"));
+});
+
+test("P3 miss: a cold prefix sets p3_miss; a warm prefix and a small prefix do not", async () => {
+	const { s, keep, leaf } = session();
+	const cap = () => ({ payload: PAYLOAD, provider: "anthropic", id: "opus", at: 1_000_000, leafId: leaf });
+	const run = async (usage: Record<string, number>) =>
+		(await runCompaction(ev(s, keep), deps({ captured: cap, replay: async () => ({ ...HIT, usage }) }).d)).row;
+	assert.equal((await run({ input: 300, cacheRead: 0, cacheWrite: 350_000, output: 900 })).p3_miss, true);
+	assert.equal((await run({ input: 350_000, cacheRead: 0, cacheWrite: 0, output: 900 })).p3_miss, true);
+	assert.equal((await run({ input: 300, cacheRead: 100_000, cacheWrite: 120_000, output: 900 })).p3_miss, true);
+	assert.equal((await run({ input: 245, cacheRead: 51_749, cacheWrite: 0, output: 900 })).p3_miss, undefined);
+	assert.equal((await run({ input: 300, cacheRead: 200_000, cacheWrite: 150_000, output: 900 })).p3_miss, undefined);
+	assert.equal((await run({ input: 5000, cacheRead: 0, cacheWrite: 0, output: 900 })).p3_miss, undefined, "below 20,000 tokens there is no verdict");
+	const off = deps({ captured: cap, replay: async () => { throw new Error("not called"); }, p3Off: () => true });
+	const o = await runCompaction(ev(s, keep), off.d);
+	assert.equal(o.row.p3, undefined);
+	assert.equal(o.row.path, "budget");
+});
+
+test("P3 error class: a code, never the message text", async () => {
+	assert.equal(errorClass("502 {\"error\":\"apex upstream unreachable\"}"), "http-502");
+	assert.equal(errorClass("Request timed out."), "timeout");
+	assert.equal(errorClass("The operation was aborted"), "abort");
+	assert.equal(errorClass("fetch failed"), "network");
+	assert.equal(errorClass("secret text of a user"), "other");
+	const { s, keep, leaf } = session();
+	const { d } = deps({
+		captured: () => ({ payload: PAYLOAD, provider: "anthropic", id: "opus", at: 1_000_000, leafId: leaf }),
+		replay: async () => ({ content: [], stopReason: "error", errorMessage: "429 rate limit for key sk-abc", usage: { input: 245, cacheRead: 51_000 } }),
+	});
+	const out = await runCompaction(ev(s, keep), d);
+	assert.equal(out.row.p3_error, "http-429");
+	assert.ok(!JSON.stringify(out.row).includes("sk-abc"));
+	assert.deepEqual(out.row.fails, ["p3-bad-reply"]);
 });
