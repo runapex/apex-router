@@ -367,6 +367,44 @@ Procedure:
 2. To stop the test, set `APEX_ROUTE_AB=0` in the environment of the parent pi.
 3. Run `/reload` or start pi again after a change of the code.
 
+### Job end: resume, partial result, git head
+
+The code is in `integrations/pi/lib/agents.ts` (`JobManager`).
+
+**Resume after an auth failure or a proxy 502.** pi does not retry these errors at the end of its own retries.
+The manager starts the job one more time in the same pi session (`--session-id`). The task line tells the model to continue.
+
+| Cause (`resume_cause`) | Error text | Delay |
+|---|---|---|
+| `auth` | `API key auth failed …` or `Failed to resolve API key …` | 600 s |
+| `proxy_502` | `502 {"error":"apex upstream unreachable"}` | 600 s |
+| `connection` | `Connection error.` | 30 s |
+
+The 600 s delay comes from 26 jobs: after these errors, the next good model reply in any job came 170 s to 2,200 s later.
+The manager does not resume a job in these cases. `no_resume` in `meta.json` gives the reason:
+
+1. The job wrote its final report (`reported_at` is set).
+2. The job had its one resume (`resumes` = 1).
+3. The job passed the cost soft cap or its cost limit.
+4. The wall clock of the job ends before the delay ends.
+
+Other errors (429, other 5xx, 401, timeouts) get no resume.
+
+**Partial result on `killed(cost)`.** The first line of `result.md` says `PARTIAL: killed on cost at $X of max $Y; no final report`.
+The next lines give the resume command and the last assistant text, with its turn number.
+If the job wrote its final report before the stop, the first line says `KILLED ON COST after its final report`.
+To continue the work, run the `resume:` command.
+
+**Git head.** For a pi job with its cwd in a git repo, `meta.json` records these fields:
+
+| Field | Value |
+|---|---|
+| `git_branch` | the branch at the first start (empty on a detached HEAD) |
+| `git_head_start` | HEAD at the first start (a resume keeps it) |
+| `git_head_end` | HEAD when the job ends |
+
+Each git call has a time limit of 1.5 s. A git failure leaves the field empty. It does not stop the job.
+
 ## 4. Test
 
 ```bash
