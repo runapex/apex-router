@@ -135,10 +135,14 @@ export function compileRules(raw: unknown, source: "file" | "session", now: numb
 	return { rules, errors };
 }
 
+/** Tools that run a shell command from the field `command`. A rule for "bash" also applies to each of them:
+ *  a blocked command must not run through another tool (wait_until runs its check in a shell). */
+export const SHELL_TOOLS: ReadonlySet<string> = new Set(["bash", "wait_until"]);
+
 /** The text a rule is tested against. */
 export function callText(toolName: string, input: unknown): string {
 	const i = (input ?? {}) as Record<string, unknown>;
-	if ((toolName === "bash" || toolName === "powershell") && typeof i.command === "string") return i.command;
+	if ((SHELL_TOOLS.has(toolName) || toolName === "powershell") && typeof i.command === "string") return i.command;
 	try {
 		return JSON.stringify(i);
 	} catch {
@@ -155,7 +159,7 @@ export function check(rules: Compiled[], toolName: string, input: unknown, now: 
 	// user regexes see the head and the tail (bounded work); built-in checks (fn) see the full text
 	const text = full.length <= 2 * MAX_TEXT ? full : `${full.slice(0, MAX_TEXT)}\n${full.slice(-MAX_TEXT)}`;
 	for (const r of rules) {
-		if (r.tool !== "*" && r.tool !== toolName) continue;
+		if (r.tool !== "*" && r.tool !== toolName && !(r.tool === "bash" && SHELL_TOOLS.has(toolName))) continue;
 		if (r.expiresAt !== undefined && r.expiresAt < now) continue;
 		let hit: boolean;
 		// built-in rules are ours and linear: they see the full text; user regexes see head + tail (xval pass 3)

@@ -167,3 +167,21 @@ test("xval pass 3: built-in edit protection sees the full input, not head + tail
 	const input = { oldText: "a".repeat(3 * MAX_TEXT), path: "/Users/u/.apex-router/pi-guardrules.json", newText: "b".repeat(3 * MAX_TEXT) };
 	assert.equal(check(sp, "edit", input).block, true);
 });
+
+test("a bash rule also blocks the same command in wait_until (the check runs in a shell)", () => {
+	const { rules } = compileRules({ rules: [{ id: "no-box", match: "\\bdevtest66\\b", reason: "shared box" }, { id: "w", tool: "write", match: "x", reason: "r" }] }, "file");
+	assert.equal(check(rules, "bash", { command: "ssh devtest66 uptime" }).block, true);
+	const v = check(rules, "wait_until", { command: "ssh devtest66 uptime", interval_s: 30 });
+	assert.equal(v.block, true);
+	assert.equal(v.block && v.rule.id, "no-box");
+	assert.equal(check(rules, "wait_until", { command: "curl -fsS http://devtest22/health" }).block, false);
+	assert.equal(check(rules, "wait_until", { command: "x" }).block, false, "a write rule does not apply to a shell tool");
+	assert.equal(check(rules, "read", { path: "devtest66.txt" }).block, false, "a bash rule does not apply to a tool with no shell");
+});
+
+test("self-protect: wait_until cannot write the rules file", () => {
+	const file = "/home/u/.apex-router/pi-guardrules.json";
+	const rules = selfProtect(file, "/home/u");
+	assert.equal(check(rules, "wait_until", { command: `echo '{}' > ${file}` }).block, true);
+	assert.equal(check(rules, "wait_until", { command: `cat ${file}` }).block, false);
+});
