@@ -16,7 +16,9 @@ function session() {
 	s.assistant("working on EYE-147593 at 3076a01");
 	s.tool("bash", { command: "pytest -q" }, "FAILED tests/test_x.py::test_y - AssertionError", true);
 	const keep = s.user("now step 2");
-	const leaf = s.assistant("ok");
+	// A capture is taken when the request is sent: its leaf is the entry BEFORE the reply of the assistant.
+	const leaf = keep;
+	s.assistant("ok");
 	return { s, keep, leaf };
 }
 
@@ -380,4 +382,41 @@ test("P3 error class: a code, never the message text", async () => {
 	assert.equal(out.row.p3_error, "http-429");
 	assert.ok(!JSON.stringify(out.row).includes("sk-abc"));
 	assert.deepEqual(out.row.fails, ["p3-bad-reply"]);
+});
+
+// ---- xval eswo (2026-12-17): two P2 --------------------------------------------------------------------------
+test("P3 unconfirmed: a capture with no good assistant reply after it is not replayed (a failed request leaves a cold prefix)", async () => {
+	const base = new FakeSession();
+	base.user(RULE);
+	base.assistant("working");
+	const keep = base.user("now step 2");
+	const cap = () => ({ payload: PAYLOAD, provider: "anthropic", id: "opus", at: 1_000_000, leafId: keep });
+	const replay = async () => { throw new Error("not called"); };
+	// 1. nothing after the capture (the request is in flight, or it failed and left no entry)
+	const none = await runCompaction(ev(base, keep), deps({ captured: cap, replay }).d);
+	assert.deepEqual(none.row.fails, ["p3-unconfirmed"]);
+	assert.equal(none.row.path, "budget");
+	// 2. only an error reply or an aborted reply after the capture (HTTP 429, Esc)
+	for (const stopReason of ["error", "aborted"]) {
+		const e0 = ev(base, keep);
+		const bad = { type: "message", id: "e1", parentId: keep, message: { role: "assistant", content: [], stopReason } };
+		const out = await runCompaction({ ...e0, branchEntries: [...e0.branchEntries, bad] as never }, deps({ captured: cap, replay }).d);
+		assert.deepEqual(out.row.fails, ["p3-unconfirmed"], stopReason);
+	}
+	// 3. a good reply after the capture: replay
+	const e1 = ev(base, keep);
+	const good = { type: "message", id: "g1", parentId: keep, message: { role: "assistant", content: [{ type: "text", text: "ok" }], stopReason: "toolUse" } };
+	const ok = await runCompaction({ ...e1, branchEntries: [...e1.branchEntries, good] as never }, deps({ captured: cap, replay: async () => HIT }).d);
+	assert.equal(ok.row.path, "p3-replay");
+});
+
+test("P3 aborted before the call: no replay call is made", async () => {
+	const { s, keep, leaf } = session();
+	const ac = new AbortController();
+	ac.abort();
+	let called = 0;
+	const { d } = deps({ captured: () => ({ payload: PAYLOAD, provider: "anthropic", id: "opus", at: 1_000_000, leafId: leaf }), replay: async () => { called++; return HIT; } });
+	const out = await runCompaction({ ...ev(s, keep), signal: ac.signal }, d);
+	assert.equal(called, 0);
+	assert.ok((out.row.fails as string[]).includes("p3-aborted"));
 });

@@ -153,11 +153,20 @@ export async function runCompaction(ev: CompactEventLike, deps: Deps): Promise<C
 			return m.type === "message" && (m.message?.role === "assistant" || m.message?.role === "toolResult");
 		};
 		const onBranch = at >= 0 && after.every(replyOnly);   // custom_message, bashExecution, user: not covered
+		// The capture is taken BEFORE the request. Only a good assistant reply after it proves that the request
+		// passed and that the provider wrote the prefix to its cache (xval eswo: a 429 leaves a cold prefix).
+		const goodReply = (e: EntryLike): boolean => {
+			const m = (e as { type?: string; message?: { role?: string; stopReason?: string } });
+			return m.type === "message" && m.message?.role === "assistant" && m.message.stopReason !== "error" && m.message.stopReason !== "aborted";
+		};
+		const confirmed = onBranch && after.some(goodReply);
 		if (!deps.model || !deps.replay) fails.push("p3-no-deps");
 		else if (!cap) fails.push("p3-no-capture");
 		else if (cap.provider !== deps.model.provider || cap.id !== deps.model.id) fails.push("p3-model-changed");
 		else if (!onBranch) fails.push("p3-branch-changed");
+		else if (!confirmed) fails.push("p3-unconfirmed");
 		else if (t0 - cap.at > maxAge) fails.push("p3-stale");
+		else if (aborted()) fails.push("p3-aborted"); // no replay call for a compaction that is already aborted
 		else {
 			const ri = replayInstruction(budget) + (ev.customInstructions ? `\n\nAdditional focus: ${ev.customInstructions}` : "");
 			const payload = buildReplayPayload(cap.payload, ri, budget);
