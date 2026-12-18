@@ -11,8 +11,8 @@ The row holds labels and job facts only. It holds NO text of the brief or the re
 The text goes to the same upstream (the foundry gateway behind the local proxy) that ran the job.
 
 Fail-open: a failed call skips its group; the next run labels it again. Exit code 0 unless --strict.
-Retry: a failed judge call gets one more try after --retry-wait seconds (default 45, 0 = no retry), with the key
-read again. Why (2026-12-18): the nightly step ran at wake-up before the network was ready; 5 groups failed
+Retry: a judge call that fails with a network or HTTP error gets one more try after --retry-wait seconds (default 45,
+0 = no retry), with the key read again. After a retry that also fails, the later groups of the run get no retry. Why (2026-12-18): the nightly step ran at wake-up before the network was ready; 5 groups failed
 (HTTPError) and 0 of 42 jobs got a label. A run 40 minutes later labelled all 42.
 
 Usage:
@@ -208,7 +208,7 @@ def ask_retry(base: str, key: str, items: list[dict], wait: float, label: str) -
     the caller keeps the new base and key for the next groups. Raises the error of the last try."""
     try:
         return (*ask(base, key, items), base, key)
-    except Exception as e:  # noqa: BLE001
+    except OSError as e:  # network and HTTP errors only (URLError and HTTPError are OSError); a bad reply gets no retry
         if not wait or wait <= 0:
             raise
         print(f"  {label}: call failed ({why(e)}); retry in {wait:g} s", file=sys.stderr)
@@ -291,6 +291,8 @@ def run(a) -> int:
         try:
             rows, usage, base, key = ask_retry(base, key, [i for i, _ in part], wait, label)
         except Exception as e:  # noqa: BLE001 - one bad group (network, bad reply) never stops the others
+            if isinstance(e, OSError):
+                wait = 0  # the retry did not help (or was off): no more waits in this run, so the run keeps its time limit
             n_fail += len(part)
             print(f"  {label}: call failed ({why(e)}); skipped", file=sys.stderr)
             continue

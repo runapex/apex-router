@@ -292,3 +292,24 @@ def test_retry_wait_option(mod, monkeypatch):
         monkeypatch.setattr(mod.sys, "argv", argv)
         assert mod.main() == 0
     assert seen == [45.0, 0.0, 10.0]
+
+
+
+def test_a_bad_judge_reply_gets_no_retry(mod, tmp_path, monkeypatch, capsys):
+    a, keys, sent = _retry_setup(mod, tmp_path, monkeypatch, [ValueError("bad reply")])
+    assert mod.run(a) == 0
+    assert mod.slept == [] and len(sent) == 1
+    assert "group 1: call failed (ValueError); skipped" in capsys.readouterr().err
+
+
+def test_after_a_failed_retry_the_later_groups_get_no_retry(mod, tmp_path, monkeypatch, capsys):
+    a, keys, sent = _retry_setup(mod, tmp_path, monkeypatch, [_http_error(502), _http_error(502), _http_error(502), _http_error(502)])
+    _job(tmp_path, "j2")
+    _job(tmp_path, "j3")
+    a.group = 1
+    assert mod.run(a) == 0
+    assert mod.slept == [45.0]          # one wait for the first group only
+    assert len(sent) == 4               # 2 tries for group 1, then 1 try for each later group
+    err = capsys.readouterr().err
+    assert err.count("retry in") == 1 and err.count("skipped") == 3
+
