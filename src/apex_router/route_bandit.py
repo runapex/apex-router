@@ -10,7 +10,7 @@ A decision point is a list of arms, cheapest first. For each draw, one value com
 the draw picks the cheapest arm whose value is at least (largest value - margin). raw = picks / draws.
 Floor: share = floor + (1 - k * floor) * raw, with k = number of arms. Each arm keeps traffic.
 State: "thin" when an arm has fewer labelled rows than min-n; "same_judge" when a labelled row of the point has
-a model equal to the labeler model (the part before the first "/"), or has no valid model or labeler; else "ok". For a state that is not "ok",
+a model that the labeler names (labeler = model, or model + "/" + guide), or has no valid model or labeler; else "ok". For a state that is not "ok",
 proposed = current. Why: the nightly judge is the model of the scout-haiku arm, and a loop must not promote
 an arm with its own judge.
 
@@ -72,12 +72,18 @@ def _reward(r: dict):
 
 
 def _same_judge(r: dict) -> bool:
-    """True unless the row proves another judge: its model and the judge model (``labeler`` before the first "/")
-    are both known and different. Fail closed: a missing or bad model or labeler counts as the same judge."""
+    """True unless the row proves another judge. Fail closed (xval ozh3): the model must be a valid id, and the
+    full labeler must be 1 to 4 token parts with "/" between them (judge model, guide, variant; a model id can hold
+    one "/"). A missing or bad model or labeler counts as the same judge. The labeler names the model when it is
+    equal to the model or starts with the model and a "/"."""
     model = jr._key(r.get("model"), jr.ID_RE)
     lab = r.get("labeler")
-    judge = jr._key(lab.split("/", 1)[0], jr.ID_RE) if isinstance(lab, str) else "-"
-    return model == "-" or judge == "-" or model == judge
+    if model == "-" or not isinstance(lab, str):
+        return True
+    parts = lab.split("/")
+    if not 1 <= len(parts) <= 4 or any(jr._key(p) == "-" for p in parts):
+        return True
+    return lab == model or lab.startswith(model + "/")
 
 
 def _current(table, field: str):
@@ -105,6 +111,8 @@ def propose(rows, table, since_days: float | None = None, min_n: int = MIN_N, ma
         raise ValueError("draws must be 1 or more")
     if min_n < 0:
         raise ValueError("min-n must be 0 or more")
+    if since_days is not None and not (jr._is_num(since_days) and since_days >= 0):
+        raise ValueError("since must be a finite number, 0 or more")
     now = time.time() if now is None else now
     rows = [r for r in (rows or []) if isinstance(r, dict)]
     if since_days is not None:

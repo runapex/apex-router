@@ -544,7 +544,7 @@ The output holds tokens and numbers only.
 | `--min-n` | 10 | An arm with fewer labelled rows makes the point `thin`. |
 | draws, seed | 20000, fixed | The same input gives the same output. |
 
-The state of a point is `thin`, `same_judge` or `ok`. `same_judge` means that a labelled row has the model of the judge (`labeler` before the first `/`). A labelled row with no valid model or `labeler` also gives `same_judge`.
+The state of a point is `thin`, `same_judge` or `ok`. `same_judge` means that a labelled row has the model of the judge (`labeler` before the first `/`). A labelled row with no valid model or `labeler` also gives `same_judge`. A valid `labeler` has 1 to 4 token parts with `/` between them.
 For `thin` and `same_judge`, `proposed` is the current value. Why: the nightly judge is the model of the `scout-haiku` arm.
 
 1. Run `apex-router job-record build`.

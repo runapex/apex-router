@@ -114,7 +114,9 @@ def test_same_judge_keeps_current(rb):
 
 
 @pytest.mark.parametrize("field,value", [("labeler", "m-judge/guide-v1/think"), ("labeler", None), ("labeler", ["m-other"]),
-                                         ("labeler", "a sentence with text/x"), ("model", None), ("model", ["m-x"])])
+                                         ("labeler", "a sentence with text/x"), ("labeler", "m-other/this is a sentence"),
+                                         ("labeler", "m-other/guide-v1/"), ("labeler", "m-other/a/b/c/d"), ("labeler", ""),
+                                         ("model", None), ("model", ["m-x"])])
 def test_same_judge_is_fail_closed(rb, field, value):
     """A labeler with two "/" (the think variant), or a row that does not prove another judge, gives same_judge."""
     model = "m-judge" if field == "labeler" and isinstance(value, str) and value.startswith("m-judge") else "m-x"
@@ -124,6 +126,25 @@ def test_same_judge_is_fail_closed(rb, field, value):
     p = _point(rep, "scout")
     assert p["state"] == "same_judge" and _val(p, "scout_haiku")["proposed"] == 0.34
     assert "sentence" not in json.dumps(rep) + rb.format_proposal(rep)
+
+
+def test_a_model_id_with_a_slash_is_still_the_same_judge(rb):
+    rows = (_rows(20, 0, model="prov/m-judge", labeler="prov/m-judge/guide-v1", route_arm="scout-haiku", agent="scout")
+            + _rows(10, 10, labeler="prov/m-judge/guide-v1", route_arm="scout-sonnet", agent="scout")
+            + _rows(10, 10, labeler="prov/m-judge/guide-v1", route_arm="scout-inherit", agent="scout"))
+    assert _point(rb.propose(rows, TABLE, draws=500), "scout")["state"] == "same_judge"
+    other = [dict(r, model="prov/m-other") for r in rows]          # each row proves another judge, also the think variant
+    assert _point(rb.propose(other, TABLE, draws=500), "scout")["state"] == "ok"
+    think = [dict(r, labeler="m-judge/guide-v1/think") for r in _rows(10, 10, route_arm="scout-haiku", agent="scout")]
+    assert not any(rb._same_judge(r) for r in think)
+
+
+@pytest.mark.parametrize("since", [float("nan"), float("inf"), -1.0])
+def test_a_bad_since_value_is_refused(rb, since, capsys, monkeypatch):
+    with pytest.raises(ValueError):
+        rb.propose([], TABLE, since_days=since)
+    assert rb.main(["--since", str(since), "--json"]) == 2
+    assert capsys.readouterr().out == ""
 
 
 def test_seed_gives_the_same_result(rb):
