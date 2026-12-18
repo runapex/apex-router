@@ -78,7 +78,8 @@ def _token(v, pattern: re.Pattern = TOKEN_RE):
 
 # meta.json fields copied when they pass _token (enums, numbers and ids only)
 META_FIELDS = ("route_arm", "route_eligible", "think_arm", "parent_model", "brief_steps", "brief_chars",
-               "resumes", "resume_cause", "no_resume", "pred_xclass", "pred_test_oracle", "pred_task_type")
+               "resumes", "resume_cause", "no_resume", "pred_xclass", "pred_test_oracle", "pred_task_type",
+               "pred_source")
 
 
 def _read_jsonl(path: Path) -> list[dict]:

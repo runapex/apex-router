@@ -245,3 +245,12 @@ def test_logreg_without_standardisation_keeps_raw_weights(mod):
     y = ["a", "b"] * 6
     W, b = mod.fit_logreg(X, y, ["a", "b"], standardize=False)
     assert [["a", "b"][i] for i in mod.predict_scores(W, b, X).argmax(axis=1)] == y
+
+
+def test_tfidf_parity_with_the_typescript_reader(mod):
+    """The same made-up model and texts as integrations/pi/tests/routeclassifier.test.ts: both sides give these classes."""
+    fx = json.loads((SCRIPT.parent.parent / "integrations" / "pi" / "tests" / "fixtures" / "tfidf_parity.json").read_text())
+    n = fx["model"]["text_max_chars"]
+    assert len(fx["cases"]) >= 5
+    for c in fx["cases"]:
+        assert mod.predict_tfidf(fx["model"], f"role: {c['agent']}\n" + c["task"][:n]) == c["expected"], c["task"]

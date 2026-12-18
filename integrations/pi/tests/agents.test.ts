@@ -789,12 +789,12 @@ test("G1: git_dir is the common git dir, also for a job in a worktree", async ()
 
 test("spawn(): meta.json records the shadow classes of the brief classifier; absent when not given", async () => {
 	const { m, root } = mgr();
-	const j = m.spawn({ task: "mode:normal", agent: "worker", pred_xclass: "X2", pred_test_oracle: "yes", pred_task_type: "debug" });
+	const j = m.spawn({ task: "mode:normal", agent: "worker", pred_xclass: "X2", pred_test_oracle: "yes", pred_task_type: "debug", pred_source: "tfidf" });
 	const k = m.spawn({ task: "mode:normal" });
 	const a = JSON.parse(readFileSync(join(root, j.id, "meta.json"), "utf8")) as Meta;
-	assert.deepEqual([a.pred_xclass, a.pred_test_oracle, a.pred_task_type], ["X2", "yes", "debug"]);
+	assert.deepEqual([a.pred_xclass, a.pred_test_oracle, a.pred_task_type, a.pred_source], ["X2", "yes", "debug", "tfidf"]);
 	const b = JSON.parse(readFileSync(join(root, k.id, "meta.json"), "utf8")) as Record<string, unknown>;
-	for (const f of ["pred_xclass", "pred_test_oracle", "pred_task_type"]) assert.ok(!(f in b), f);
+	for (const f of ["pred_xclass", "pred_test_oracle", "pred_task_type", "pred_source"]) assert.ok(!(f in b), f);
 	await m.wait([j.id, k.id], 10_000);
 	m.stop();
 });

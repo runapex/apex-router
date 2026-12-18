@@ -1,11 +1,11 @@
 // node --test integrations/pi/tests/routeclassifier.test.ts
 import assert from "node:assert/strict";
-import { mkdtempSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { classifierText, classify, DEFAULT_EMBED_URL, KEEP_ALIVE, isLoopbackUrl, loadClassifier, parseClassifier, predictBrief, type Classifier, type FetchLike } from "../lib/routeclassifier.ts";
+import { classifierText, classify, classifyText, DEFAULT_EMBED_URL, KEEP_ALIVE, isLoopbackUrl, loadClassifier, MAX_TFIDF_TOKENS, parseClassifier, parseTfidf, predictBrief, tfidfTokens, type Classifier, type FetchLike } from "../lib/routeclassifier.ts";
 
 const RAW = {
 	version: 1, embedding_model: "nomic-embed-text", prompt_prefix: "classification: ", text_max_chars: 10, dim: 3,
@@ -60,7 +60,7 @@ test("predictBrief: sends the prefix and the cut text to the loopback URL and gi
 		return reply([0, 1, 2]);
 	};
 	const p = await predictBrief("worker", "0123456789SECRET-TAIL", { env: {}, fetch: f, load: () => MODEL });
-	assert.deepEqual(p, { pred_xclass: "X2", pred_test_oracle: "no", pred_task_type: "explore" });
+	assert.deepEqual(p, { pred_xclass: "X2", pred_test_oracle: "no", pred_task_type: "explore", pred_source: "embed" });
 	assert.equal(seen.length, 1);
 	assert.equal(seen[0]!.url, DEFAULT_EMBED_URL);
 	assert.deepEqual(seen[0]!.body, { model: "nomic-embed-text", prompt: "classification: role: worker\n0123456789", keep_alive: "24h" });
@@ -121,4 +121,83 @@ test("predictBrief: the request asks Ollama to keep the embedding model loaded f
 	await predictBrief("worker", "x", { env: {}, fetch: f, load: () => MODEL });
 	assert.equal(KEEP_ALIVE, "24h");
 	assert.equal(body.keep_alive, "24h");
+});
+
+// --- TF-IDF fallback (optional key "tfidf") ---
+
+const TF = {
+	tokens: ["build", "explore", "fix", "role", "worker"],
+	idf: [1.5, 2, 1.2, 1, 1],
+	heads: {
+		xclass: { classes: ["X0", "X2"], W: [[0, 3, 0, 0, 0], [2, 0, 3, 0, 0]], b: [0.1, 0] },
+		has_test_oracle: { classes: ["no", "yes"], W: [[0, 2, 0, 0, 0], [0, 0, 2, 0, 0]], b: [0.2, 0] },
+		task_type: { classes: ["debug", "explore"], W: [[0, 0, 3, 0, 0], [0, 3, 0, 0, 0]], b: [0, 0.1] },
+	},
+};
+const RAW_TF = { ...structuredClone(RAW), tfidf: TF };
+const MODEL_TF = parseClassifier(RAW_TF) as Classifier;
+
+test("tfidfTokens: the token rule of the training script", () => {
+	const t = tfidfTokens("Fix THE bug_x in a.py; id deadbeef01 and abcdef1 x " + "y".repeat(25) + " " + "z".repeat(24));
+	assert.deepEqual(t, ["fix", "the", "bug_x", "in", "py", "id", "and", "abcdef1", "z".repeat(24)]);
+	assert.deepEqual(tfidfTokens("0123456789abcdef 01234567 0123456 ab-cd"), ["0123456", "ab", "cd"]);
+});
+
+test("parseClassifier: a good tfidf part; each bad tfidf shape makes the file bad; no tfidf part is still good", () => {
+	assert.ok(MODEL_TF?.tfidf);
+	assert.equal(MODEL_TF.tfidf!.index.get("fix"), 2);
+	assert.equal(MODEL.tfidf, undefined);
+	const bad = (patch: (t: typeof TF) => unknown) => parseClassifier({ ...structuredClone(RAW), tfidf: patch(structuredClone(TF)) });
+	assert.equal(bad(t => ({ ...t, tokens: [...t.tokens.slice(0, 4), "a b"] })), null, "a token with a space");
+	assert.equal(bad(t => ({ ...t, tokens: [...t.tokens.slice(0, 4), "deadbeef"] })), null, "a hex token");
+	assert.equal(bad(t => ({ ...t, tokens: [...t.tokens.slice(0, 4), "x".repeat(25)] })), null, "a token too long");
+	assert.equal(bad(t => ({ ...t, tokens: [...t.tokens.slice(0, 4), "build"] })), null, "a token two times");
+	assert.equal(bad(t => ({ ...t, idf: t.idf.slice(1) })), null, "idf of a wrong size");
+	assert.equal(bad(t => ((t.idf[0] = 0), t)), null, "idf must be above 0");
+	assert.equal(bad(t => ((t.idf[0] = Number.POSITIVE_INFINITY), t)), null);
+	assert.equal(bad(t => ((t.heads.xclass.W[0] as number[]).pop(), t)), null, "a row with a wrong size");
+	assert.equal(bad(t => ((t.heads.xclass.b[0] as unknown) = "0", t)), null);
+	assert.equal(bad(t => ({ ...t, heads: {} })), null);
+	assert.equal(bad(t => ({ ...t, heads: { "bad name!": t.heads.xclass } })), null);
+	assert.equal(bad(() => "x"), null);
+	const many = Array.from({ length: MAX_TFIDF_TOKENS + 1 }, (_, i) => `t${i}`);
+	assert.equal(parseTfidf({ tokens: many, idf: many.map(() => 1), heads: { xclass: { classes: ["a", "b"], W: [many.map(() => 0), many.map(() => 0)], b: [0, 0] } } }), null, "more than 4,000 tokens");
+	const ok = many.slice(0, MAX_TFIDF_TOKENS);
+	assert.ok(parseTfidf({ tokens: ok, idf: ok.map(() => 1), heads: { xclass: { classes: ["a", "b"], W: [ok.map(() => 0), ok.map(() => 0)], b: [0, 0] } } }));
+});
+
+test("classifyText: sublinear tf, idf, L2 length 1; a text with no known token gives the class of the highest bias", () => {
+	const t = MODEL_TF.tfidf!;
+	assert.deepEqual(classifyText(t, "role: worker\nfix the build"), { xclass: "X2", has_test_oracle: "yes", task_type: "debug" });
+	assert.deepEqual(classifyText(t, "EXPLORE explore"), { xclass: "X0", has_test_oracle: "no", task_type: "explore" });
+	assert.deepEqual(classifyText(t, "nothing here"), { xclass: "X0", has_test_oracle: "no", task_type: "explore" });
+});
+
+test("predictBrief: the tfidf fallback when the embedding path gives no result; pred_source tells the path", async () => {
+	const want = { pred_xclass: "X2", pred_test_oracle: "yes", pred_task_type: "debug", pred_source: "tfidf" };
+	const load = () => MODEL_TF;
+	const task = "fix the build";
+	assert.deepEqual(await predictBrief("worker", task, { env: {}, fetch: async () => reply([0, 1, 2]), load }), { pred_xclass: "X2", pred_test_oracle: "no", pred_task_type: "explore", pred_source: "embed" });
+	assert.deepEqual(await predictBrief("worker", task, { env: {}, fetch: async () => { throw new Error("ECONNREFUSED"); }, load }), want, "Ollama off");
+	assert.deepEqual(await predictBrief("worker", task, { env: {}, fetch: async () => reply([0, 1, 2], false), load }), want, "HTTP error");
+	assert.deepEqual(await predictBrief("worker", task, { env: {}, fetch: async () => reply([1, 2]), load }), want, "a wrong embedding size");
+	assert.deepEqual(await predictBrief("worker", task, { env: {}, fetch: async () => ({ ok: true, text: async () => "not json" }), load }), want, "bad reply");
+	const t0 = Date.now();
+	assert.deepEqual(await predictBrief("worker", task, { env: {}, fetch: () => new Promise(() => {}), load, timeoutMs: 20 }), want, "time limit");
+	assert.ok(Date.now() - t0 < 200);
+	let calls = 0;
+	const f: FetchLike = async () => (calls++, reply([0, 1, 2]));
+	assert.deepEqual(await predictBrief("worker", task, { env: { APEX_CLASSIFIER_URL: "http://embed.example.com/api" }, fetch: f, load }), want, "no call to a remote URL, the local fallback");
+	assert.equal(calls, 0);
+	assert.equal(await predictBrief("worker", task, { env: { APEX_CLASSIFIER: "0" }, fetch: f, load }), null, "APEX_CLASSIFIER=0 gives no fields");
+	assert.equal(calls, 0);
+	assert.equal(await predictBrief("worker", task, { env: {}, fetch: async () => { throw new Error("x"); }, load: () => MODEL }), null, "no tfidf part: no fallback");
+});
+
+test("tfidf parity: the TypeScript reader gives the classes of the Python script (fixtures/tfidf_parity.json)", () => {
+	const fx = JSON.parse(readFileSync(new URL("./fixtures/tfidf_parity.json", import.meta.url), "utf8")) as { model: unknown; cases: { agent: string; task: string; expected: Record<string, string> }[] };
+	const model = parseClassifier(fx.model) as Classifier;
+	assert.ok(model?.tfidf);
+	assert.ok(fx.cases.length >= 5);
+	for (const c of fx.cases) assert.deepEqual(classifyText(model.tfidf!, classifierText(c.agent, c.task, model.text_max_chars)), c.expected, c.task);
 });

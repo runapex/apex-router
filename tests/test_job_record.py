@@ -195,7 +195,7 @@ def test_nightly_section_builds_and_never_raises(jr, monkeypatch):
 def test_text_in_a_meta_field_or_a_label_field_never_reaches_a_row(jr):
     bad = "PRIVATE BRIEF /srv/private/secret.txt"
     _job(jr, "j1", no_resume=bad, resume_cause=bad, route_arm=bad, think_arm="think-medium", parent_model=bad, xclass=bad, agent=bad, state="done",
-         pred_task_type=bad, pred_xclass="X2", brief_steps=bad,
+         pred_task_type=bad, pred_xclass="X2", pred_source="tfidf", brief_steps=bad,
          argv=["pi", "--model", bad, "--thinking", bad, "Task: x"])
     _job(jr, "j2", parent_model="foundry/it-entra-claude-fable-5-2", resume_cause="auth", no_resume="reported", state="timed_out(idle)")
     jr.LABELS.mkdir(parents=True, exist_ok=True)
@@ -209,7 +209,7 @@ def test_text_in_a_meta_field_or_a_label_field_never_reaches_a_row(jr):
     assert "PRIVATE" not in raw and "/srv/" not in raw and "secret" not in raw
     rows = _rows(jr)
     a = rows["j1"]
-    assert (a["think_arm"], a["pred_xclass"], a["state"]) == ("think-medium", "X2", "done")
+    assert (a["think_arm"], a["pred_xclass"], a["pred_source"], a["state"]) == ("think-medium", "X2", "tfidf", "done")
     for k in ("agent", "model", "thinking", "xclass_spawn", "outcome", "evidence", "task_type", "labeler", "conf"):
         assert a[k] is None, k
     for k in ("no_resume", "resume_cause", "route_arm", "parent_model", "pred_task_type", "brief_steps"):
