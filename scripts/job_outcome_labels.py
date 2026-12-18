@@ -12,11 +12,13 @@ The text goes to the same upstream (the foundry gateway behind the local proxy) 
 
 Fail-open: a failed call skips its group; the next run labels it again. Exit code 0 unless --strict.
 Retry: a judge call that fails with a network or HTTP error gets one more try after --retry-wait seconds (default 45,
-0 = no retry), with the key read again. After a retry that also fails, the later groups of the run get no retry. Why (2026-12-18): the nightly step ran at wake-up before the network was ready; 5 groups failed
+0 = no retry), with the key read again. After a retry that also fails, the later groups of the run get no retry.
+Time budget: --max-seconds (default 1200, 0 = no limit) for the full run. A call gets only the time that is left; with
+less than 20 s left, the run stops and the other jobs stay for the next run. Why (2026-12-18): the nightly step ran at wake-up before the network was ready; 5 groups failed
 (HTTPError) and 0 of 42 jobs got a label. A run 40 minutes later labelled all 42.
 
 Usage:
-  python3 scripts/job_outcome_labels.py [--limit N] [--group N] [--max-age-days D] [--retry-wait S] [--dry-run] [--strict]
+  python3 scripts/job_outcome_labels.py [--limit N] [--group N] [--max-age-days D] [--retry-wait S] [--max-seconds S] [--dry-run] [--strict]
   python3 scripts/job_outcome_labels.py --eval DIR     # DIR holds batch_*.jsonl and consensus.json; writes nothing
   python3 scripts/job_outcome_labels.py --report       # counts from job_outcomes.jsonl
 """
@@ -44,7 +46,10 @@ THINK = os.environ.get("APEX_OUTCOME_THINK", "0") == "1"  # adaptive thinking of
 LABELER = f"{JUDGE}/guide-v1{'/think' if THINK else ''}"
 BRIEF_MAX, REPORT_MAX = 2500, 3000
 RETRY_WAIT = 45.0  # seconds before the second try of a failed judge call (--retry-wait, 0 = no retry)
+MAX_SECONDS = 1200.0  # time budget of one run (--max-seconds, 0 = no limit); the nightly step stops the script at 1500 s
+CALL_TIMEOUT, KEY_TIMEOUT, MIN_CALL = 180, 60, 20  # seconds: one judge call, one key read, the least time for a call
 SLEEP = time.sleep  # tests replace it: no test sleeps
+CLOCK = time.monotonic  # tests replace it: a simulated clock
 ENUMS = {
     "task_type": {"explore", "debug", "generate", "refactor", "review", "ops", "write_text"},
     "difficulty": {"1", "2", "3"},
@@ -109,7 +114,7 @@ def proxy() -> tuple[str, str]:
     key = str(p.get("apiKey", ""))
     if key.startswith("!"):
         try:  # the command is the same one pi runs for this provider (models.json `!command` form)
-            key = subprocess.run(key[1:], shell=True, capture_output=True, text=True, timeout=60).stdout.strip()
+            key = subprocess.run(key[1:], shell=True, capture_output=True, text=True, timeout=KEY_TIMEOUT).stdout.strip()
         except (OSError, subprocess.SubprocessError):
             # never pass the exception on: its text holds the command line and can hold the key
             raise RuntimeError("the key command of the foundry provider failed") from None
@@ -202,19 +207,46 @@ def why(e: BaseException) -> str:
     return f"{type(e).__name__} {code}" if isinstance(code, int) else type(e).__name__
 
 
-def ask_retry(base: str, key: str, items: list[dict], wait: float, label: str) -> tuple[list[dict], dict, str, str]:
-    """``ask`` with one more try after ``wait`` seconds (0 = no retry). The second try reads the key again
-    (``proxy``), because the key command can fail or give an old key at wake-up. Returns (rows, usage, base, key):
-    the caller keeps the new base and key for the next groups. Raises the error of the last try."""
+class RunBudget(Exception):
+    """The time budget of the run (--max-seconds) is used: no more judge calls in this run."""
+
+
+class Calls:
+    """The state of the judge calls of one run: base and key (a retry reads them again), the retry switch and the
+    time budget. Why (xval qgm3): 5 groups x (180 s + 45 s + 180 s) = 2025 s is above the 1500 s limit of the
+    nightly step, so each call gets only the time that is left, and a failed retry stops all later retries."""
+
+    def __init__(self, base: str, key: str, wait: float, deadline: float | None):
+        self.base, self.key, self.wait, self.deadline = base, key, wait, deadline
+        self.retry = bool(wait and wait > 0)
+
+    def left(self) -> float:
+        return float("inf") if self.deadline is None else self.deadline - CLOCK()
+
+    def call(self, items: list[dict]) -> tuple[list[dict], dict]:
+        left = self.left()
+        if left < MIN_CALL:
+            raise RunBudget()
+        return ask(self.base, self.key, items, timeout=max(1, int(min(CALL_TIMEOUT, left))))
+
+
+def ask_retry(st: Calls, items: list[dict], label: str) -> tuple[list[dict], dict]:
+    """``ask`` with one more try after ``st.wait`` seconds, only after a network or HTTP error (OSError). The second
+    try reads the key again (``proxy``), because the key command can fail or give an old key at wake-up; the new
+    base and key stay in ``st`` also when the second try fails. A failed retry (each error class, also a failed key
+    read) sets ``st.retry`` off for the rest of the run. Raises the error of the last try."""
     try:
-        return (*ask(base, key, items), base, key)
-    except OSError as e:  # network and HTTP errors only (URLError and HTTPError are OSError); a bad reply gets no retry
-        if not wait or wait <= 0:
+        return st.call(items)
+    except OSError as e:
+        if not st.retry or st.left() < st.wait + KEY_TIMEOUT + MIN_CALL:
             raise
-        print(f"  {label}: call failed ({why(e)}); retry in {wait:g} s", file=sys.stderr)
-    SLEEP(wait)
-    base, key = proxy()
-    return (*ask(base, key, items), base, key)
+        print(f"  {label}: call failed ({why(e)}); retry in {st.wait:g} s", file=sys.stderr)
+    st.retry = False                      # on again only after a retry that worked
+    SLEEP(st.wait)
+    st.base, st.key = proxy()
+    out = st.call(items)
+    st.retry = True
+    return out
 
 
 def labelled_ids() -> set[str]:
@@ -280,19 +312,23 @@ def run(a) -> int:
     print(f"job outcome labels: {len(todo)} ended pi jobs with no label (judge {JUDGE}, group {a.group})")
     if a.dry_run or not todo:
         return 0
+    budget = getattr(a, "max_seconds", MAX_SECONDS)
+    deadline = CLOCK() + budget if budget and budget > 0 else None   # set before the first key read
     base, key = proxy()
+    st = Calls(base, key, getattr(a, "retry_wait", RETRY_WAIT), deadline)
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     n_ok = n_fail = 0
     tok = collections.Counter()
-    wait = getattr(a, "retry_wait", RETRY_WAIT)
     for k in range(0, len(todo), a.group):
         part = todo[k:k + a.group]
         label = f"group {k // a.group + 1}"
         try:
-            rows, usage, base, key = ask_retry(base, key, [i for i, _ in part], wait, label)
+            rows, usage = ask_retry(st, [i for i, _ in part], label)
+        except RunBudget:
+            n_fail += len(todo) - k
+            print(f"  {label}: the time budget of the run ({budget:g} s) is used; {len(todo) - k} jobs stay for the next run", file=sys.stderr)
+            break
         except Exception as e:  # noqa: BLE001 - one bad group (network, bad reply) never stops the others
-            if isinstance(e, OSError):
-                wait = 0  # the retry did not help (or was off): no more waits in this run, so the run keeps its time limit
             n_fail += len(part)
             print(f"  {label}: call failed ({why(e)}); skipped", file=sys.stderr)
             continue
@@ -401,6 +437,8 @@ def main() -> int:
     ap.add_argument("--strict", action="store_true", help="exit 1 when a job got no label")
     ap.add_argument("--retry-wait", type=float, default=RETRY_WAIT,
                     help="seconds before the one retry of a failed judge call (0 = no retry)")
+    ap.add_argument("--max-seconds", type=float, default=MAX_SECONDS,
+                    help="time budget of the run in seconds (0 = no limit)")
     ap.add_argument("--eval", metavar="DIR")
     ap.add_argument("--report", action="store_true")
     a = ap.parse_args()

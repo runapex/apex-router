@@ -313,3 +313,96 @@ def test_after_a_failed_retry_the_later_groups_get_no_retry(mod, tmp_path, monke
     err = capsys.readouterr().err
     assert err.count("retry in") == 1 and err.count("skipped") == 3
 
+
+# --- xval qgm3: run-wide time budget, retry state independent of the error class, the new key stays ---
+
+def _three_jobs(mod, tmp_path, monkeypatch, opens, **kw):
+    a, keys, sent = _retry_setup(mod, tmp_path, monkeypatch, opens, **kw)
+    _job(tmp_path, "j2")
+    _job(tmp_path, "j3")
+    a.group = 1
+    return a, keys, sent
+
+
+def test_a_retry_that_fails_with_another_error_class_stops_the_later_retries(mod, tmp_path, monkeypatch, capsys):
+    a, keys, sent = _three_jobs(mod, tmp_path, monkeypatch, [TimeoutError("t"), ValueError("bad reply"), _http_error(502), _http_error(502)])
+    assert mod.run(a) == 0
+    assert mod.slept == [45.0] and len(sent) == 4
+    assert capsys.readouterr().err.count("retry in") == 1
+
+
+def test_a_failed_key_read_at_the_retry_stops_the_later_retries(mod, tmp_path, monkeypatch, capsys):
+    a, keys, sent = _three_jobs(mod, tmp_path, monkeypatch, [_http_error(502), _http_error(502), _http_error(502)])
+    calls = []
+
+    def proxy():
+        calls.append(1)
+        if len(calls) > 1:
+            raise RuntimeError("the key command failed")
+        return "http://127.0.0.1:1", "sk-key-canary"
+    monkeypatch.setattr(mod, "proxy", proxy)
+    assert mod.run(a) == 0
+    assert mod.slept == [45.0] and len(calls) == 2 and len(sent) == 3   # 1 try for each group, 1 wait, 1 failed key read
+
+
+def test_the_new_key_stays_when_the_second_try_fails(mod, tmp_path, monkeypatch):
+    a, keys, sent = _three_jobs(mod, tmp_path, monkeypatch, [_http_error(401), TimeoutError("t"), _row("j2"), _row("j3")])
+    assert mod.run(a) == 0
+    assert sent == ["sk-key-canary-1", "sk-key-canary-2", "sk-key-canary-2", "sk-key-canary-2"]
+
+
+def test_the_run_keeps_its_time_budget_on_a_simulated_clock(mod, tmp_path, monkeypatch, capsys):
+    """Worst case of xval qgm3: each first call fails after 179 s and each retry answers after 179 s.
+    With no budget, 5 groups take 5 x (179 + 45 + 179) = 2015 s; the nightly step stops the script at 1500 s."""
+    now = [1000.0]
+    monkeypatch.setattr(mod, "CLOCK", lambda: now[0])
+    monkeypatch.setattr(mod, "SLEEP", lambda s: now.__setitem__(0, now[0] + s))
+    monkeypatch.setattr(mod.time, "time", lambda: 2_000_000_100.0)
+    for j in ("j1", "j2", "j3", "j4", "j5"):
+        _job(tmp_path, j)
+
+    def proxy():
+        now[0] += 5                                   # a key read takes time too
+        return "http://127.0.0.1:1", "sk-key-canary"
+    monkeypatch.setattr(mod, "proxy", proxy)
+    calls, timeouts = [], []
+
+    def fake_open(req, timeout=0):
+        calls.append(now[0])
+        timeouts.append(timeout)
+        took = min(179, timeout)
+        now[0] += took
+        if took < 179:
+            raise TimeoutError("timed out")
+        if len(calls) % 2 == 1:
+            raise _http_error(502)
+        item = json.loads(json.loads(req.data)["messages"][0]["content"])["item"]   # group 1: one item for each call
+        return _fake_urlopen(_row(item))(req, timeout)
+    monkeypatch.setattr(mod, "_open", fake_open)
+    a = type("A", (), {"max_age_days": 30, "limit": 0, "group": 1, "dry_run": False, "strict": False})()
+    assert mod.run(a) == 0
+    used = now[0] - 1000.0
+    assert used <= mod.MAX_SECONDS < 1500           # the full run, with waits and key reads, is in the budget
+    assert all(1 <= t <= 180 for t in timeouts) and min(timeouts) < 180   # a late call gets only the time that is left
+    done = [json.loads(x)["job"] for x in Path(mod.OUT).read_text().splitlines()]
+    assert len(done) == 2                            # 2 groups got a label in 1200 s; the others stay for the next run
+    err = capsys.readouterr().err
+    assert "the time budget of the run (1200 s) is used" in err and "canary" not in err
+
+
+def test_no_time_left_starts_no_call(mod, tmp_path, monkeypatch, capsys):
+    a, keys, sent = _three_jobs(mod, tmp_path, monkeypatch, [_row("j1")])
+    a.max_seconds = 10                               # below the least time for one call
+    assert mod.run(a) == 0
+    assert sent == []
+    assert "group 1: the time budget of the run (10 s) is used; 3 jobs stay for the next run" in capsys.readouterr().err
+
+
+def test_max_seconds_option(mod, monkeypatch):
+    seen = []
+    monkeypatch.setattr(mod, "run", lambda a: seen.append(a.max_seconds) or 0)
+    for argv in (["x"], ["x", "--max-seconds", "0"], ["x", "--max-seconds", "600"]):
+        monkeypatch.setattr(mod.sys, "argv", argv)
+        assert mod.main() == 0
+    assert seen == [1200.0, 0.0, 600.0]
+

@@ -258,6 +258,7 @@ def _isolated_state(tmp_path):
 # inference. Each connect() of this test process to port 11434 (any host) is refused and recorded,
 # and the test fails at teardown. Fail-open product code swallows the refusal, so the record
 # (not the exception) is what fails the test. Subprocesses are not covered.
+import errno as _errno  # noqa: E402
 import socket as _socket  # noqa: E402
 
 OLLAMA_PORT = 11434
@@ -279,7 +280,7 @@ def _guarded_connect(self, address):
 def _guarded_connect_ex(self, address):
     if _ollama_addr(address):
         _OLLAMA_HITS.append(f"{address[0]}:{address[1]}")
-        return 111  # ECONNREFUSED
+        return _errno.ECONNREFUSED
     return _real_connect_ex(self, address)
 
 
