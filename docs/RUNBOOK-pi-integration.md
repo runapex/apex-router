@@ -372,7 +372,7 @@ Add the extension:
 ### Route arms (A/B)
 
 The owner approved an A/B test of the child model. `agent_spawn` picks a route arm before it starts the job.
-The code is in `integrations/pi/lib/routearm.ts`. Price ratio classes: sonnet 1, opus 2, fable 4 (cache read: 1, 2, 2).
+The code is in `integrations/pi/lib/routearm.ts`. Price ratio classes: haiku-5-5 0.05, sonnet 1, opus 2, fable 4 (cache read: 1, 2, 2).
 
 Rules (the first rule that matches applies):
 
@@ -382,13 +382,18 @@ Rules (the first rule that matches applies):
 | b | `APEX_ROUTE_AB=0` | `off` | no change |
 | c | the caller or the agent definition sets `model` or `provider` | `explicit` | no change |
 | d | the parent provider is not `foundry` | `inherit-other` | no change |
-| e | agent `scout` | `scout-sonnet` (50 %) or `scout-inherit` | `it-entra-claude-sonnet-5-5`, thinking `medium` unless the caller sets it |
+| e | agent `scout` | `scout-haiku` (34 %), `scout-sonnet` (33 %) or `scout-inherit` (33 %) | `scout-haiku`: `it-entra-claude-haiku-5-5`. `scout-sonnet`: `it-entra-claude-sonnet-5-5`. Both: thinking `medium` unless the caller sets it |
 | f | agent `worker` and the task names a test command | `worker-sonnet-test` (50 %) | `it-entra-claude-sonnet-5-5`, thinking unchanged |
 | g | agent `worker` or `reviewer` and the parent model is fable | `<agent>-opus` (50 %) or `<agent>-inherit` | `it-entra-claude-opus-5-5`, thinking unchanged |
 | h | all other cases | `inherit` | no change |
 
 Test commands: `pytest`, `rspec`, `jest`, `vitest`, `npm test`, `npm run test`, `node --test`, `go test`, `cargo test`, `make test`, `bundle exec`, `unittest`, `scripts/test.sh`.
 Rules f and g use one random number. An eligible worker that is not in rule f uses `(r - 0.5) / 0.5` for rule g.
+Rule e uses the same method. A scout with `r < scout_haiku` gets `scout-haiku`. The other scouts use `r' = (r - scout_haiku) / (1 - scout_haiku)`.
+A scout with `r' < scout_sonnet` gets `scout-sonnet`. The other scouts get `scout-inherit`.
+`scout_haiku` 1 gives only `scout-haiku`. `scout_haiku` 0 gives the old split at `scout_sonnet`.
+The split is random only. The brief classifier (`pred_*` fields) does not select the arm.
+Measured: pi accepts each thinking level for haiku-5-5, also `off`.
 An error in the arm choice never stops a spawn. The job then gets the old model and the arm `error`.
 
 Thinking arm (after the model arm, with a second, independent random number):
@@ -407,10 +412,12 @@ Route table: the model ids and the probabilities are data. The built-in table is
 
 | Key | Default | Use |
 |---|---|---|
-| `model_sonnet` | `it-entra-claude-sonnet-5-5` | model of rules e and f |
+| `model_sonnet` | `it-entra-claude-sonnet-5-5` | model of rules e (`scout-sonnet`) and f |
+| `model_haiku` | `it-entra-claude-haiku-5-5` | model of rule e (`scout-haiku`) |
 | `model_opus` | `it-entra-claude-opus-5-5` | model of rule g |
 | `model_fable` | `it-entra-claude-fable-5-2` | a parent with this id (or an id that contains `fable`) is fable in rule g |
-| `scout_sonnet` | 0.5 | probability of rule e |
+| `scout_haiku` | 0.34 | probability of `scout-haiku` in rule e |
+| `scout_sonnet` | 0.5 | probability of `scout-sonnet` for a scout that is not in `scout-haiku` (share 0.66 × 0.5 = 0.33) |
 | `worker_sonnet_test` | 0.5 | probability of rule f |
 | `heavy_opus` | 0.5 | probability of rule g |
 | `worker_think_medium` | 0.5 | probability of `think-medium` |
@@ -434,7 +441,9 @@ Fields in `meta.json`:
 
 When the arm changes the model, the `agent_spawn` text has one more line: `route arm <arm>: model <id> (A/B test; …)`.
 When the thinking arm is `think-medium`, the text has the line `think arm think-medium: thinking medium (A/B test; …)`.
-`scripts/route_ab_report.py` compares the pairs. The thinking pair is `think-medium` against `think-keep`.
+`scripts/route_ab_report.py` compares the pairs. Each pair needs 30 jobs in each arm.
+The scout pairs are `scout-sonnet` against `scout-inherit`, `scout-haiku` against `scout-inherit` and `scout-haiku` against `scout-sonnet`.
+The thinking pair is `think-medium` against `think-keep`.
 
 Procedure:
 

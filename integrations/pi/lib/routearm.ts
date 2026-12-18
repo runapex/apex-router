@@ -1,7 +1,7 @@
 /**
  * routearm — randomised model-route arm (A/B test) for agent_spawn. Pure: no I/O, no clock, no Math.random.
  *
- * Owner-approved A/B test. Price ratio classes (input, write, output): sonnet 1, opus 2, fable 4.
+ * Owner-approved A/B test. Price ratio classes (input, write, output): haiku 0.05, sonnet 1, opus 2, fable 4.
  * Cache read: sonnet 1, opus 2, fable 2.
  *
  * Rule order (first match wins):
@@ -10,15 +10,18 @@
  *   c. caller or agent definition names a model     -> arm "explicit" (change nothing)
  *      (a named provider also counts: a new model id under a caller's provider can be a wrong pair)
  *   d. parent provider is not "foundry"             -> arm "inherit-other" (change nothing)
- *   e. agent "scout": r < 0.5 -> "scout-sonnet" (sonnet; thinking "medium" unless the caller set it),
- *      else "scout-inherit"
+ *   e. agent "scout": r < scout_haiku (0.34) -> "scout-haiku" (haiku; thinking "medium" unless the caller set it).
+ *      Else r' = (r - scout_haiku) / (1 - scout_haiku): r' < scout_sonnet (0.5) -> "scout-sonnet" (sonnet; thinking
+ *      "medium" unless the caller set it), else "scout-inherit". Shares: haiku 0.34, sonnet 0.33, inherit 0.33.
+ *      scout_haiku 1 gives only haiku; scout_haiku 0 gives r' = r (no division by zero: r >= scout_haiku there).
+ *      Measured: pi accepts each thinking level for haiku-5-5, also "off".
  *   f. agent "worker", task names a test command (eligible): r < 0.5 -> "worker-sonnet-test" (sonnet;
  *      thinking unchanged)
  *   g. agent "worker" or "reviewer", parent model id contains "fable": r' < 0.5 -> "<agent>-opus" (opus;
  *      thinking unchanged), else "<agent>-inherit"
  *   h. all other cases                              -> arm "inherit"
  *
- * Random split for f and g (one number, exact probabilities): with r uniform on [0,1),
+ * Random split for e, and for f and g (one number, exact probabilities): with r uniform on [0,1),
  *   an eligible worker takes rule f when r < 0.5. Else r' = (r - 0.5) / 0.5, which is uniform on [0,1)
  *   given r >= 0.5, and rule g uses r'. A worker that is not eligible uses r' = r.
  *   So P(f) = 0.5 and P(g-opus | not f) = 0.5 exactly (up to float rounding at the edge).
@@ -40,7 +43,9 @@ export const ROUTE_PROVIDER = "foundry";
 export const MODEL_SONNET = "it-entra-claude-sonnet-5-5";
 export const MODEL_OPUS = "it-entra-claude-opus-5-5";
 export const MODEL_FABLE = "it-entra-claude-fable-5-2";
+export const MODEL_HAIKU = "it-entra-claude-haiku-5-5";
 
+export const P_SCOUT_HAIKU = 0.34;
 export const P_SCOUT_SONNET = 0.5;
 export const P_WORKER_SONNET_TEST = 0.5; // owner decision 2026-12-17: 0.2 -> 0.5 (the test-command regex matches few briefs)
 export const P_OPUS = 0.5;
@@ -51,6 +56,8 @@ export type RouteTable = {
 	model_sonnet: string;
 	model_opus: string;
 	model_fable: string;
+	model_haiku: string;
+	scout_haiku: number;
 	scout_sonnet: number;
 	worker_sonnet_test: number;
 	heavy_opus: number;
@@ -61,14 +68,16 @@ export const DEFAULT_ROUTE_TABLE: Readonly<RouteTable> = Object.freeze({
 	model_sonnet: MODEL_SONNET,
 	model_opus: MODEL_OPUS,
 	model_fable: MODEL_FABLE,
+	model_haiku: MODEL_HAIKU,
+	scout_haiku: P_SCOUT_HAIKU,
 	scout_sonnet: P_SCOUT_SONNET,
 	worker_sonnet_test: P_WORKER_SONNET_TEST,
 	heavy_opus: P_OPUS,
 	worker_think_medium: P_THINK_MEDIUM,
 });
 
-const TABLE_MODELS = ["model_sonnet", "model_opus", "model_fable"] as const;
-const TABLE_PROBS = ["scout_sonnet", "worker_sonnet_test", "heavy_opus", "worker_think_medium"] as const;
+const TABLE_MODELS = ["model_sonnet", "model_opus", "model_fable", "model_haiku"] as const;
+const TABLE_PROBS = ["scout_haiku", "scout_sonnet", "worker_sonnet_test", "heavy_opus", "worker_think_medium"] as const;
 
 /** A complete, valid table from any value. A probability is a finite number from 0 to 1; a model id is a non-empty
  *  string. Each bad or missing field gets the built-in value. Never throws. */
@@ -98,7 +107,7 @@ export const THINK_ARM_LEVELS = new Set(["high", "xhigh", "max"]);
 export const TEST_CMD_RE =
 	/\b(?:pytest|rspec|jest|vitest|npm\s+test|npm\s+run\s+test|node\s+--test|go\s+test|cargo\s+test|make\s+test|bundle\s+exec|unittest|scripts\/test\.sh)\b/i;
 
-/** Thinking levels that sonnet-5-5 and opus-5-5 accept. */
+/** Thinking levels that sonnet-5-5 and opus-5-5 accept (haiku-5-5 accepts each of them too). */
 export const ARM_THINKING = new Set(["off", "minimal", "low", "medium", "high", "xhigh"]);
 /** undefined stays undefined (pi default); a level outside ARM_THINKING (for example "max") becomes "high". */
 export function safeThinking(t: string | undefined): string | undefined {
@@ -157,7 +166,10 @@ function decide(i: RouteInput, t: RouteTable): RouteResult {
 	// A replaced model gets only a level that sonnet-5-5 and opus-5-5 accept: an inherited "max" (fable) becomes "high".
 	const to = (arm: string, model: string, thinking = base.thinking): RouteResult => ({ arm, model, provider: ROUTE_PROVIDER, thinking: safeThinking(thinking), eligible });
 	if (i.agent === "scout") {
-		return r < t.scout_sonnet ? to("scout-sonnet", t.model_sonnet, i.callerThinking ?? "medium") : { arm: "scout-inherit", ...base, eligible };
+		if (r < t.scout_haiku) return to("scout-haiku", t.model_haiku, i.callerThinking ?? "medium");
+		// here scout_haiku <= r < 1, so 1 - scout_haiku > 0; the clamp keeps r' below 1 at float rounding
+		const rs = Math.min((r - t.scout_haiku) / (1 - t.scout_haiku), 1 - Number.EPSILON / 2);
+		return rs < t.scout_sonnet ? to("scout-sonnet", t.model_sonnet, i.callerThinking ?? "medium") : { arm: "scout-inherit", ...base, eligible };
 	}
 	let rg = r;
 	if (i.agent === "worker" && eligible) {

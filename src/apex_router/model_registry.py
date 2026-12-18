@@ -134,6 +134,8 @@ DEFAULTS: dict = {
         "model_sonnet": "it-entra-claude-sonnet-5-5",
         "model_opus": "it-entra-claude-opus-5-5",
         "model_fable": "it-entra-claude-fable-5-2",
+        "model_haiku": "it-entra-claude-haiku-5-5",
+        "scout_haiku": 0.34,
         "scout_sonnet": 0.5,
         "worker_sonnet_test": 0.5,
         "heavy_opus": 0.5,

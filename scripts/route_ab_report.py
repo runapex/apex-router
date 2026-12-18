@@ -3,7 +3,8 @@
 
 Reads meta.json of the pi jobs (route_arm, route_eligible, parent_model) and the token usage of each job's
 session file. Cost is in list-price units computed from tokens (not the pi `usage.cost`), so arms on
-different models compare on one scale. Pairs: scout-sonnet vs scout-inherit, worker-opus vs worker-inherit,
+different models compare on one scale. Pairs: scout-sonnet vs scout-inherit, scout-haiku vs scout-inherit,
+scout-haiku vs scout-sonnet, worker-opus vs worker-inherit,
 reviewer-opus vs reviewer-inherit, worker-sonnet-test vs the eligible workers on the other arms, and the thinking
 arm think-medium vs think-keep (meta.json think_arm; independent of the route arm).
 
@@ -30,7 +31,9 @@ PRICES = {
     "haiku-4-5": (1.0, 0.10, 2.0, 5.0),
     "haiku-5-5": (0.10, 0.01, 0.20, 0.50),
 }
-PAIRS = [("scout-sonnet", "scout-inherit"), ("worker-opus", "worker-inherit"), ("reviewer-opus", "reviewer-inherit")]
+PAIRS = [("scout-sonnet", "scout-inherit"), ("scout-haiku", "scout-inherit"), ("scout-haiku", "scout-sonnet"),
+         ("worker-opus", "worker-inherit"), ("reviewer-opus", "reviewer-inherit")]
+MIN_N = 30
 
 
 def price(model: str):
@@ -119,16 +122,22 @@ def summary(rows: list[dict]) -> dict:
     }
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--json", action="store_true")
-    ap.add_argument("--since", default="2026-12-17")
-    a = ap.parse_args()
-    rows = load(time.mktime(time.strptime(a.since, "%Y-%m-%d")))
+def verdict(x: str, sx: dict, sy: dict) -> str:
+    if sx["n"] < MIN_N or sy["n"] < MIN_N:
+        return f"INCONCLUSIVE (needs {MIN_N} jobs in each arm)"
+    if sx["clean_ci"][1] < sy["clean_ci"][0]:
+        return f"{x} finishes clean LESS often"
+    if sx["clean_ci"][0] > sy["clean_ci"][1]:
+        return f"{x} finishes clean MORE often"
+    return "no difference in the clean-finish rate (CIs overlap); compare the cost"
+
+
+def build(rows: list[dict], since: str) -> dict:
+    """The readout of the rows of load(): a summary for each arm and each thinking arm, and the pairs."""
     arms: dict[str, list[dict]] = {}
     for r in rows:
         arms.setdefault(r["arm"], []).append(r)
-    out = {"since": a.since, "jobs": len(rows), "arms": {k: summary(v) for k, v in sorted(arms.items())}, "pairs": []}
+    out = {"since": since, "jobs": len(rows), "arms": {k: summary(v) for k, v in sorted(arms.items())}, "pairs": []}
     pairs = [(x, y, arms.get(x, []), arms.get(y, [])) for x, y in PAIRS]
     elig_other = [r for r in rows if r["eligible"] and r["agent"] == "worker" and r["arm"] != "worker-sonnet-test" and r["arm"] not in ("explicit", "off", "error")]
     pairs.append(("worker-sonnet-test", "eligible workers, other arms", arms.get("worker-sonnet-test", []), elig_other))
@@ -140,15 +149,17 @@ def main() -> int:
     pairs.append(("think-medium", "think-keep", think.get("think-medium", []), think.get("think-keep", [])))
     for x, y, rx, ry in pairs:
         sx, sy = summary(rx), summary(ry)
-        verdict = "INCONCLUSIVE (needs 30 jobs in each arm)"
-        if sx["n"] >= 30 and sy["n"] >= 30:
-            if sx["clean_ci"][1] < sy["clean_ci"][0]:
-                verdict = f"{x} finishes clean LESS often"
-            elif sx["clean_ci"][0] > sy["clean_ci"][1]:
-                verdict = f"{x} finishes clean MORE often"
-            else:
-                verdict = "no difference in the clean-finish rate (CIs overlap); compare the cost"
-        out["pairs"].append({"a": x, "b": y, "a_stats": sx, "b_stats": sy, "verdict": verdict})
+        out["pairs"].append({"a": x, "b": y, "a_stats": sx, "b_stats": sy, "verdict": verdict(x, sx, sy)})
+    return out
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--since", default="2026-12-17")
+    a = ap.parse_args()
+    rows = load(time.mktime(time.strptime(a.since, "%Y-%m-%d")))
+    out = build(rows, a.since)
     if a.json:
         print(json.dumps(out, indent=1))
         return 0

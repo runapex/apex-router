@@ -192,15 +192,20 @@ class TestModelRegistry(unittest.TestCase):
 
     def test_route_arms_defaults_are_valid(self):
         ra = model_registry.DEFAULTS["route_arms"]
-        self.assertEqual(set(ra), {"model_sonnet", "model_opus", "model_fable", "scout_sonnet",
-                                   "worker_sonnet_test", "heavy_opus", "worker_think_medium"})
-        for k in ("scout_sonnet", "worker_sonnet_test", "heavy_opus", "worker_think_medium"):
+        self.assertEqual(set(ra), {"model_sonnet", "model_opus", "model_fable", "model_haiku", "scout_haiku",
+                                   "scout_sonnet", "worker_sonnet_test", "heavy_opus", "worker_think_medium"})
+        for k in ("scout_haiku", "scout_sonnet", "worker_sonnet_test", "heavy_opus", "worker_think_medium"):
             self.assertIsInstance(ra[k], float, k)
             self.assertTrue(0.0 <= ra[k] <= 1.0, k)
         # the model ids are the tier ids with the foundry prefix
         prefix = model_registry.DEFAULTS["provider_id_prefix"]["foundry"]
         for tier in ("sonnet", "opus", "fable"):
             self.assertEqual(ra[f"model_{tier}"], prefix + model_registry.DEFAULTS["tiers"][tier])
+        # haiku-5-5 is the scout-haiku arm model (the haiku tier is still haiku-4-5)
+        self.assertEqual(ra["model_haiku"], prefix + "claude-haiku-5-5")
+        self.assertEqual(ra["scout_haiku"], 0.34)
+        # shares of rule e: haiku 0.34, sonnet 0.33, inherit 0.33
+        self.assertAlmostEqual((1 - ra["scout_haiku"]) * ra["scout_sonnet"], 0.33)
 
     def test_route_arms_overlay_merges_per_field(self):
         with tempfile.TemporaryDirectory() as tmp:
