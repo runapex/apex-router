@@ -10,7 +10,7 @@ A decision point is a list of arms, cheapest first. For each draw, one value com
 the draw picks the cheapest arm whose value is at least (largest value - margin). raw = picks / draws.
 Floor: share = floor + (1 - k * floor) * raw, with k = number of arms. Each arm keeps traffic.
 State: "thin" when an arm has fewer labelled rows than min-n; "same_judge" when a labelled row of the point has
-a model equal to the labeler model (the part before "/"); else "ok". For a state that is not "ok",
+a model equal to the labeler model (the part before the first "/"), or has no valid model or labeler; else "ok". For a state that is not "ok",
 proposed = current. Why: the nightly judge is the model of the scout-haiku arm, and a loop must not promote
 an arm with its own judge.
 
@@ -72,11 +72,12 @@ def _reward(r: dict):
 
 
 def _same_judge(r: dict) -> bool:
+    """True unless the row proves another judge: its model and the judge model (``labeler`` before the first "/")
+    are both known and different. Fail closed: a missing or bad model or labeler counts as the same judge."""
     model = jr._key(r.get("model"), jr.ID_RE)
-    labeler = jr._key(r.get("labeler"), jr.ID_RE)
-    if model == "-" or labeler == "-":
-        return False
-    return model == labeler.split("/", 1)[0]
+    lab = r.get("labeler")
+    judge = jr._key(lab.split("/", 1)[0], jr.ID_RE) if isinstance(lab, str) else "-"
+    return model == "-" or judge == "-" or model == judge
 
 
 def _current(table, field: str):

@@ -113,6 +113,19 @@ def test_same_judge_keeps_current(rb):
     assert _point(rb.propose(rows, TABLE, draws=500), "scout")["state"] == "ok"
 
 
+@pytest.mark.parametrize("field,value", [("labeler", "m-judge/guide-v1/think"), ("labeler", None), ("labeler", ["m-other"]),
+                                         ("labeler", "a sentence with text/x"), ("model", None), ("model", ["m-x"])])
+def test_same_judge_is_fail_closed(rb, field, value):
+    """A labeler with two "/" (the think variant), or a row that does not prove another judge, gives same_judge."""
+    model = "m-judge" if field == "labeler" and isinstance(value, str) and value.startswith("m-judge") else "m-x"
+    hot = [dict(r, model=model) | {field: value} for r in _rows(20, 0, route_arm="scout-haiku", agent="scout")]
+    rows = hot + _rows(10, 10, route_arm="scout-sonnet", agent="scout") + _rows(10, 10, route_arm="scout-inherit", agent="scout")
+    rep = rb.propose(rows, TABLE, draws=500)
+    p = _point(rep, "scout")
+    assert p["state"] == "same_judge" and _val(p, "scout_haiku")["proposed"] == 0.34
+    assert "sentence" not in json.dumps(rep) + rb.format_proposal(rep)
+
+
 def test_seed_gives_the_same_result(rb):
     rows = _rows(12, 8, think_arm="think-medium") + _rows(13, 7, think_arm="think-keep")
     a = rb.propose(rows, TABLE, draws=3000, now=2e9)
