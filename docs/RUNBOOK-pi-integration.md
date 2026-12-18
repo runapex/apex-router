@@ -522,22 +522,53 @@ should show the frontier turns that went through the proxy.
 ## Local brief classifier (shadow mode)
 
 `agent_spawn` gets three classes for each pi job from a local model and writes them to `meta.json`:
-`pred_xclass` (X0 or X2), `pred_test_oracle` (yes or no) and `pred_task_type`. The classes change no model,
-no thinking and no gate. They are data for a later decision.
+`pred_xclass` (X0 or X2), `pred_test_oracle` (yes or no) and `pred_task_type`. The field `pred_source` tells
+the path that gave the classes: `embed` or `tfidf`. The classes change no model, no thinking and no gate.
+They are data for a later decision.
 
 | Item | Value |
 |---|---|
 | Code | `integrations/pi/lib/routeclassifier.ts` |
 | Weights | `~/.apex-router/route_classifier/model.json` (no brief text; mode 0600) |
 | Embedding | `nomic-embed-text` from the local Ollama, `http://127.0.0.1:11434/api/embeddings` |
-| Time limit | 400 ms (`APEX_CLASSIFIER_TIMEOUT_MS`); measured 22 to 70 ms with a warm model |
-| Measured accuracy | xclass 0.89, test oracle 0.94, task type 0.77 (5 folds grouped by folder, 300 labelled briefs) |
-| Off | `APEX_CLASSIFIER=0` |
+| Keep alive | Each request sends `"keep_alive": "24h"`. Ollama keeps the model (370 MB) loaded for 24 h. |
+| Time limit | 400 ms (`APEX_CLASSIFIER_TIMEOUT_MS` can only make it shorter); measured 36 to 74 ms warm, 321 ms cold |
+| Fallback | Optional key `tfidf` in `model.json`: single tokens, idf and one logistic head for each class. Less than 0.1 ms; no network. |
+| Off | `APEX_CLASSIFIER=0` (no request, no fields) |
+
+Measured accuracy (300 labelled briefs, 5 folds grouped by folder, training of 2026-12-18):
+
+| Head | n | Majority | Embedding | TF-IDF |
+|---|---|---|---|---|
+| xclass | 239 | 0.56 | 0.89 | 0.88 |
+| test oracle | 235 | 0.66 | 0.94 | 0.93 |
+| task type | 256 | 0.21 | 0.77 | 0.70 |
+
+Order of the paths for each spawn:
+
+1. The classifier sends the brief to the loopback embedding URL.
+2. When the reply gives classes, it writes them with `pred_source` `embed`.
+3. When the embedding path gives no result (Ollama off, time limit, bad reply, URL that is not loopback), it uses the `tfidf` part.
+4. When the model file has no `tfidf` part, the job gets no `pred_*` fields.
+
+TF-IDF token rule (the same in Python and TypeScript):
+
+| Rule | Value |
+|---|---|
+| Case | lower case |
+| Token | a maximal run of `[a-z0-9_]` with 2 to 24 characters; single tokens only |
+| Dropped | a token of 8 or more hexadecimal characters |
+| Vocabulary | tokens in 3 or more briefs; 4,000 tokens at most |
+| Weighting | sublinear tf (1 + ln count), smooth idf, L2 length 1 |
+
+The reader refuses a `tfidf` part with a bad token, more than 4,000 tokens, a bad idf or a head of a wrong size.
+A bad `tfidf` part makes the whole file bad: the job then gets no `pred_*` fields.
 
 1. Train the weights again: `.venv/bin/python scripts/train_route_classifier.py`.
-2. Show one result: `.venv/bin/python scripts/train_route_classifier.py --predict "<text>" --agent worker`.
-3. Compare the classes with the outcome labels: `apex-router job-record build`, then
+2. Read the accuracy table that the script prints. The column `tfidf CV` is the fallback.
+3. Show one result: `.venv/bin/python scripts/train_route_classifier.py --predict "<text>" --agent worker`.
+4. Compare the classes with the outcome labels: `apex-router job-record build`, then
    `apex-router job-record report --by pred_test_oracle`.
 
-The brief goes only to a loopback URL. A URL that is not loopback gives no call. With no model file, with
-Ollama stopped, or after the time limit, the job gets no `pred_*` fields and starts as usual.
+The brief goes only to a loopback URL. A URL that is not loopback gives no call. A failure never stops or delays
+a spawn by more than the 400 ms limit. With no model file, the job gets no `pred_*` fields and starts as usual.
