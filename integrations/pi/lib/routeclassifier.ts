@@ -22,6 +22,7 @@ export const DEFAULT_EMBED_URL = "http://127.0.0.1:11434/api/embeddings";
 export const DEFAULT_TIMEOUT_MS = 400;
 export const MAX_MODEL_BYTES = 4 * 1024 * 1024;
 export const MAX_REPLY_BYTES = 256 * 1024;
+export const KEEP_ALIVE = "24h";
 const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]"]);
 
 export type Head = { classes: string[]; W: number[][]; b: number[] };
@@ -128,7 +129,8 @@ export async function predictBrief(agent: string, task: string, deps: PredictDep
 		const ms0 = Number(env.APEX_CLASSIFIER_TIMEOUT_MS);
 		// The env value can only make the limit shorter: a spawn never waits more than DEFAULT_TIMEOUT_MS (xval waf6).
 		const ms = Math.min(DEFAULT_TIMEOUT_MS, deps.timeoutMs ?? (Number.isFinite(ms0) && ms0 >= 1 ? ms0 : DEFAULT_TIMEOUT_MS));
-		const body = JSON.stringify({ model: model.embedding_model, prompt: model.prompt_prefix + classifierText(agent, task, model.text_max_chars) });
+		// keep_alive: Ollama keeps the embedding model loaded for 24 h (370 MB), so a spawn rarely meets a cold load.
+		const body = JSON.stringify({ model: model.embedding_model, prompt: model.prompt_prefix + classifierText(agent, task, model.text_max_chars), keep_alive: KEEP_ALIVE });
 		const call = (async () => {
 			const r = await f(url, { method: "POST", headers: { "content-type": "application/json" }, body, redirect: "error" });
 			if (!r.ok) return null;

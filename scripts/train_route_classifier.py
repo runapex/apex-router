@@ -54,6 +54,7 @@ MIN_CLASS = 5        # a class with fewer items than this is not a class of the 
 FOLDS = 5
 C_REG = 10.0         # regularisation, as in the bench (sklearn C=10); balanced class weights
 NEAR_DUP = 0.98
+KEEP_ALIVE = "24h"     # Ollama keeps the embedding model loaded for 24 h (the default unloads it after 5 minutes)
 
 
 # ---------------------------------------------------------------- text and embeddings
@@ -94,7 +95,7 @@ def ollama_embed(text: str, url: str = OLLAMA_URL, model: str = EMBED_MODEL, tim
     """The embedding of one text. The text is a brief: it goes only to a loopback URL (xval waf6)."""
     if not is_local_url(url):
         raise ValueError("the embedding URL must be http on 127.0.0.1, localhost or ::1: a brief must not leave this machine")
-    body = json.dumps({"model": model, "prompt": PROMPT_PREFIX + text}).encode()
+    body = json.dumps({"model": model, "prompt": PROMPT_PREFIX + text, "keep_alive": KEEP_ALIVE}).encode()
     req = urllib.request.Request(url, data=body, headers={"content-type": "application/json"})
     last = None
     for _ in range(3):

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { classifierText, classify, DEFAULT_EMBED_URL, isLoopbackUrl, loadClassifier, parseClassifier, predictBrief, type Classifier, type FetchLike } from "../lib/routeclassifier.ts";
+import { classifierText, classify, DEFAULT_EMBED_URL, KEEP_ALIVE, isLoopbackUrl, loadClassifier, parseClassifier, predictBrief, type Classifier, type FetchLike } from "../lib/routeclassifier.ts";
 
 const RAW = {
 	version: 1, embedding_model: "nomic-embed-text", prompt_prefix: "classification: ", text_max_chars: 10, dim: 3,
@@ -54,7 +54,7 @@ test("isLoopbackUrl: an exact loopback host with http and no user info", () => {
 });
 
 test("predictBrief: sends the prefix and the cut text to the loopback URL and gives the three classes", async () => {
-	const seen: { url: string; body: { model: string; prompt: string }; redirect: string }[] = [];
+	const seen: { url: string; body: { model: string; prompt: string; keep_alive: string }; redirect: string }[] = [];
 	const f: FetchLike = async (url, init) => {
 		seen.push({ url, body: JSON.parse(init.body), redirect: init.redirect });
 		return reply([0, 1, 2]);
@@ -63,7 +63,7 @@ test("predictBrief: sends the prefix and the cut text to the loopback URL and gi
 	assert.deepEqual(p, { pred_xclass: "X2", pred_test_oracle: "no", pred_task_type: "explore" });
 	assert.equal(seen.length, 1);
 	assert.equal(seen[0]!.url, DEFAULT_EMBED_URL);
-	assert.deepEqual(seen[0]!.body, { model: "nomic-embed-text", prompt: "classification: role: worker\n0123456789" });
+	assert.deepEqual(seen[0]!.body, { model: "nomic-embed-text", prompt: "classification: role: worker\n0123456789", keep_alive: "24h" });
 	assert.equal(seen[0]!.redirect, "error");
 });
 
@@ -113,4 +113,12 @@ test("predictBrief: the env value and the test value cannot make the limit longe
 		const ms = Date.now() - t;
 		assert.ok(ms >= 380 && ms < 900, `returned after ${ms} ms`);
 	}
+});
+
+test("predictBrief: the request asks Ollama to keep the embedding model loaded for 24 h", async () => {
+	let body: Record<string, unknown> = {};
+	const f: FetchLike = async (_url, init) => ((body = JSON.parse(init.body)), reply([0, 1, 2]));
+	await predictBrief("worker", "x", { env: {}, fetch: f, load: () => MODEL });
+	assert.equal(KEEP_ALIVE, "24h");
+	assert.equal(body.keep_alive, "24h");
 });

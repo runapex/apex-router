@@ -160,3 +160,21 @@ def test_main_refuses_a_remote_embedding_url(mod, monkeypatch, capsys, tmp_path)
     assert mod.main(["--ollama-url", "https://external.example/api/embeddings", "--labels-dir", str(tmp_path), "--out-dir", str(tmp_path),
                      "--predict", "PRIVATE BRIEF"]) == 2
     assert called == [] and "PRIVATE BRIEF" not in capsys.readouterr().err
+
+
+def test_embedding_request_asks_for_keep_alive_24h(mod, monkeypatch):
+    bodies = []
+
+    class _Reply:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self, *a):
+            return b'{"embedding": [0.5]}'
+
+    monkeypatch.setattr(mod, "_open", lambda req, timeout: (bodies.append(json.loads(req.data)), _Reply())[1])
+    assert mod.ollama_embed("a text", "http://127.0.0.1:11434/api/embeddings") == [0.5]
+    assert bodies[0]["keep_alive"] == "24h" and bodies[0]["model"] == "nomic-embed-text"
