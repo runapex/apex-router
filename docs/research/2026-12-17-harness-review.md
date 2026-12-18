@@ -504,6 +504,37 @@ Limits of this result:
 - Other pi sessions used the machine during the runs (load average 4 to 22). Ollama used a context of 32,768
   tokens in pi, and the models were thinking in pi also with `--thinking off`.
 
-Not changed yet (owner decision): the local tier in `~/.apex-router/ornith.env` and `~/.apex-router/models.json`,
-the delete of `qwen3.8:27b-mlx` (17 GB) and of the 4 bench models that lost (23 GB).
+#### Changes after the bench (owner order, 2026-12-17)
 
+| Change | State |
+|---|---|
+| Local tier | `apex-router ornith-tier 9b --family ornith` wrote `~/.apex-router/ornith.env` (`ORNITH_API_MODEL=ornith-1.5:9b`). The tier `9b` is in `local_families` of `~/.apex-router/models.json`; the family `qwen` is removed. A codeqa question with no `ORNITH_*` variable answered in 41 s with this model. |
+| Deleted models | `qwen3.8:27b-mlx`, `nemotron-3-nano:4b`, `lfm2.5:8b`, `qwen3.5:9b`, `gemma4:12b`. The 27 B tag is still in the Ollama registry, so a new pull can restore it. |
+| Ollama | 0.32.14 to 0.40.23 (`brew upgrade ollama`). The launchd label is now `sh.brew.ollama`. The embedding call and the classifier work as before. |
+| pi | The provider `ollama` in `~/.pi/agent/models.json` has only `ornith-1.5:9b`. |
+
+Backups: `~/.apex-router/models.json.bak-20261217-tier`, `~/.apex-router/ornith.env.bak-20261217-tier`,
+`~/.pi/agent/models.json.bak-20261217-tier`.
+
+Second bench on Ollama 0.40.23 (results in `results_0.40.23/`):
+
+| Model | Memory (GB) | Prompt tokens/s, small / large | Output tokens/s | Agent: tasks correct, time (s) | codeqa: grounded / hallucinated | codeqa: failed, median time (s) |
+|---|---|---|---|---|---|---|
+| `ornith-1.5:9b` | 6.2 | 386 / 304 | 38 | 10 of 10, 145 | 42 / 10 (19 %) | 0, 43 |
+| `mimo-v2.6:9b` | 11.5 | 456 / 400 | 36 | 9 of 10, 286 | 14 / 5 (26 %) | 2, 38 |
+
+1. The upgrade did not change the speed of `ornith-1.5:9b` (2 % faster, inside the noise). The memory is 1.2 GB lower.
+2. `mimo-v2.6:9b` reads a prompt 1.2 to 1.3 times faster than `ornith-1.5:9b`, but it uses 11.5 GB, failed one agent
+   task after 51 turns and failed 2 codeqa answers. It does not replace `ornith-1.5:9b`.
+3. Citation quality is a risk. `ornith-1.5:9b` gave 16 hallucinated citations of 98 in two runs (16 %). The 27 B model
+   gave 4 of 42 in the bench (10 %; the difference is not significant, one-sided Fisher p 0.22) and 300 of 3,549
+   in 30 days of daily runs (8.5 %; against this rate the 16 of 98 is significant, binomial p 0.008). The 30-day
+   runs had other digest states, so the comparison is not exact. The codeqa delivery path checks each citation and
+   marks a hallucinated one, so a bad citation is visible. Read the rate again after 30 days of use.
+
+Open after the delete of the 27 B model (these defaults still name `qwen3.8:27b-mlx`):
+
+- `src/apex_router/explore/backends.py`: `DEFAULT_OLLAMA_MODEL`. `apex-router explore` now needs `--model ornith-1.5:9b`.
+- `~/Library/LaunchAgents/com.apex.ollama-keepwarm.plist`: `APEX_KEEPWARM_MODEL`. The job is disabled.
+- Outside this repo: `~/dev/ml/sec/vuln_triage/autoloop/qwen_driver.py` (default of `QWEN_MODEL`; last used in
+  September) and `~/dev/ml/ornith/codeqa/__init__.py` (it also points to the retired port 8789).
