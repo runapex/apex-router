@@ -442,3 +442,68 @@ Bench for item 2 (all local, about 25 GB of downloads):
 | codeqa | the 8 fixed questions | grounded and hallucinated citations, time | 300 hallucinated of 3,549 citations; p50 110 s |
 
 Replace the 27 B model if a candidate is 2 times faster or more and not worse in the agent test and the codeqa test.
+
+### 7.8 Local model bench: results (2026-12-17, owner order "run")
+
+Done from 7.7: `keep_alive` 24 h and the TF-IDF fallback are in `main` (2 xval rounds, GO; the fallback gives
+xclass 0.88, test oracle 0.93, task type 0.70 in the grouped CV). `Ornith-1.0-35B-4bit` is deleted (19 GB).
+
+Method: Ollama 0.32.14, one model loaded at a time, `num_ctx` 65536, `think: false`, temperature 0. Driver and raw
+results: `~/dev/ml/rsi/local_model_bench/` (`bench.py`, `results/<model>/`). `mimo-v2.6:9b` has no result: the
+pull needs a newer Ollama version (HTTP 412).
+
+Speed (cold = the first call with this prompt; the prompts are about 11,400 to 13,900 and 41,600 to 50,900 tokens,
+because each tokenizer counts differently):
+
+| Model | Memory (GB) | Prompt tokens/s, small / large | Time of the large prompt, cold (s) | Same prefix again (s) | Output tokens/s |
+|---|---|---|---|---|---|
+| `nemotron-3-nano:4b` | 3.9 | 476 / 367 | 140 | 7.8 | 46 |
+| `lfm2.5:8b` | 6.1 | 1,501 / 918 | 46 | 4.3 | 80 |
+| `qwen3.5:9b` (2 runs) | 7.2 to 7.7 | 371, 373 / 290, 296 | 145, 141 | 2.7, 9.3 | 34, 35 |
+| `ornith-1.5:9b` | 7.4 | 378 / 298 | 141 | 4.9 | 36 |
+| `gemma4:12b` | not reliable (Ollama shows 1.6) | 224 / 168 | 274 | 1.3 | 15 |
+| `qwen3.8:27b-mlx` (now) | 25.3 | 115 / 101 | 414 | 8.6 | 26 |
+
+Agent test (10 fixed read-only lookup tasks in pi, tools `read,grep,find,ls`, limit 300 s for each task) and codeqa
+(the 9 fixed questions through `deliver`; each citation is checked against the code):
+
+| Model | Agent: tasks correct | Agent: time for 10 tasks (s) | codeqa: grounded / hallucinated citations | codeqa: answers with no result | codeqa: median time (s) |
+|---|---|---|---|---|---|
+| `nemotron-3-nano:4b` | 6 of 10 | 208 | 9 / 0 | 4 with no citation, 1 failed | 30 |
+| `lfm2.5:8b` | 7 of 10 | 265 | none | 9 of 9 failed | 28 |
+| `qwen3.5:9b` | 10 of 10, 10 of 10 | 250, 260 | 24 / 4 (14 %) | 2 with no citation | 46 |
+| `ornith-1.5:9b` | 10 of 10, 10 of 10 | 179, 148 | 40 / 6 (13 %) | 1 with no citation | 45 |
+| `gemma4:12b` | 10 of 10 | 458 | 28 / 2 (7 %) | 1 with no citation | 78 |
+| `qwen3.8:27b-mlx` (now) | 10 of 10, 10 of 10 | 223, 445 | 38 / 4 (10 %) | 1 with no citation, 1 failed | 114 |
+
+Findings:
+
+1. The 27 B model is slow on the prompt, not on the output: 101 to 115 prompt tokens/s. A cold prompt of 41,700
+   tokens takes 414 s. This is above the 5-minute request limit of pi and explains the 6 time-outs of 12-09.
+   The codeqa median of 114 s agrees with the 30-day value (110 s).
+2. The two 9 B models read a prompt 2.9 to 3.3 times faster, answer codeqa 2.5 times faster and use 7.4 GB, not 25.3 GB.
+3. In the agent test the gain depends on the context size. With small contexts the 27 B model is as fast as the
+   9 B models (223 s). In its second run one task read a large file and took 176 s (445 s in total).
+4. `lfm2.5:8b` is the fastest model, but it writes its thinking into the reply text and ignores `think: false`.
+   All 9 codeqa answers ended with "Answer truncated", and the needle answer did not fit in 48 tokens.
+   `nemotron-3-nano:4b` gave 2 empty replies and 2 wrong answers. Both fail the agent test.
+5. `gemma4:12b` is 2 times slower than the 27 B model in the agent test and has the lowest output speed.
+
+Decision by the rule of 7.7: `ornith-1.5:9b` is the candidate. It is about 3 times faster on the prompt and equal in
+the agent test in 2 runs. `qwen3.5:9b` has the same speed and is second (fewer citations, slower agent runs).
+`install.sh` names the same model family as the small tier (`hf.co/ornith-ai/Ornith-1.5-9B-GGUF:Q4_K_M`); the bench
+used the registry tag `ornith-1.5:9b`, which can be a different build.
+
+Limits of this result:
+
+- The agent tasks are easy lookups. Three models got 10 of 10, so this test cannot show a quality difference between
+  9 B and 27 B. Hard coding work was not measured.
+- codeqa measures only if a citation is real, not if the answer is correct. The hallucinated share (13 % against
+  10 %) comes from 46 and 42 citations: the difference is not above noise, and the sample cannot prove "equal".
+- One run for most cells. The repeated cells show the noise: prompt speed within 2 %, agent time up to 2 times.
+- Other pi sessions used the machine during the runs (load average 4 to 22). Ollama used a context of 32,768
+  tokens in pi, and the models were thinking in pi also with `--thinking off`.
+
+Not changed yet (owner decision): the local tier in `~/.apex-router/ornith.env` and `~/.apex-router/models.json`,
+the delete of `qwen3.8:27b-mlx` (17 GB) and of the 4 bench models that lost (23 GB).
+
