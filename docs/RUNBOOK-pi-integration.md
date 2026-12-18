@@ -444,6 +444,10 @@ When the thinking arm is `think-medium`, the text has the line `think arm think-
 `scripts/route_ab_report.py` compares the pairs. Each pair needs 30 jobs in each arm.
 The scout pairs are `scout-sonnet` against `scout-inherit`, `scout-haiku` against `scout-inherit` and `scout-haiku` against `scout-sonnet`.
 The thinking pair is `think-medium` against `think-keep`.
+The report measures a clean finish (done and not capped), not the quality of the answer.
+For the quality, use `apex-router job-record report --by route_arm` (outcome labels).
+The nightly judge is haiku-5-5, the model of the `scout-haiku` arm. Before a decision on this arm, label its jobs
+and the jobs of `scout-inherit` with a judge of another model family.
 
 Procedure:
 
