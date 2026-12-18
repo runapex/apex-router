@@ -532,7 +532,7 @@ They are data for a later decision.
 | Weights | `~/.apex-router/route_classifier/model.json` (no brief text; mode 0600) |
 | Embedding | `nomic-embed-text` from the local Ollama, `http://127.0.0.1:11434/api/embeddings` |
 | Keep alive | Each request sends `"keep_alive": "24h"`. Ollama keeps the model (370 MB) loaded for 24 h. |
-| Time limit | 400 ms (`APEX_CLASSIFIER_TIMEOUT_MS` can only make it shorter); measured 36 to 74 ms warm, 321 ms cold |
+| Time limit | One budget of 400 ms for the model load, the embedding call and the fallback. The call gets 400 ms less the load time less 20 ms. `APEX_CLASSIFIER_TIMEOUT_MS` can only make it shorter. Measured: 36 to 74 ms warm, 321 ms cold. |
 | Fallback | Optional key `tfidf` in `model.json`: single tokens, idf and one logistic head for each class. Less than 0.1 ms; no network. |
 | Off | `APEX_CLASSIFIER=0` (no request, no fields) |
 

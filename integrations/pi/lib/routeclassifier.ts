@@ -13,8 +13,9 @@
  * target (grouped CV: xclass 0.88, test oracle 0.93, task type 0.70; less than 1 ms; no network). predictBrief uses it only when the embedding
  * path gives no result (Ollama off, time limit, bad reply). The result field pred_source tells "embed" or "tfidf".
  *
- * Privacy: the brief goes only to a loopback URL. Any other URL gives no call. Time limit: 400 ms at most; the first
- * call after the model was unloaded is slower and gives no result (the request goes on and loads the model).
+ * Privacy: the brief goes only to a loopback URL. Any other URL gives no call. Time limit: one budget of 400 ms for the
+ * model load, the embedding call and the fallback (the call gets 400 ms less the load time less a reserve of 20 ms). A
+ * call to a model that Ollama unloaded is slower and gives no embedding result (the request goes on and loads the model).
  * Never throws: each failure gives null. Off: APEX_CLASSIFIER=0.
  */
 import { readFileSync, statSync } from "node:fs";
@@ -27,6 +28,8 @@ export const DEFAULT_TIMEOUT_MS = 400;
 export const MAX_MODEL_BYTES = 4 * 1024 * 1024;
 export const MAX_REPLY_BYTES = 256 * 1024;
 export const KEEP_ALIVE = "24h";
+/** Part of the 400 ms that stays for the TF-IDF fallback (it takes less than 1 ms). */
+export const FALLBACK_RESERVE_MS = 20;
 export const MAX_TFIDF_TOKENS = 4000;
 const TOKEN_RE = /^[a-z0-9_]{2,24}$/;
 const HEX_RE = /^[0-9a-f]{8,}$/;
@@ -131,8 +134,16 @@ export function loadClassifier(path: string = modelPath()): Classifier | null {
 	}
 }
 
-/** The same text rule as scripts/train_route_classifier.py make_text. */
-export const classifierText = (agent: string, task: string, maxChars: number): string => `role: ${agent}\n` + String(task).slice(0, maxChars);
+/** The first n code points of s, as a Python str slice gives them (String.slice counts UTF-16 units; xval h0fe). */
+export function headCodePoints(s: string, n: number): string {
+	if (s.length <= n) return s;
+	let i = 0;
+	for (let k = 0; k < n && i < s.length; k++) i += s.codePointAt(i)! > 0xffff ? 2 : 1;
+	return s.slice(0, i);
+}
+
+/** The same text rule as scripts/train_route_classifier.py make_text (the cut counts code points). */
+export const classifierText = (agent: string, task: string, maxChars: number): string => `role: ${agent}\n` + headCodePoints(String(task), maxChars);
 
 /** The class with the highest score for each head. A wrong embedding size gives null. */
 export function classify(model: Classifier, embedding: unknown): Record<string, string> | null {
@@ -205,7 +216,20 @@ export function isLoopbackUrl(url: string): boolean {
 	}
 }
 
-export type PredictDeps = { env?: Record<string, string | undefined>; fetch?: FetchLike; load?: () => Classifier | null; timeoutMs?: number };
+export type PredictDeps = { env?: Record<string, string | undefined>; fetch?: FetchLike; load?: () => Classifier | null; timeoutMs?: number; now?: () => number };
+
+/**
+ * Pure: the time limit of the embedding call in ms, or 0 for "no call". One budget of DEFAULT_TIMEOUT_MS covers the
+ * model load, the embedding call and the fallback (xval h0fe): the call gets what stays after the load time and the
+ * reserve. The env value and the test value can only make it shorter (xval waf6).
+ */
+export function embedBudgetMs(elapsedMs: number, envMs: string | undefined, depsMs: number | undefined): number {
+	const ms0 = Number(envMs);
+	const want = depsMs ?? (Number.isFinite(ms0) && ms0 >= 1 ? ms0 : DEFAULT_TIMEOUT_MS);
+	const left = DEFAULT_TIMEOUT_MS - FALLBACK_RESERVE_MS - (Number.isFinite(elapsedMs) && elapsedMs > 0 ? elapsedMs : 0);
+	const ms = Math.min(want, left);
+	return Number.isFinite(ms) && ms >= 1 ? ms : 0;
+}
 
 const toPrediction = (got: Record<string, string>, source: PredSource): Prediction | null => {
 	const p: Prediction = {
@@ -217,15 +241,13 @@ const toPrediction = (got: Record<string, string>, source: PredSource): Predicti
 };
 
 /** The embedding path: classes, or null (not a loopback URL, no fetch, time limit, bad reply, throw). Never throws. */
-async function embedClasses(model: Classifier, agent: string, task: string, env: Record<string, string | undefined>, deps: PredictDeps): Promise<Record<string, string> | null> {
+async function embedClasses(model: Classifier, agent: string, task: string, env: Record<string, string | undefined>, deps: PredictDeps, ms: number): Promise<Record<string, string> | null> {
 	try {
+		if (!(ms >= 1)) return null;
 		const url = env.APEX_CLASSIFIER_URL || DEFAULT_EMBED_URL;
 		if (!isLoopbackUrl(url)) return null;
 		const f = deps.fetch ?? (globalThis.fetch as unknown as FetchLike);
 		if (typeof f !== "function") return null;
-		const ms0 = Number(env.APEX_CLASSIFIER_TIMEOUT_MS);
-		// The env value can only make the limit shorter: a spawn never waits more than DEFAULT_TIMEOUT_MS (xval waf6).
-		const ms = Math.min(DEFAULT_TIMEOUT_MS, deps.timeoutMs ?? (Number.isFinite(ms0) && ms0 >= 1 ? ms0 : DEFAULT_TIMEOUT_MS));
 		// keep_alive: Ollama keeps the embedding model loaded for 24 h (370 MB), so a spawn rarely meets a cold load.
 		const body = JSON.stringify({ model: model.embedding_model, prompt: model.prompt_prefix + classifierText(agent, task, model.text_max_chars), keep_alive: KEEP_ALIVE });
 		const call = (async () => {
@@ -255,9 +277,12 @@ export async function predictBrief(agent: string, task: string, deps: PredictDep
 	try {
 		const env = deps.env ?? process.env;
 		if (env.APEX_CLASSIFIER === "0") return null;
+		const now = deps.now ?? (() => performance.now());
+		const t0 = now();
 		const model = (deps.load ?? (() => loadClassifier(modelPath(env))))();
 		if (!model) return null;
-		const got = await embedClasses(model, agent, task, env, deps);
+		// One budget: a slow model load (first call, large file) makes the embedding limit shorter, or skips the call.
+		const got = await embedClasses(model, agent, task, env, deps, embedBudgetMs(now() - t0, env.APEX_CLASSIFIER_TIMEOUT_MS, deps.timeoutMs));
 		if (got) return toPrediction(got, "embed");
 		if (!model.tfidf) return null;
 		return toPrediction(classifyText(model.tfidf, classifierText(agent, task, model.text_max_chars)), "tfidf");

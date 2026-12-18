@@ -320,6 +320,15 @@
     "has_test_oracle": "yes",
     "task_type": "explore"
    }
+  },
+  {
+   "agent": "worker",
+   "task": "                                                       \ud83d\ude00 fix",
+   "expected": {
+    "xclass": "X2",
+    "has_test_oracle": "yes",
+    "task_type": "generate"
+   }
   }
  ]
 }

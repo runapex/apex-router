@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { classifierText, classify, classifyText, DEFAULT_EMBED_URL, KEEP_ALIVE, isLoopbackUrl, loadClassifier, MAX_TFIDF_TOKENS, parseClassifier, parseTfidf, predictBrief, tfidfTokens, type Classifier, type FetchLike } from "../lib/routeclassifier.ts";
+import { classifierText, classify, classifyText, DEFAULT_EMBED_URL, DEFAULT_TIMEOUT_MS, embedBudgetMs, FALLBACK_RESERVE_MS, headCodePoints, KEEP_ALIVE, isLoopbackUrl, loadClassifier, MAX_TFIDF_TOKENS, parseClassifier, parseTfidf, predictBrief, tfidfTokens, type Classifier, type FetchLike } from "../lib/routeclassifier.ts";
 
 const RAW = {
 	version: 1, embedding_model: "nomic-embed-text", prompt_prefix: "classification: ", text_max_chars: 10, dim: 3,
@@ -111,7 +111,7 @@ test("predictBrief: the env value and the test value cannot make the limit longe
 		const t = Date.now();
 		assert.equal(await predictBrief("worker", "x", { ...d, fetch: never, load: () => MODEL }), null);
 		const ms = Date.now() - t;
-		assert.ok(ms >= 380 && ms < 900, `returned after ${ms} ms`);
+		assert.ok(ms >= 370 && ms < 900, `returned after ${ms} ms`);
 	}
 });
 
@@ -192,6 +192,43 @@ test("predictBrief: the tfidf fallback when the embedding path gives no result; 
 	assert.equal(await predictBrief("worker", task, { env: { APEX_CLASSIFIER: "0" }, fetch: f, load }), null, "APEX_CLASSIFIER=0 gives no fields");
 	assert.equal(calls, 0);
 	assert.equal(await predictBrief("worker", task, { env: {}, fetch: async () => { throw new Error("x"); }, load: () => MODEL }), null, "no tfidf part: no fallback");
+});
+
+test("classifierText: the cut counts code points as the Python script does, not UTF-16 units (xval h0fe)", () => {
+	assert.equal(headCodePoints("ab\u{1F600}cd", 3), "ab\u{1F600}");
+	assert.equal(headCodePoints("ab\u{1F600}cd", 4), "ab\u{1F600}c");
+	assert.equal(headCodePoints("\u{1F600}\u{1F600}", 1), "\u{1F600}");
+	assert.equal(headCodePoints("abc", 10), "abc");
+	assert.equal(headCodePoints("abc", 0), "");
+	assert.equal(headCodePoints("a\ud83dz", 2), "a\ud83d", "a lone surrogate is one code point");
+	assert.equal(classifierText("worker", " ".repeat(55) + "\u{1F600} fix", 60), "role: worker\n" + " ".repeat(55) + "\u{1F600} fix");
+});
+
+test("embedBudgetMs: one budget of 400 ms for the load, the embedding call and the fallback (xval h0fe)", () => {
+	const full = DEFAULT_TIMEOUT_MS - FALLBACK_RESERVE_MS;
+	assert.equal(embedBudgetMs(0, undefined, undefined), full);
+	assert.equal(embedBudgetMs(100, undefined, undefined), full - 100, "the load time makes the limit shorter");
+	assert.equal(embedBudgetMs(0, "5000", undefined), full, "the env value cannot make it longer");
+	assert.equal(embedBudgetMs(0, undefined, 5000), full, "the test value cannot make it longer");
+	assert.equal(embedBudgetMs(0, "50", undefined), 50);
+	assert.equal(embedBudgetMs(0, "50", 20), 20);
+	assert.equal(embedBudgetMs(full, undefined, undefined), 0, "no time left: no call");
+	assert.equal(embedBudgetMs(10_000, undefined, undefined), 0);
+	assert.equal(embedBudgetMs(Number.NaN, "x", undefined), full);
+	assert.equal(embedBudgetMs(-5, undefined, undefined), full);
+});
+
+test("predictBrief: a slow model load leaves no time for the embedding call; the fallback answers with no request", async () => {
+	let calls = 0;
+	const f: FetchLike = async () => (calls++, reply([0, 1, 2]));
+	const clock = (step: number) => { let t = 1000 - step; return () => (t += step); };
+	const want = { pred_xclass: "X2", pred_test_oracle: "yes", pred_task_type: "debug", pred_source: "tfidf" };
+	assert.deepEqual(await predictBrief("worker", "fix the build", { env: {}, fetch: f, load: () => MODEL_TF, now: clock(395) }), want);
+	assert.equal(calls, 0, "no embedding request after a load of 395 ms");
+	assert.equal(await predictBrief("worker", "fix the build", { env: {}, fetch: f, load: () => MODEL, now: clock(395) }), null, "no tfidf part: null");
+	assert.equal(calls, 0);
+	assert.equal((await predictBrief("worker", "fix the build", { env: {}, fetch: f, load: () => MODEL_TF, now: clock(5) }))?.pred_source, "embed");
+	assert.equal(calls, 1);
 });
 
 test("tfidf parity: the TypeScript reader gives the classes of the Python script (fixtures/tfidf_parity.json)", () => {
