@@ -470,3 +470,53 @@ def test_f5_pilot_gives_each_arm_its_own_deadline(monkeypatch, tmp_path):
     mod.main(["--tasks", "binpack", "--budget", "2", "--max-minutes", "60", "--out-dir", str(tmp_path)])
     assert [a for a, _ in seen] == list(mod.ARMS)
     assert seen[1][1] - seen[0][1] == 50 * 60, seen   # the second arm's deadline starts when it starts
+
+
+def test_ollama_default_model_follows_active_local_tier(monkeypatch):
+    from apex_router.explore import backends
+    monkeypatch.setenv("ORNITH_API_MODEL", "pinned-test-model:1b")
+    assert backends.default_ollama_model() == "pinned-test-model:1b"
+    assert backends.OllamaBackend().model == "pinned-test-model:1b"
+    assert backends.make_backend("ollama").model == "pinned-test-model:1b"
+    monkeypatch.setenv("ORNITH_API_MODEL", "other-test-model:2b")   # resolved at call time, not at import
+    assert backends.make_backend("ollama").model == "other-test-model:2b"
+    assert backends.make_backend("ollama", model="explicit:3b").model == "explicit:3b"
+    assert backends.DEFAULT_OLLAMA_MODEL == "other-test-model:2b"   # lazy compat name for explore_pilot.py
+
+
+def _cli_model(monkeypatch, tmp_path, extra):
+    """Run `explore run` up to make_backend; capture the model. No Ollama call."""
+    from apex_router.cli import main
+    from apex_router.explore import cli as ecli
+    task = tmp_path / "task"
+    (task / "oracle").mkdir(parents=True)
+    (task / "goal.md").write_text("Write solve(x).\n")
+    (task / "oracle" / "check.py").write_text("print('{}')\n")
+    (task / "task.json").write_text(json.dumps({
+        "name": "clitask", "tau": 2.0, "entry": "solve",
+        "oracle": {"dir": "oracle", "cmd": ["{python}", "check.py"]}}))
+    seen = {}
+
+    class Stop(Exception):
+        pass
+
+    real_make_backend = ecli.make_backend
+
+    def fake_make_backend(kind, model=None, **kw):
+        seen["backend"] = real_make_backend(kind, model=model, **kw)
+        raise Stop
+
+    monkeypatch.setattr(ecli, "make_backend", fake_make_backend)
+    with pytest.raises(Stop):
+        main(["explore", "run", "--task", str(task), "--run-dir", str(tmp_path / "rd")] + extra)
+    return seen["backend"].model
+
+
+def test_cli_ollama_model_defaults_to_local_tier(monkeypatch, tmp_path):
+    monkeypatch.setenv("ORNITH_API_MODEL", "pinned-test-model:1b")
+    assert _cli_model(monkeypatch, tmp_path, []) == "pinned-test-model:1b"
+
+
+def test_cli_explicit_model_wins(monkeypatch, tmp_path):
+    monkeypatch.setenv("ORNITH_API_MODEL", "pinned-test-model:1b")
+    assert _cli_model(monkeypatch, tmp_path, ["--model", "explicit:3b"]) == "explicit:3b"

@@ -1,6 +1,8 @@
 """Model backends for `apex-router explore`. A backend is a callable `(prompt: str, seed: int) -> str`.
 
-- `ollama`: local ollama /api/chat (free). Default model qwen3.8:27b-mlx, thinking off.
+- `ollama`: local ollama /api/chat (free), thinking off. The default model is the active local tier
+  (`ornith.local_tier.resolve().api_model`: ORNITH_API_MODEL, then ~/.apex-router/ornith.env, then the
+  committed default), resolved at call time.
 - `cmd`: any shell command. Prompt on stdin, reply on stdout. $EXPLORE_SEED holds the seed. The command runs
   under sandbox-exec: no reads of the hidden dirs (`deny_read`, e.g. the oracle dir), writes only in its
   workdir. Each call gets a fresh workdir with a copy of the files in `cwd` (goal.md only); the harness
@@ -18,8 +20,20 @@ import urllib.request
 
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434/api/chat"
 DEFAULT_NUM_PREDICT = 6144   # 2048 cut a 27b model's code replies (smoke pilot, 2026-10-27)
-DEFAULT_OLLAMA_MODEL = "qwen3.8:27b-mlx"
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+
+
+def default_ollama_model() -> str:
+    """The active local tier model. Resolved at each call, so an env or state change takes effect."""
+    from ..ornith import local_tier
+    return local_tier.resolve().api_model
+
+
+def __getattr__(name: str):
+    # compat for scripts/explore_pilot.py: the old constant, now resolved at each access
+    if name == "DEFAULT_OLLAMA_MODEL":
+        return default_ollama_model()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class ReplyTruncated(RuntimeError):
@@ -29,9 +43,9 @@ class ReplyTruncated(RuntimeError):
 class OllamaBackend:
     name = "ollama"
 
-    def __init__(self, model: str = DEFAULT_OLLAMA_MODEL, url: str = DEFAULT_OLLAMA_URL,
+    def __init__(self, model: str | None = None, url: str = DEFAULT_OLLAMA_URL,
                  temperature: float = 0.8, num_predict: int = DEFAULT_NUM_PREDICT, timeout: float = 600.0):
-        self.model, self.url = model, url
+        self.model, self.url = model or default_ollama_model(), url
         self.temperature, self.num_predict, self.timeout = temperature, num_predict, timeout
         # local server: never route through an HTTP proxy from the environment
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -92,7 +106,7 @@ class CmdBackend:
 def make_backend(kind: str, model: str | None = None, cmd: str | None = None, cwd: str | None = None,
                  temperature: float = 0.8, num_predict: int = DEFAULT_NUM_PREDICT, timeout: float = 600.0):
     if kind == "ollama":
-        return OllamaBackend(model=model or DEFAULT_OLLAMA_MODEL, temperature=temperature,
+        return OllamaBackend(model=model or default_ollama_model(), temperature=temperature,
                              num_predict=num_predict, timeout=timeout)
     if kind == "cmd":
         if not cmd:

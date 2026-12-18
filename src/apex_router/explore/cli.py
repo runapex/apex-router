@@ -12,7 +12,7 @@ import os
 import time
 from pathlib import Path
 
-from .backends import DEFAULT_OLLAMA_MODEL, make_backend
+from .backends import make_backend
 from .run import Task, report_markdown, run_task
 from .scheduler import DEFAULT_FLOOR
 
@@ -31,7 +31,8 @@ def main(argv=None) -> int:
     r.add_argument("--arm", choices=("explore", "baseline"), default="explore")
     r.add_argument("--budget", type=int, default=12, help="model-call budget B (default 12)")
     r.add_argument("--backend", choices=("ollama", "cmd"), default="ollama")
-    r.add_argument("--model", default=DEFAULT_OLLAMA_MODEL, help="ollama model")
+    r.add_argument("--model", default=None,
+                   help="ollama model (default: the active local tier, ornith.local_tier.resolve().api_model)")
     r.add_argument("--cmd", dest="shell_cmd", default=None, help="cmd backend: prompt on stdin, reply on stdout")
     r.add_argument("--temperature", type=float, default=0.8)
     r.add_argument("--num-predict", type=int, default=6144)
