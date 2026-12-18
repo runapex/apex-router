@@ -360,7 +360,8 @@ def main(argv=None) -> int:
     sub.add_parser("preflight", help="pre-analysis before a build: earlier fault types, jobs, review rounds "
                                      "and tests to write first for the given files (read only)", add_help=False)
     sub.add_parser("job-record", help="one record for each pi sub-agent job (spawn arm, run, outcome label, git outcome), "
-                                      "no text; `job-record build|report [--by FIELD] [--since DAYS] [--json]`", add_help=False)
+                                      "no text; `job-record build|report [--by FIELD] [--since DAYS] [--json]`, "
+                                      "`job-record units [--since DAYS] [--min-n N] [--all] [--json]`", add_help=False)
     sub.add_parser("review-gate", help="advisory review gate (ACCEPT/HOLD) + review-loop records, no text; "
                                        "`review-gate record|tests|regress|post-go|check|report`", add_help=False)
     sub.add_parser("telemetry-reservoir", help="stratified sample of proxy telemetry kept before "
