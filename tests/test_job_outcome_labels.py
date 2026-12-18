@@ -17,6 +17,8 @@ def mod(tmp_path, monkeypatch):
     monkeypatch.setattr(m, "APEX", str(tmp_path))
     monkeypatch.setattr(m, "JOB_GLOBS", [f"{tmp_path}/pi-jobs/*/meta.json"])
     monkeypatch.setattr(m, "OUT", f"{tmp_path}/labels/job_outcomes.jsonl")
+    m.slept = []
+    monkeypatch.setattr(m, "SLEEP", m.slept.append)  # the retry wait is injected: no test sleeps
     return m
 
 
@@ -205,3 +207,88 @@ def test_nightly_step_never_raises(tmp_path, monkeypatch):
         raise RuntimeError("x")
     monkeypatch.setattr(nightly, "_run_script", boom)
     assert "unavailable" in nightly._job_outcomes_section(tmp_path)
+
+
+# --- retry of a failed judge call (2026-12-18: wake-up before the network was ready, 0 of 42 labelled) ---
+
+def _http_error(code):
+    import urllib.error
+    return urllib.error.HTTPError("http://127.0.0.1:1/v1/messages?key=sk-url-canary", code, "Bad Gateway", {}, None)
+
+
+def _retry_setup(mod, tmp_path, monkeypatch, opens, wait=None):
+    monkeypatch.setattr(mod.time, "time", lambda: 2_000_000_100.0)
+    _job(tmp_path, "j1")
+    keys = []
+
+    def proxy():
+        keys.append(f"sk-key-canary-{len(keys) + 1}")
+        return "http://127.0.0.1:1", keys[-1]
+    monkeypatch.setattr(mod, "proxy", proxy)
+    sent = []
+
+    def fake_open(req, timeout=0):
+        sent.append(req.get_header("X-api-key"))
+        step = opens[len(sent) - 1]
+        if isinstance(step, BaseException):
+            raise step
+        return _fake_urlopen(step)(req, timeout)
+    monkeypatch.setattr(mod, "_open", fake_open)
+    attrs = {"max_age_days": 30, "limit": 0, "group": 10, "dry_run": False, "strict": False}
+    if wait is not None:
+        attrs["retry_wait"] = wait
+    return type("A", (), attrs)(), keys, sent
+
+
+def test_a_failed_judge_call_gets_one_retry_with_a_new_key(mod, tmp_path, monkeypatch, capsys):
+    a, keys, sent = _retry_setup(mod, tmp_path, monkeypatch, [_http_error(502), _row("j1")])
+    assert mod.run(a) == 0
+    assert mod.slept == [45.0]                      # default wait, injected
+    assert sent == ["sk-key-canary-1", "sk-key-canary-2"]  # the key was read again for the second try
+    assert [json.loads(x)["job"] for x in Path(mod.OUT).read_text().splitlines()] == ["j1"]
+    err = capsys.readouterr().err
+    assert "group 1: call failed (HTTPError 502); retry in 45 s" in err
+    for secret in ("canary", "fix the parser", "127.0.0.1", "Bad Gateway"):
+        assert secret not in err
+
+
+def test_a_second_failure_skips_the_group_and_prints_the_status_only(mod, tmp_path, monkeypatch, capsys):
+    a, keys, sent = _retry_setup(mod, tmp_path, monkeypatch, [_http_error(503), ConnectionResetError("x")], wait=7)
+    assert mod.run(a) == 0
+    assert mod.slept == [7] and len(sent) == 2
+    assert not Path(mod.OUT).exists() or Path(mod.OUT).read_text() == ""
+    err = capsys.readouterr().err
+    assert "(HTTPError 503); retry in 7 s" in err and "group 1: call failed (ConnectionResetError); skipped" in err
+    assert "canary" not in err
+
+
+def test_retry_wait_zero_means_no_retry(mod, tmp_path, monkeypatch, capsys):
+    a, keys, sent = _retry_setup(mod, tmp_path, monkeypatch, [_http_error(502)], wait=0)
+    assert mod.run(a) == 0
+    assert mod.slept == [] and len(sent) == 1 and len(keys) == 1
+    assert "group 1: call failed (HTTPError 502); skipped" in capsys.readouterr().err
+
+
+def test_a_failed_key_read_at_the_retry_skips_the_group(mod, tmp_path, monkeypatch, capsys):
+    a, keys, sent = _retry_setup(mod, tmp_path, monkeypatch, [_http_error(502)])
+    calls = []
+
+    def proxy():
+        calls.append(1)
+        if len(calls) > 1:
+            raise RuntimeError("the key command of the foundry provider failed")
+        return "http://127.0.0.1:1", "sk-key-canary"
+    monkeypatch.setattr(mod, "proxy", proxy)
+    assert mod.run(a) == 0
+    assert len(calls) == 2 and len(sent) == 1
+    err = capsys.readouterr().err
+    assert "group 1: call failed (RuntimeError); skipped" in err and "canary" not in err
+
+
+def test_retry_wait_option(mod, monkeypatch):
+    seen = []
+    monkeypatch.setattr(mod, "run", lambda a: seen.append(a.retry_wait) or 0)
+    for argv in (["x"], ["x", "--retry-wait", "0"], ["x", "--retry-wait", "10"]):
+        monkeypatch.setattr(mod.sys, "argv", argv)
+        assert mod.main() == 0
+    assert seen == [45.0, 0.0, 10.0]

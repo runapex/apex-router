@@ -290,7 +290,11 @@ def test_cli_digest_prints_and_sends(mdir, capsys, monkeypatch):
     monkeypatch.setattr(mail, "send_email", lambda to, s, b: sent.append((to, s)) or True)
     assert mail.main(["digest", "r", "--to", "x@example.com", "--raw"]) == 0
     assert sent == [("x@example.com", "[apex-router mail] r: 0/1 finished, 0 questions for you")]
+    # no --raw → plain() calls the default rewriter mail._ollama (live :11434). Fake it as "no server".
+    asked = []
+    monkeypatch.setattr(mail, "_ollama", lambda prompt, **k: asked.append(prompt) or (_ for _ in ()).throw(OSError()))
     assert mail.main(["digest", "r", "--to", "x@example.com"]) == 0
+    assert asked  # the rewrite was tried and fell back to the squeezed text
     assert "nothing new" in capsys.readouterr().out and len(sent) == 1
     assert mail.main(["digest", "nope", "--to", "x@example.com"]) == 1
 

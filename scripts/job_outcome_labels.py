@@ -11,9 +11,12 @@ The row holds labels and job facts only. It holds NO text of the brief or the re
 The text goes to the same upstream (the foundry gateway behind the local proxy) that ran the job.
 
 Fail-open: a failed call skips its group; the next run labels it again. Exit code 0 unless --strict.
+Retry: a failed judge call gets one more try after --retry-wait seconds (default 45, 0 = no retry), with the key
+read again. Why (2026-12-18): the nightly step ran at wake-up before the network was ready; 5 groups failed
+(HTTPError) and 0 of 42 jobs got a label. A run 40 minutes later labelled all 42.
 
 Usage:
-  python3 scripts/job_outcome_labels.py [--limit N] [--group N] [--max-age-days D] [--dry-run] [--strict]
+  python3 scripts/job_outcome_labels.py [--limit N] [--group N] [--max-age-days D] [--retry-wait S] [--dry-run] [--strict]
   python3 scripts/job_outcome_labels.py --eval DIR     # DIR holds batch_*.jsonl and consensus.json; writes nothing
   python3 scripts/job_outcome_labels.py --report       # counts from job_outcomes.jsonl
 """
@@ -40,6 +43,8 @@ JUDGE = os.environ.get("APEX_OUTCOME_JUDGE", "it-entra-claude-haiku-5-5")
 THINK = os.environ.get("APEX_OUTCOME_THINK", "0") == "1"  # adaptive thinking of the judge: no gain measured (0.89 vs 0.90), default off
 LABELER = f"{JUDGE}/guide-v1{'/think' if THINK else ''}"
 BRIEF_MAX, REPORT_MAX = 2500, 3000
+RETRY_WAIT = 45.0  # seconds before the second try of a failed judge call (--retry-wait, 0 = no retry)
+SLEEP = time.sleep  # tests replace it: no test sleeps
 ENUMS = {
     "task_type": {"explore", "debug", "generate", "refactor", "review", "ops", "write_text"},
     "difficulty": {"1", "2", "3"},
@@ -191,6 +196,27 @@ def ask(base: str, key: str, items: list[dict], timeout: int = 180) -> tuple[lis
     return list(rows.values()), (usage if isinstance(usage, dict) else {})
 
 
+def why(e: BaseException) -> str:
+    """The error class, and the HTTP status code of an HTTPError. Never the text: it can hold a URL or a key."""
+    code = getattr(e, "code", None) if isinstance(e, urllib.error.HTTPError) else None
+    return f"{type(e).__name__} {code}" if isinstance(code, int) else type(e).__name__
+
+
+def ask_retry(base: str, key: str, items: list[dict], wait: float, label: str) -> tuple[list[dict], dict, str, str]:
+    """``ask`` with one more try after ``wait`` seconds (0 = no retry). The second try reads the key again
+    (``proxy``), because the key command can fail or give an old key at wake-up. Returns (rows, usage, base, key):
+    the caller keeps the new base and key for the next groups. Raises the error of the last try."""
+    try:
+        return (*ask(base, key, items), base, key)
+    except Exception as e:  # noqa: BLE001
+        if not wait or wait <= 0:
+            raise
+        print(f"  {label}: call failed ({why(e)}); retry in {wait:g} s", file=sys.stderr)
+    SLEEP(wait)
+    base, key = proxy()
+    return (*ask(base, key, items), base, key)
+
+
 def labelled_ids() -> set[str]:
     done = set()
     try:
@@ -258,13 +284,15 @@ def run(a) -> int:
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     n_ok = n_fail = 0
     tok = collections.Counter()
+    wait = getattr(a, "retry_wait", RETRY_WAIT)
     for k in range(0, len(todo), a.group):
         part = todo[k:k + a.group]
+        label = f"group {k // a.group + 1}"
         try:
-            rows, usage = ask(base, key, [i for i, _ in part])
+            rows, usage, base, key = ask_retry(base, key, [i for i, _ in part], wait, label)
         except Exception as e:  # noqa: BLE001 - one bad group (network, bad reply) never stops the others
             n_fail += len(part)
-            print(f"  group {k // a.group + 1}: call failed ({type(e).__name__}); skipped", file=sys.stderr)
+            print(f"  {label}: call failed ({why(e)}); skipped", file=sys.stderr)
             continue
         for u in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"):
             v = usage.get(u, 0)
@@ -369,6 +397,8 @@ def main() -> int:
     ap.add_argument("--max-age-days", type=float, default=30)
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--strict", action="store_true", help="exit 1 when a job got no label")
+    ap.add_argument("--retry-wait", type=float, default=RETRY_WAIT,
+                    help="seconds before the one retry of a failed judge call (0 = no retry)")
     ap.add_argument("--eval", metavar="DIR")
     ap.add_argument("--report", action="store_true")
     a = ap.parse_args()

@@ -250,3 +250,54 @@ def _isolated_state(tmp_path):
         yield
     finally:
         _restore(prev)
+
+
+# ---- live Ollama guard --------------------------------------------------------------------
+# Why (2026-12-18): two tests sent POSTs to the live Ollama on :11434 and passed only because it
+# answered 404 for a model that was not installed; with the model installed they ran real
+# inference. Each connect() of this test process to port 11434 (any host) is refused and recorded,
+# and the test fails at teardown. Fail-open product code swallows the refusal, so the record
+# (not the exception) is what fails the test. Subprocesses are not covered.
+import socket as _socket  # noqa: E402
+
+OLLAMA_PORT = 11434
+_OLLAMA_HITS: list[str] = []
+_real_connect, _real_connect_ex = _socket.socket.connect, _socket.socket.connect_ex
+
+
+def _ollama_addr(address) -> bool:
+    return isinstance(address, tuple) and len(address) >= 2 and address[1] == OLLAMA_PORT
+
+
+def _guarded_connect(self, address):
+    if _ollama_addr(address):
+        _OLLAMA_HITS.append(f"{address[0]}:{address[1]}")
+        raise ConnectionRefusedError(f"tests must not connect to the live Ollama ({address[0]}:{OLLAMA_PORT})")
+    return _real_connect(self, address)
+
+
+def _guarded_connect_ex(self, address):
+    if _ollama_addr(address):
+        _OLLAMA_HITS.append(f"{address[0]}:{address[1]}")
+        return 111  # ECONNREFUSED
+    return _real_connect_ex(self, address)
+
+
+_socket.socket.connect = _guarded_connect
+_socket.socket.connect_ex = _guarded_connect_ex
+
+
+def _check_ollama_hits(hits: list[str]) -> None:
+    """Fail the current test when it tried to connect to the Ollama port; clear the record."""
+    if hits:
+        got = sorted(set(hits))
+        hits.clear()
+        pytest.fail(f"test opened a connection to the live Ollama port {OLLAMA_PORT}: {got}. "
+                    "Give it a fake model call or a URL that no server uses.", pytrace=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_live_ollama():
+    _OLLAMA_HITS.clear()
+    yield
+    _check_ollama_hits(_OLLAMA_HITS)
