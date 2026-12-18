@@ -495,6 +495,32 @@ To continue the work, run the `resume:` command.
 
 Each git call has a time limit of 1.5 s. A git failure leaves the field empty. It does not stop the job.
 
+### Job record: unit record
+
+`apex-router job-record units [--since DAYS] [--min-n N] [--all] [--json]` reads `labels/job_record.jsonl`.
+A unit is (agent, model, thinking). A cell is a unit with one `task_type`. The report gives one row for each cell.
+The report holds tokens and numbers only. It changes no model, no level and no routing.
+
+| Column | Value |
+|---|---|
+| `succ`, `part`, `fail` | shares of the labelled jobs |
+| `ci95` | Wilson 95 % interval of the success share |
+| `plan` | share of the labelled jobs that are not a success and end `capped`, `cost_kill`, `idle` or `wall` |
+| `unit` | share of the labelled jobs that end `ok` with outcome `partial` or `fail` |
+| `infra` | share of the labelled jobs that are not a success and end `auth`, `upstream`, `rate_limit` or `cancelled` |
+| `$med`, `$/succ`, `turns` | median cost, cost of the labelled jobs for each success, median turns |
+| `git n`, `kept` | jobs with commits, share kept in the main branch |
+| `rank` | `best`, `worst`, `same` or `-` |
+
+A cell with fewer labelled jobs than `--min-n` (default 30) is thin. The table hides thin cells; `--all` shows them last.
+`rank` compares a cell with the cells of the same agent and `task_type` that are not thin.
+`best` means that its interval is fully above the interval of each other cell. `worst` means fully below.
+A thin cell or a cell with no other cell gets `-`. The JSON also gives `cause_other` (end `failed` or open).
+
+1. Run `apex-router job-record build`.
+2. Run `apex-router job-record units`.
+3. Use only a `best` or `worst` rank as evidence. `same` means that the data shows no difference.
+
 ## 4. Test
 
 ```bash

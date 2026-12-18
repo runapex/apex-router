@@ -235,3 +235,80 @@ def test_token_form(jr, v, keep):
 ])
 def test_id_form(jr, v, keep):
     assert jr._token(v, jr.ID_RE) == (v if keep else None)
+
+
+# --- unit record (report only) ---
+
+def _cell(agent, model, task, ok, bad, end="ok", thinking="high", **extra):
+    rows = [{"id": f"{model}{task}s{i}", "agent": agent, "model": model, "thinking": thinking, "task_type": task, "outcome": "success",
+             "end": "ok", "cost_usd": 1.0, "turns": 10, "ts": 5e12, **extra} for i in range(ok)]
+    rows += [{"id": f"{model}{task}f{i}", "agent": agent, "model": model, "thinking": thinking, "task_type": task, "outcome": "fail",
+              "end": end, "cost_usd": 1.0, "turns": 20, "ts": 5e12, **extra} for i in range(bad)]
+    return rows
+
+
+def test_wilson_interval(jr):
+    assert jr.wilson(0, 0) is None
+    lo, hi = jr.wilson(15, 30)
+    assert round(lo, 3) == 0.332 and round(hi, 3) == 0.668
+    lo, hi = jr.wilson(0, 10)
+    assert lo == 0.0 and round(hi, 3) == 0.278
+    lo, hi = jr.wilson(10, 10)
+    assert round(lo, 3) == 0.722 and hi == 1.0
+
+
+@pytest.mark.parametrize("end,want", [
+    ("capped", "plan"), ("cost_kill", "plan"), ("idle", "plan"), ("wall", "plan"), ("ok", "unit"),
+    ("auth", "infra"), ("upstream", "infra"), ("rate_limit", "infra"), ("cancelled", "infra"), ("failed", "other"), (None, "other"),
+])
+def test_cause_class(jr, end, want):
+    assert jr.cause_class({"outcome": "fail", "end": end}) == want
+    assert jr.cause_class({"outcome": "partial", "end": end}) == want
+    assert jr.cause_class({"outcome": "success", "end": end}) is None
+    assert jr.cause_class({"end": end}) is None
+
+
+def test_units_shares_thin_and_rank(jr):
+    rows = _cell("worker", "m-a", "debug", 36, 4, git="kept")                      # 0.90, high
+    rows += _cell("worker", "m-b", "debug", 8, 32, end="capped")                   # 0.20, low
+    rows += _cell("worker", "m-c", "debug", 20, 20, end="auth")                    # 0.50, between
+    rows += _cell("worker", "m-d", "debug", 5, 5)                                  # thin
+    rows += _cell("worker", "m-a", "ops", 20, 20) + _cell("worker", "m-b", "ops", 22, 18)   # overlap: same, same
+    rows += _cell("scout", "m-a", "debug", 30, 10)                                 # alone
+    rows += [{"id": "u1", "agent": "worker", "model": "m-a", "thinking": "high", "ts": 5e12}]   # no label: task_type "-"
+    rep = jr.units(rows=rows)
+    c = {(x["agent"], x["model"], x["task_type"]): x for x in rep["cells"]}
+    a = c[("worker", "m-a", "debug")]
+    assert (a["n"], a["labelled"], a["success"], a["fail"], a["cause_unit"], a["cause_plan"], a["git_n"], a["git_kept"]) == (40, 40, 0.9, 0.1, 0.1, 0.0, 40, 1.0)
+    assert a["ci"] == [round(x, 3) for x in jr.wilson(36, 40)] and a["cost_per_success"] == 1.11 and a["turns_median"] == 10
+    assert c[("worker", "m-b", "debug")]["cause_plan"] == 0.8 and c[("worker", "m-c", "debug")]["cause_infra"] == 0.5
+    assert (a["rank"], c[("worker", "m-b", "debug")]["rank"], c[("worker", "m-c", "debug")]["rank"]) == ("best", "worst", "same")
+    assert c[("worker", "m-d", "debug")]["thin"] and c[("worker", "m-d", "debug")]["rank"] == "-"
+    assert c[("worker", "m-a", "ops")]["rank"] == c[("worker", "m-b", "ops")]["rank"] == "same"
+    assert c[("scout", "m-a", "debug")]["rank"] == "-"
+    u = c[("worker", "m-a", "-")]
+    assert (u["n"], u["labelled"], u["success"], u["ci"], u["thin"]) == (1, 0, None, None, True)
+    assert [x["thin"] for x in rep["cells"]] == sorted(x["thin"] for x in rep["cells"])     # thin cells last
+    # min_n changes thin and rank: with 50, all worker debug cells are thin
+    rep50 = jr.units(min_n=50, rows=rows)
+    assert all(x["rank"] == "-" for x in rep50["cells"])
+    assert len(jr.units(since_days=1, now=5e9 + 10, rows=rows + [{"id": "old", "agent": "worker", "ts": 1}])["cells"]) == len(rep["cells"])
+    txt = jr.format_units(rep)
+    assert "m-d" not in txt and "thin cells hidden" in txt and "best" in txt and "worst" in txt
+    assert "m-d" in jr.format_units(rep, show_all=True)
+
+
+def test_units_cli_holds_no_text(jr, capsys):
+    _job(jr, "j1")
+    jr.LABELS.mkdir(parents=True, exist_ok=True)
+    jr.OUTCOMES.write_text(json.dumps({"job": "j1", "outcome": "fail", "task_type": "debug"}) + "\n")
+    jr.build()
+    assert jr.main(["units"]) == 0
+    out = capsys.readouterr().out
+    assert "unit record: 1 jobs" in out and "1 thin cells hidden" in out and "SECRET" not in out
+    assert jr.main(["units", "--all", "--min-n", "1"]) == 0
+    out = capsys.readouterr().out
+    assert "m-opus" in out and "debug" in out and "hidden" not in out
+    assert jr.main(["units", "--json", "--since", "100000"]) == 0
+    rep = json.loads(capsys.readouterr().out)
+    assert rep["min_n"] == 30 and rep["cells"][0]["cause_unit"] == 1.0 and "SECRET" not in json.dumps(rep)
