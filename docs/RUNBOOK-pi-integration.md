@@ -522,6 +522,36 @@ A thin cell or a cell with no other cell gets `-`. The JSON also gives `cause_ot
 3. Use only a `best` or `worst` rank as evidence. `same` means that the cell is not above each other cell and not below each other cell. It does not prove that the cells are equal.
 4. Each share is rounded to 3 decimal places, so the shares of a cell can add up to 0.998 to 1.002.
 
+### Job record: route bandit
+
+`apex-router route-bandit [--since DAYS] [--min-n N] [--margin M] [--floor F] [--json]` reads `labels/job_record.jsonl`.
+It proposes values for `route_arms` with Thompson sampling. It writes no file and changes no route.
+The output holds tokens and numbers only.
+
+| Point | Arms, cheapest first | Field |
+|---|---|---|
+| `scout` | `scout-haiku`, `scout-sonnet`, `scout-inherit` | `scout_haiku`, `scout_sonnet` (share of sonnet / (1 - share of haiku)) |
+| `worker_test` | `worker-sonnet-test`; eligible worker rows with `worker-opus`, `worker-inherit` or `inherit` | `worker_sonnet_test` |
+| `heavy` | `worker-opus` or `reviewer-opus`; `worker-inherit` or `reviewer-inherit` | `heavy_opus` |
+| `think` | `think-medium`; `think-keep` | `worker_think_medium` |
+
+| Value | Default | Meaning |
+|---|---|---|
+| reward | - | `success` = 1, `partial` and `fail` = 0. A row with no label counts in `n` only. |
+| posterior | - | Beta(1 + successes, 1 + labelled - successes) |
+| `--margin` | 0.05 | A draw picks the cheapest arm with a value of at least (largest value - margin). |
+| `--floor` | 0.1 | share = floor + (1 - k * floor) * raw share. k is the number of arms. |
+| `--min-n` | 10 | An arm with fewer labelled rows makes the point `thin`. |
+| draws, seed | 20000, fixed | The same input gives the same output. |
+
+The state of a point is `thin`, `same_judge` or `ok`. `same_judge` means that a labelled row has the model of the judge (`labeler` before the first `/`). A labelled row with no valid model or `labeler` also gives `same_judge`. A valid `labeler` has 1 to 4 token parts with `/` between them.
+For `thin` and `same_judge`, `proposed` is the current value. Why: the nightly judge is the model of the `scout-haiku` arm.
+
+1. Run `apex-router job-record build`.
+2. Run `apex-router route-bandit`.
+3. Apply a `proposed` value only when the state of its point is `ok`.
+4. Set the value by hand in `~/.apex-router/models.json` (`route_arms`).
+
 ## 4. Test
 
 ```bash
