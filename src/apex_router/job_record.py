@@ -333,7 +333,7 @@ def report(by: str = "route_arm", since_days: float | None = None, now: float | 
     now = time.time() if now is None else now
     rows = _read_jsonl(OUT) if rows is None else rows
     if since_days is not None:
-        rows = [r for r in rows if (r.get("ts") or 0) / 1000 >= now - since_days * 86400]
+        rows = [r for r in rows if _ts_ms(r) / 1000 >= now - since_days * 86400]
     groups: dict[tuple, list[dict]] = {}
     for r in rows:
         groups.setdefault((str(r.get("agent")), str(r.get(by) if r.get(by) is not None else "-")), []).append(r)
@@ -384,7 +384,8 @@ def cause_class(row: dict) -> str | None:
     """plan, unit, infra or other for a labelled job that is not a success; None for a success or no label."""
     if row.get("outcome") not in ("partial", "fail"):
         return None
-    return CAUSE_CLASSES.get(row.get("end"), "other")
+    end = row.get("end")
+    return CAUSE_CLASSES.get(end, "other") if isinstance(end, str) else "other"
 
 
 def wilson(k: int, n: int, z: float = 1.96) -> tuple[float, float] | None:
@@ -402,56 +403,76 @@ def _rank(cells: list[dict]) -> None:
     groups: dict[tuple, list[dict]] = {}
     for c in cells:
         c["rank"] = "-"
-        if not c["thin"] and c["ci"] is not None:
+        if not c["thin"] and c["_ci"] is not None:
             groups.setdefault((c["agent"], c["task_type"]), []).append(c)
     for cs in groups.values():
         if len(cs) < 2:
             continue
         for c in cs:
             others = [o for o in cs if o is not c]
-            if all(c["ci"][0] > o["ci"][1] for o in others):
+            if all(c["_ci"][0] > o["_ci"][1] for o in others):      # the unrounded interval (xval a9nc)
                 c["rank"] = "best"
-            elif all(c["ci"][1] < o["ci"][0] for o in others):
+            elif all(c["_ci"][1] < o["_ci"][0] for o in others):
                 c["rank"] = "worst"
             else:
                 c["rank"] = "same"
+
+
+def _key(v, pattern: re.Pattern = TOKEN_RE) -> str:
+    """A group key of the unit record: the value when it is a token string (xval a9nc: a hand-made row must not
+    put text in the report), else "-"."""
+    t = _token(v, pattern) if isinstance(v, str) else None
+    return t if t else "-"
+
+
+def _ts_ms(row: dict) -> float:
+    """The time of a row in ms; 0 for a missing or bad value (the row is then older than each --since limit)."""
+    v = row.get("ts")
+    return float(v) if _is_num(v) else 0.0
+
+
+def _is_num(v) -> bool:
+    """True for a finite number that is not a bool."""
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and abs(v) != float("inf")
 
 
 def units(since_days: float | None = None, min_n: int = MIN_N, now: float | None = None, rows: list[dict] | None = None) -> dict:
     """One entry for each cell (agent, model, thinking, task_type). Numbers and tokens only."""
     now = time.time() if now is None else now
     rows = _read_jsonl(OUT) if rows is None else rows
+    rows = [r for r in rows if isinstance(r, dict)]
     if since_days is not None:
-        rows = [r for r in rows if (r.get("ts") or 0) / 1000 >= now - since_days * 86400]
-    s = lambda v: "-" if v is None or v == "" else str(v)   # noqa: E731
+        rows = [r for r in rows if _ts_ms(r) / 1000 >= now - since_days * 86400]
     groups: dict[tuple, list[dict]] = {}
     for r in rows:
-        groups.setdefault((s(r.get("agent")), s(r.get("model")), s(r.get("thinking")), s(r.get("task_type"))), []).append(r)
+        groups.setdefault((_key(r.get("agent")), _key(r.get("model"), ID_RE), _key(r.get("thinking")), _key(r.get("task_type"))), []).append(r)
     share = lambda k, n: round(k / n, 3) if n else None   # noqa: E731
     cells = []
     for (agent, model, thinking, task_type), rs in groups.items():
         lab = [r for r in rs if r.get("outcome") in OUTCOME_VALUES]
         git = [r for r in rs if r.get("git") in GIT_CLASSES and r.get("git") != "no_commit"]
-        cost = [r["cost_usd"] for r in rs if isinstance(r.get("cost_usd"), (int, float))]
+        cost = [r["cost_usd"] for r in rs if _is_num(r.get("cost_usd"))]
         ok = sum(1 for r in lab if r["outcome"] == "success")
-        lab_cost = sum(r["cost_usd"] for r in lab if isinstance(r.get("cost_usd"), (int, float)))
+        lab_cost = sum(r["cost_usd"] for r in lab if _is_num(r.get("cost_usd")))
         causes = [cause_class(r) for r in lab]
         ci = wilson(ok, len(lab))
         cells.append({
             "agent": agent, "model": model, "thinking": thinking, "task_type": task_type,
             "n": len(rs), "labelled": len(lab), "success": share(ok, len(lab)),
-            "ci": [round(ci[0], 3), round(ci[1], 3)] if ci else None,
+            "ci": [round(ci[0], 3), round(ci[1], 3)] if ci else None, "_ci": ci,
             "partial": share(sum(1 for r in lab if r["outcome"] == "partial"), len(lab)),
             "fail": share(sum(1 for r in lab if r["outcome"] == "fail"), len(lab)),
             **{f"cause_{c}": share(causes.count(c), len(lab)) for c in ("plan", "unit", "infra", "other")},
             "cost_median": round(_median(cost), 3) if cost else None,
             "cost_per_success": round(lab_cost / ok, 2) if ok else None,
-            "turns_median": _median([r["turns"] for r in rs if isinstance(r.get("turns"), (int, float))]),
+            "turns_median": _median([r["turns"] for r in rs if _is_num(r.get("turns"))]),
             "git_n": len(git),
             "git_kept": share(sum(1 for r in git if r["git"] == "kept"), len(git)),
             "thin": len(lab) < min_n,
         })
     _rank(cells)
+    for c in cells:
+        del c["_ci"]
     cells.sort(key=lambda c: (c["thin"], c["agent"], c["task_type"], -c["labelled"], c["model"], c["thinking"]))
     return {"since_days": since_days, "min_n": min_n, "jobs": len(rows), "cells": cells}
 

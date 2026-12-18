@@ -519,7 +519,8 @@ A thin cell or a cell with no other cell gets `-`. The JSON also gives `cause_ot
 
 1. Run `apex-router job-record build`.
 2. Run `apex-router job-record units`.
-3. Use only a `best` or `worst` rank as evidence. `same` means that the data shows no difference.
+3. Use only a `best` or `worst` rank as evidence. `same` means that the cell is not above each other cell and not below each other cell. It does not prove that the cells are equal.
+4. Each share is rounded to 3 decimal places, so the shares of a cell can add up to 0.998 to 1.002.
 
 ## 4. Test
 

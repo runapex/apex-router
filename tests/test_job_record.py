@@ -312,3 +312,34 @@ def test_units_cli_holds_no_text(jr, capsys):
     assert jr.main(["units", "--json", "--since", "100000"]) == 0
     rep = json.loads(capsys.readouterr().out)
     assert rep["min_n"] == 30 and rep["cells"][0]["cause_unit"] == 1.0 and "SECRET" not in json.dumps(rep)
+
+
+def test_units_bad_rows_give_no_text_and_no_throw(jr, capsys):
+    """xval a9nc: a hand-made row must not put text in the report or stop it."""
+    rows = [_cell("worker", "m-1", "generate", 1, 0)[0] | {"model": ["PRIVATE BRIEF"], "ts": "broken"},
+            _cell("worker", "m-1", "generate", 0, 1)[0] | {"end": ["ok"], "task_type": "fix the parser now", "cost_usd": "12"},
+            _cell("worker", "m-1", "generate", 1, 0)[0] | {"agent": {"x": 1}, "thinking": 5, "ts": None},
+            "not a row"]
+    rep = jr.units(since_days=30, now=2_000_000_000.0, rows=rows)
+    assert [c["n"] for c in rep["cells"]] == [1]               # a bad ts is older than the limit; the row with a good ts stays
+    rep = jr.units(rows=rows)
+    text = json.dumps(rep) + jr.format_units(rep, show_all=True)
+    assert "PRIVATE" not in text and "parser" not in text and "not a row" not in text
+    keys = {(c["agent"], c["model"], c["thinking"], c["task_type"]) for c in rep["cells"]}
+    assert keys == {("worker", "-", "high", "generate"), ("worker", "m-1", "high", "-"), ("-", "m-1", "-", "generate")}
+    bad_end = next(c for c in rep["cells"] if c["task_type"] == "-")
+    assert bad_end["cause_other"] == 1.0 and bad_end["cost_median"] is None
+    odd = [{"agent": "worker", "model": "m", "thinking": "high", "task_type": "ops", "outcome": "fail", "git": {"a": 1}, "end": None,
+            "cost_usd": c, "turns": t, "ts": [1]} for c, t in ((True, "9"), (float("nan"), None), (float("inf"), True))]
+    cell = jr.units(rows=odd)["cells"][0]
+    assert (cell["n"], cell["cost_median"], cell["turns_median"], cell["git_n"]) == (3, None, None, 0)
+
+
+def test_units_rank_uses_the_unrounded_interval(jr):
+    """xval a9nc: 2/34 and 11/34 have separate intervals (0.1909 < 0.1913) that are equal after rounding."""
+    rows = _cell("worker", "m-low", "generate", 2, 32) + _cell("worker", "m-high", "generate", 11, 23)
+    cells = {c["model"]: c for c in jr.units(rows=rows)["cells"]}
+    assert cells["m-low"]["ci"][1] == cells["m-high"]["ci"][0] == 0.191
+    assert (cells["m-low"]["rank"], cells["m-high"]["rank"]) == ("worst", "best")
+    assert "_ci" not in cells["m-low"]
+
