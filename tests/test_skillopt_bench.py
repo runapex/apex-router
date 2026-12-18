@@ -274,11 +274,20 @@ def test_nightly_is_idempotent_per_window(tmp_path):
     assert len(rows) == 8
 
 
-def test_nightly_no_local_model_degrades_gracefully(tmp_path):
+def test_nightly_no_local_model_degrades_gracefully(tmp_path, monkeypatch):
     sk, tf = _write_corpus(tmp_path)
-    # no model_call/model_id and no local tier in test env → must return a skip line, not raise
+    # no model_call/model_id → the default local-tier call is used. Fake it as "no server": the
+    # real chat_messages sent 12 POSTs to the live Ollama (:11434) and passed only on its 404.
+    from apex_router.ornith import ornith_client
+    calls = []
+
+    def no_server(messages, **kw):
+        calls.append(kw.get("model"))
+        raise ornith_client.OrnithNotListening("no local model in tests")
+    monkeypatch.setattr(ornith_client, "chat_messages", no_server)
     out = sb.run_nightly(skills_dir=sk, task_files=[tf], window_id="d1", state_dir=tmp_path / "s")
     assert "### skill-quality bench" in out  # a section is always emitted (fail-open)
+    assert calls  # the default model call was used (and failed), not a real server
 
 
 def test_load_tasks_reuses_codegen_format(tmp_path):
