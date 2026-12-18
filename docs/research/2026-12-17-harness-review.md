@@ -534,7 +534,43 @@ Second bench on Ollama 0.40.23 (results in `results_0.40.23/`):
 
 Open after the delete of the 27 B model (these defaults still name `qwen3.8:27b-mlx`):
 
-- `src/apex_router/explore/backends.py`: `DEFAULT_OLLAMA_MODEL`. `apex-router explore` now needs `--model ornith-1.5:9b`.
+- Done (7.9): `apex-router explore` and `scripts/explore_pilot.py` now use the active local tier as the default model.
 - `~/Library/LaunchAgents/com.apex.ollama-keepwarm.plist`: `APEX_KEEPWARM_MODEL`. The job is disabled.
 - Outside this repo: `~/dev/ml/sec/vuln_triage/autoloop/qwen_driver.py` (default of `QWEN_MODEL`; last used in
   September) and `~/dev/ml/ornith/codeqa/__init__.py` (it also points to the retired port 8789).
+
+### 7.9 Pilot: the local tier with haiku-5-5 as a pair for codeqa (owner question, 2026-12-17)
+
+Question: can the cheapest cloud model correct the citation risk of the local tier (7.8)?
+
+Method: the 9 codeqa questions, the same prompt, the same retrieved excerpts and the same citation check, answered by
+`it-entra-claude-haiku-5-5` through the local proxy, 2 runs for each setting. A "clean answer" has 1 citation or
+more and no hallucinated citation. Driver and results: `~/dev/ml/rsi/local_model_bench/pair_pilot.py`,
+`results_pair/`. The cost is a price-table estimate.
+
+| Model | Citations in each answer | Hallucinated citations | Clean answers | Median time (s) |
+|---|---|---|---|---|
+| `qwen3.8:27b-mlx` (1 run) | 4.7 | 4 of 42 (10 %) | 5 of 9 | 114 |
+| `ornith-1.5:9b` | 5.4 | 16 of 98 (16 %) | 8 of 18 | 45 |
+| haiku-5-5, thinking off | 6.1 | 22 of 109 (20 %) | 8 of 18 | 8 |
+| haiku-5-5, thinking on, 4,000 tokens | 6.3 | 20 of 113 (18 %) | 9 of 18 | 11 |
+| haiku-5-5, thinking on, 1,200 tokens (each answer cut) | 3.8 | 4 of 69 (6 %) | 13 of 18 | 9 |
+
+Findings:
+
+1. A complete haiku-5-5 answer has the same hallucinated share as `ornith-1.5:9b` (18 to 20 % against 16 %). The
+   cloud model does not correct the citation risk.
+2. The pair "local answer first, haiku-5-5 when the local answer is not clean" gives 18 clean answers of 36 (50 %),
+   against 44 % for the local model alone. The second call is necessary for 56 % of the questions.
+3. The question decides more than the model. One question was not clean for each model in each run, and the same
+   questions fail again in run 2. The cause is probably in the retrieval or the digest: a model cites a file that the
+   digest names but that the excerpts do not contain. This also makes the citation risk of 7.8 weaker as a model finding.
+4. The 6 % of the cut answers is an artifact: a short answer has fewer citations. Do not read it as quality.
+5. haiku-5-5 is 4 times faster than the local model (11 s against 45 s) and costs about $0.0035 for one question.
+   It refuses the `temperature` field, and with thinking on the default limit of 1,200 tokens cuts each answer.
+
+Decision: no quality cascade for codeqa. A pair is useful only for availability (Ollama down, time limit, cut
+answer) or for speed, and it sends code excerpts through the proxy to the cloud model. The better next step for
+citation quality is the retrieval: look at the 3 questions that are never clean.
+Limits: 9 questions, 2 runs; "clean" checks only that a citation is real, not that the answer is correct.
+
