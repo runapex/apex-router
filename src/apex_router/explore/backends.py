@@ -29,13 +29,6 @@ def default_ollama_model() -> str:
     return local_tier.resolve().api_model
 
 
-def __getattr__(name: str):
-    # compat for scripts/explore_pilot.py: the old constant, now resolved at each access
-    if name == "DEFAULT_OLLAMA_MODEL":
-        return default_ollama_model()
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
 class ReplyTruncated(RuntimeError):
     """The model stopped at the token limit. The call counts and gives no candidate."""
 

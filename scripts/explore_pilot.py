@@ -21,7 +21,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from apex_router.explore.backends import DEFAULT_OLLAMA_MODEL, make_backend  # noqa: E402
+from apex_router.explore.backends import make_backend  # noqa: E402
 from apex_router.explore.run import Task, report_markdown, run_task  # noqa: E402
 
 ARMS = ("explore", "baseline")
@@ -33,7 +33,7 @@ def main(argv=None) -> int:
     ap.add_argument("--tasks", default="", help="comma list of task dir names (default: all)")
     ap.add_argument("--budget", type=int, default=12, help="model-call budget B per arm (default 12)")
     ap.add_argument("--backend", choices=("ollama", "cmd"), default="ollama")
-    ap.add_argument("--model", default=DEFAULT_OLLAMA_MODEL)
+    ap.add_argument("--model", default=None, help="ollama model (default: the active local tier)")
     ap.add_argument("--cmd", dest="shell_cmd", default=None)
     ap.add_argument("--temperature", type=float, default=0.8)
     ap.add_argument("--num-predict", type=int, default=6144)

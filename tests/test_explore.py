@@ -481,7 +481,7 @@ def test_ollama_default_model_follows_active_local_tier(monkeypatch):
     monkeypatch.setenv("ORNITH_API_MODEL", "other-test-model:2b")   # resolved at call time, not at import
     assert backends.make_backend("ollama").model == "other-test-model:2b"
     assert backends.make_backend("ollama", model="explicit:3b").model == "explicit:3b"
-    assert backends.DEFAULT_OLLAMA_MODEL == "other-test-model:2b"   # lazy compat name for explore_pilot.py
+    assert not hasattr(backends, "DEFAULT_OLLAMA_MODEL")   # no machine-specific model constant in the repo
 
 
 def _cli_model(monkeypatch, tmp_path, extra):
