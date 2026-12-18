@@ -58,13 +58,13 @@ MIN_CLASS = 5        # a class with fewer items than this is not a class of the 
 FOLDS = 5
 C_REG = 10.0         # regularisation, as in the bench (sklearn C=10); balanced class weights
 NEAR_DUP = 0.98
-KEEP_ALIVE = "24h"
+KEEP_ALIVE = "24h"   # Ollama keeps the embedding model loaded for 24 h (the default unloads it after 5 minutes)
 # TF-IDF fallback (used by the reader when the embedding call gives no result). Single tokens only, no brief text.
 TOKEN_RUN = re.compile(r"[a-z0-9_]+")   # a maximal run; a run of 2 to 24 characters is a token
 TOKEN_MIN, TOKEN_MAX = 2, 24
 HEX_RUN = re.compile(r"[0-9a-f]{8,}")  # a token of 8 or more hexadecimal characters (hash, id) is dropped
 MIN_DF = 3                              # a token must be in 3 or more briefs
-MAX_TOKENS = 4000     # Ollama keeps the embedding model loaded for 24 h (the default unloads it after 5 minutes)
+MAX_TOKENS = 4000                       # the tokens with the highest document frequency
 
 
 # ---------------------------------------------------------------- text and embeddings

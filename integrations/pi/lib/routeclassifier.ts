@@ -10,7 +10,7 @@
  * agree"): xclass 0.89, test oracle 0.94, task type 0.77; 46 ms for one brief with a warm model.
  *
  * TF-IDF fallback: the optional key "tfidf" of the model file holds single tokens, idf and one logistic head for each
- * target (xclass 0.86, test oracle 0.91; less than 1 ms; no network). predictBrief uses it only when the embedding
+ * target (grouped CV: xclass 0.88, test oracle 0.93, task type 0.70; less than 1 ms; no network). predictBrief uses it only when the embedding
  * path gives no result (Ollama off, time limit, bad reply). The result field pred_source tells "embed" or "tfidf".
  *
  * Privacy: the brief goes only to a loopback URL. Any other URL gives no call. Time limit: 400 ms at most; the first
