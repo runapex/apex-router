@@ -70,10 +70,15 @@ export const ATTN_FULL = /decisions? for you|^#+ .*(decision|blocker|open)/im;
 export const CREDENTIAL = /passwor[dt]|passwd|secret|api[_ -]?key|private key|bearer |token\s*[=:]|onwards/i;
 
 /** Code markup that the fact gate does not read: a fence mark (``` or ~~~, at each place in the text), a <code> or
- *  <pre> tag, or a backtick that is not part of a code span on one line (`...`). The filter does not touch such a
- *  text, and it refuses such a reply. So each code span of a reply is a span that the gate compares exactly. */
+ *  <pre> tag, a backslash before a backtick, two backticks in a row, or a backtick that is not part of a code span
+ *  on one line (`...`). The filter does not touch such a text, and it refuses such a reply.
+ *  The gate is a backstop against a careless rewrite, not a proof: it reads Markdown with regular expressions, and
+ *  five review rounds each found a text that pi's Markdown parser reads in another way. */
 export const CODE_FENCE = /```|~~~|<\/?(?:code|pre)\b/i;
 export function hasCodeMarkup(text: string): boolean {
+	// A backslash before a backtick and two backticks in a row pair in Markdown in another way than the span regex
+	// reads them (xval idr9): `a``b` is one span in Markdown, and \`a`b`a` shows b as code.
+	if (/\\`|``/.test(text)) return true;
 	return CODE_FENCE.test(text) || text.replace(/`[^`\n]+`/g, "").includes("`");
 }
 export function needsAttention(text: string): boolean {

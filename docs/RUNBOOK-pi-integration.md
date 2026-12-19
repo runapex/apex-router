@@ -421,7 +421,11 @@ Use `invented` only if a dropped detail is acceptable: the session model also se
 
 A code span of the rewrite must be equal to a code span of the original. There is no fallback to the plain text: a rewrite that puts backticks on a plain word keeps the original.
 The filter has no parser for code blocks. A report with code markup is not eligible, and a reply with code markup keeps the original (`reply-code-markup`).
-Code markup is: a fence mark (three backticks or `~~~`) at any place, a `<code>` or `<pre>` tag, or a backtick that is not part of a code span on one line.
+Code markup is: a fence mark (three backticks or `~~~`) at any place, a `<code>` or `<pre>` tag, a backslash before a backtick, two backticks in a row, or a backtick that is not part of a code span on one line.
+
+NOTE: The gate is a backstop against a careless rewrite. It is not a proof that a rewrite adds no fact. The gate reads Markdown with regular expressions, and pi shows it with a Markdown parser.
+Five review rounds each found a text that the two read differently. The last independent verdict was NO-GO (2026-12-19); the owner accepted the merge of the corrected state with no further round.
+Use `/filter original` when a rewrite shows a command or a value that you did not expect.
 
 The gate does not find these changes:
 
