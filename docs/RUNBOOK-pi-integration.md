@@ -418,7 +418,8 @@ The gate rules are a port of the pilot `factcheck.py`, plus a drop check for ids
 
 Use `invented` only if a dropped detail is acceptable: the session model also sees the rewrite, not the original.
 
-A new code span must be an original code span, or a whole token of the original text outside its code spans. A part of an original code span is not a copy.
+A code span of the rewrite must be equal to a code span of the original, or to a line of a fenced code block of the original. The same rule applies to each line of a fenced code block of the rewrite.
+There is no fallback to the plain text: a rewrite that puts backticks on a plain word keeps the original. On the pilot reports this strict rule changed no result.
 
 The gate does not find these changes:
 

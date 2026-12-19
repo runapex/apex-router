@@ -136,7 +136,19 @@ export function normId(x: string): string {
 	return x.replace(/[.,;:!?]+$/, "");
 }
 
-export type Tokens = { code: Set<string>; nums: Set<string>; ids: Set<string> };
+export type Tokens = { code: Set<string>; nums: Set<string>; ids: Set<string>; fenced: Set<string> };
+/** The lines inside fenced code blocks (``` or ~~~), trimmed, with no empty line. An open fence runs to the end. */
+export function fencedLines(text: string): Set<string> {
+	const out = new Set<string>();
+	let fence: string | undefined;
+	for (const line of text.split("\n")) {
+		const m = /^\s*(`{3,}|~{3,})/.exec(line);
+		if (m && fence === undefined) fence = m[1]![0]!;
+		else if (m && m[1]![0] === fence) fence = undefined;
+		else if (fence !== undefined && line.trim()) out.add(line.trim());
+	}
+	return out;
+}
 
 export function factTokens(text: string): Tokens {
 	const code = new Set([...text.matchAll(CODE)].map(m => m[1]!.trim()));
@@ -144,7 +156,7 @@ export function factTokens(text: string): Tokens {
 	body = body.replace(/^\s*\|?[\s:|-]+\|?\s*$/gm, ""); // table rules
 	const nums = new Set([...body.matchAll(NUM)].map(m => normNum(m[0])).filter(Boolean));
 	const ids = new Set([...body.matchAll(IDS)].map(m => normId(m[0])).filter(x => /[\p{L}\p{N}]/u.test(x))); // a bare "/" is not an id
-	return { code, nums, ids };
+	return { code, nums, ids, fenced: fencedLines(text) };
 }
 
 export type FactDiff = {
@@ -192,11 +204,12 @@ export function factDiff(original: string, rewrite: string): FactDiff {
 	// Only the Markdown marks ` and * are removed. Each character of a token stays as it is (xval wee6: with "_"
 	// removed, `deploy_prod` and deployprod were the same token).
 	const plainO = original.replace(/[`*]/g, ""), plainW = rewrite.replace(/[`*]/g, "");
-	// A new code span must be a whole token of the original text OUTSIDE its code spans: a part of an original
-	// code span (`deploy-prod` for `make deploy-prod`) is a cut command, not a copy.
-	const outsideO = original.replace(CODE, " ").replace(/[`*]/g, "");
 	return {
-		invCode: minus(w.code, o.code).filter(c => !occursWhole(outsideO, c)),
+		// A code span of the rewrite must BE a code span of the original (exact, after trim). No fallback to the plain
+		// text: three review rounds each found a way through a tolerant rule here (a part of a span, "_" removal,
+		// text joined across a removed span). The cost: a rewrite that puts backticks on a plain word is kept out.
+		// The same rule for a line of a fenced code block. A span can become a fenced line and a fenced line a span.
+		invCode: [...minus(w.code, o.code).filter(c => !o.fenced.has(c)), ...minus(w.fenced, o.fenced).filter(l => !o.code.has(l))],
 		invNum: minus(w.nums, o.nums).filter(n => !numOccursWhole(original, n)),
 		invIds: minus(w.ids, o.ids).filter(i => !occursWhole(plainO, i)),
 		dropCode: minus(o.code, w.code).filter(c => !occursWhole(plainW, c)),
