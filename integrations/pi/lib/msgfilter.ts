@@ -143,7 +143,7 @@ export function factTokens(text: string): Tokens {
 	let body = text.replace(/^\s*\d+[.)]\s/gm, ""); // list markers are not facts
 	body = body.replace(/^\s*\|?[\s:|-]+\|?\s*$/gm, ""); // table rules
 	const nums = new Set([...body.matchAll(NUM)].map(m => normNum(m[0])).filter(Boolean));
-	const ids = new Set([...body.matchAll(IDS)].map(m => normId(m[0])).filter(Boolean));
+	const ids = new Set([...body.matchAll(IDS)].map(m => normId(m[0])).filter(x => /[\p{L}\p{N}]/u.test(x))); // a bare "/" is not an id
 	return { code, nums, ids };
 }
 
@@ -154,21 +154,53 @@ export type FactDiff = {
 
 const minus = (a: Set<string>, b: Set<string>) => [...a].filter(x => !b.has(x));
 
-/** The "not in the flat text" checks of factcheck.py, plus the drop check for ids. */
+const TOK_CH = /[\p{L}\p{N}_]/u;
+const JOIN_CH = /[-./~]/;
+/** True when a token can continue at this side: a letter, a digit or "_", or a joiner (- . / ~) with such a
+ *  character behind it. So "make deploy" is not in "make deploy-prod", and "/srv/config" is not in
+ *  "/srv/config-production.json"; a sentence end ("config.") does not count. */
+function continues(near: string | undefined, far: string | undefined): boolean {
+	if (near === undefined) return false;
+	return TOK_CH.test(near) || (JOIN_CH.test(near) && far !== undefined && TOK_CH.test(far));
+}
+/** `needle` occurs in `hay` as a whole token (xval 3cmb: a plain substring test let "DEMO-12" pass for "DEMO-123"). */
+export function occursWhole(hay: string, needle: string): boolean {
+	if (!needle) return false;
+	for (let i = hay.indexOf(needle); i !== -1; i = hay.indexOf(needle, i + 1)) {
+		const k = i + needle.length;
+		if (!continues(hay[i - 1], hay[i - 2]) && !continues(hay[k], hay[k + 1])) return true;
+	}
+	return false;
+}
+const NUM_PARTS = /^([$€]?)(\d+)((?:\.\d+)?)(%|GB|MB|KB|ms|s|min|h|k|x)?$/;
+/** A normalised number token (normNum) occurs in `hay` as a whole number: optional commas in the integer part,
+ *  optional space before the unit, no digit (or digit and "." or ",") before it, no digit after it, no letter
+ *  after the unit. So "0 ms" is not in "40 ms", and "40 s" is not in "40 ms". */
+export function numOccursWhole(hay: string, n: string): boolean {
+	const m = NUM_PARTS.exec(n);
+	if (!m) return false;
+	const [, cur, int, frac, unit] = m;
+	const esc = (x: string) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	const body = `${esc(cur!)}${int!.split("").join(",?")}${esc(frac!)}`;
+	const tail = unit ? `\\s?${esc(unit)}(?![\\p{L}\\p{N}_])` : "(?!\\d)(?![.,]\\d)";
+	return new RegExp(`(?<!\\d)(?<!\\d[.,])${body}${tail}`, "u").test(hay);
+}
+/** A token of one text that the other text does not hold: not as a token of the same class, and not as a whole
+ *  token in the plain text (for example a code span that the other text has with no backticks). */
 export function factDiff(original: string, rewrite: string): FactDiff {
 	const o = factTokens(original), w = factTokens(rewrite);
 	const flatO = original.replace(/[`*_]/g, ""), flatW = rewrite.replace(/[`*_]/g, "");
-	const squashO = original.replace(/[\s,]/g, ""), squashW = rewrite.replace(/[\s,]/g, "");
+	const plainO = original.replace(/[`*]/g, ""), plainW = rewrite.replace(/[`*]/g, "");
+	const inText = (flat: string, plain: string, x: string) => occursWhole(plain, x) || occursWhole(flat, x.replace(/[`*_]/g, ""));
 	return {
-		invCode: minus(w.code, o.code).filter(c => !flatO.includes(c)),
-		invNum: minus(w.nums, o.nums).filter(n => !squashO.includes(n)),
-		invIds: minus(w.ids, o.ids).filter(i => !original.includes(i)),
-		dropCode: minus(o.code, w.code).filter(c => !flatW.includes(c)),
-		dropNum: minus(o.nums, w.nums).filter(n => !squashW.includes(n)),
-		dropIds: minus(o.ids, w.ids).filter(i => !rewrite.includes(i)),
+		invCode: minus(w.code, o.code).filter(c => !inText(flatO, plainO, c)),
+		invNum: minus(w.nums, o.nums).filter(n => !numOccursWhole(original, n)),
+		invIds: minus(w.ids, o.ids).filter(i => !occursWhole(plainO, i)),
+		dropCode: minus(o.code, w.code).filter(c => !inText(flatW, plainW, c)),
+		dropNum: minus(o.nums, w.nums).filter(n => !numOccursWhole(rewrite, n)),
+		dropIds: minus(o.ids, w.ids).filter(i => !occursWhole(plainW, i)),
 	};
 }
-
 export function wordCount(t: string): number {
 	return (t.match(/[\p{L}\p{N}_]+/gu) ?? []).length;
 }

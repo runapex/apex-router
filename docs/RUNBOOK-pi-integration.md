@@ -409,11 +409,11 @@ Fact gate. The filter keeps the original message when one of these is true:
 2. The call fails, the time limit ends, or the reply stop reason is not `stop`.
 3. The reply is empty, has more than 1.3 times the words of the original, or is equal to the original.
 
-The gate rules are a port of the pilot `factcheck.py`, plus a drop check for ids. On the 30 pilot reports, 24 haiku rewrites passed the gate.
+The gate rules are a port of the pilot `factcheck.py`, plus a drop check for ids. A token counts as present only as a whole token: `DEMO-12` is not in `DEMO-123`, and `0 ms` is not in `40 ms`.
 
 | `APEX_MSG_FILTER_GATE` | Rule | Pilot (30 haiku rewrites) |
 |---|---|---|
-| `strict` (default) | No invented and no dropped fact token. | 24 passed |
+| `strict` (default) | No invented and no dropped fact token. | 23 passed |
 | `invented` | No invented fact token. The rewrite can drop a token, for example from the story of the work. | 30 passed |
 
 Use `invented` only if a dropped detail is acceptable: the session model also sees the rewrite, not the original.

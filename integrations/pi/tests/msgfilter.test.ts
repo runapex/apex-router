@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
-	DEFAULT_MODEL, eligibility, factGate, factTokens, FilterError, filterEnabled, GUIDE, MAX_TOKENS, modelSpec,
-	needsAttention, parseFilterCmd, replaceText, runFilter, stripReportTags, userMessage,
+	DEFAULT_MODEL, eligibility, factDiff, factGate, factTokens, FilterError, filterEnabled, GUIDE, MAX_TOKENS, modelSpec,
+	needsAttention, numOccursWhole, occursWhole, parseFilterCmd, replaceText, runFilter, stripReportTags, userMessage,
 	type Deps, type MessageLike, type Reply, type Request,
 } from "../lib/msgfilter.ts";
 
@@ -195,6 +195,32 @@ test("msgfilter: gate mode 'invented' permits a dropped token, never an invented
 	}
 	assert.equal(factGate("See `a.sh`. It took 5 s.", "It took 5 s.", "invented"), undefined);
 	assert.equal(factGate("See `a.sh`. It took 5 s.", "It took 5 s."), "dropped-code");
+});
+
+test("msgfilter: a part of a token of the original is an invented token (xval 3cmb), in each gate mode", async () => {
+	const base = `${FILL}\nThe cache step took 40 ms. Run \`make deploy-prod\` with /srv/config-production.json. Ticket DEMO-123 tracks it.\n\nDecisions for you:\n1. Do you want the merge?`;
+	const good = `Decisions for you:\n1. Do you want the merge?\n\nThe cache step took 40 ms. Run \`make deploy-prod\` with /srv/config-production.json. Ticket DEMO-123 tracks it.\n${FILL}`;
+	for (const env of [{}, { APEX_MSG_FILTER_GATE: "invented" }]) {
+		assert.equal((await runFilter(msg(base), deps({ env }, reply(good)))).outcome, "replaced");
+		for (const [add, want] of [[" It took 0 ms.", "invented-num"], [" It took 40 s.", "invented-num"], [" Run \`make deploy\`.", "invented-code"],
+			[" See /srv/config for it.", "invented-id"], [" See DEMO-12 too.", "invented-num"]] as const) { // "12" is also a number token: the number rule comes first
+			const r = await runFilter(msg(base), deps({ env }, reply(good + add)));
+			assert.equal(r.outcome, "kept", add);
+			if (r.outcome === "kept") assert.equal(r.reason, want, add);
+		}
+	}
+	assert.deepEqual(factDiff(base, good + " See DEMO-12 too.").invIds, ["DEMO-12"]);
+	// whole-token rules
+	assert.equal(numOccursWhole("It took 40 ms.", "40ms"), true);
+	assert.equal(numOccursWhole("It took 40 ms.", "0ms"), false);
+	assert.equal(numOccursWhole("12.5 s", "12"), false);
+	assert.equal(numOccursWhole("1,261 jobs", "1261"), true);
+	assert.equal(numOccursWhole("v12 to v16", "12"), true);
+	assert.equal(occursWhole("Run make deploy.", "make deploy"), true); // a sentence end is not a part of the token
+	assert.equal(occursWhole("run make deploy-prod now", "make deploy"), false);
+	assert.equal(occursWhole("in src/a/job_record.py", "job_record.py"), false); // a cut path is another token
+	assert.equal(occursWhole("x", ""), false);
+	assert.deepEqual([...factTokens("a / b and ./ and /tmp/x.").ids], ["/tmp/x"]); // a bare "/" is not an id
 });
 
 test("msgfilter: fact token rules (port of factcheck.py)", () => {
