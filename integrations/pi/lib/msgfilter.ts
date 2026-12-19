@@ -10,8 +10,8 @@
  */
 
 export const DEFAULT_MODEL = "foundry/it-entra-claude-haiku-5-5";
-export const MAX_TOKENS = 6000;
-export const TIMEOUT_MS = 20_000;
+export const MAX_TOKENS = 8000; // the reply text plus the thinking of the model (measured: thinking is 40 to 80 % of the output tokens)
+export const TIMEOUT_MS = 30_000; // measured: 9 to 12 s for a report of 2,500 characters (about 240 output tokens/s)
 export const MIN_CHARS = 1200;
 export const MAX_CHARS = 12000;
 export const MAX_WORD_RATIO = 1.3;
@@ -173,16 +173,23 @@ export function wordCount(t: string): number {
 	return (t.match(/[\p{L}\p{N}_]+/gu) ?? []).length;
 }
 
+/** "strict" (default): no invented and no dropped fact token. "invented": only the invented-token rules (the gate
+ *  of the pilot); the rewrite can then drop a token, for example from the story of the work. */
+export type GateMode = "strict" | "invented";
+export function gateMode(env: Env): GateMode {
+	return env.APEX_MSG_FILTER_GATE === "invented" ? "invented" : "strict";
+}
 export type GateReason =
 	| "invented-code" | "invented-num" | "invented-id"
 	| "dropped-code" | "dropped-num" | "dropped-id";
 
 /** First failed fact rule, or undefined when the rewrite keeps all facts and adds none. */
-export function factGate(original: string, rewrite: string): GateReason | undefined {
+export function factGate(original: string, rewrite: string, mode: GateMode = "strict"): GateReason | undefined {
 	const d = factDiff(original, rewrite);
 	if (d.invCode.length) return "invented-code";
 	if (d.invNum.length) return "invented-num";
 	if (d.invIds.length) return "invented-id";
+	if (mode === "invented") return undefined;
 	if (d.dropCode.length) return "dropped-code";
 	if (d.dropNum.length) return "dropped-num";
 	if (d.dropIds.length) return "dropped-id";
@@ -207,7 +214,7 @@ export function replaceText<M extends MessageLike>(m: M, text: string): M {
 
 // ---- run -------------------------------------------------------------------------------------------------------
 
-export type Usage = { input?: number; output?: number };
+export type Usage = { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; reasoning?: number };
 export type Reply = { content?: unknown; stopReason?: string; usage?: Usage; errorMessage?: string };
 export type Request = { systemPrompt: string; user: string; maxTokens: number; signal: AbortSignal };
 
@@ -227,6 +234,7 @@ export type KeptReason =
 export type Row = {
 	ts: number; outcome: "replaced" | "kept"; reason: KeptReason | "ok"; model: string | null;
 	chars_in: number; chars_out: number; ms: number; input: number | null; output: number | null;
+	cache_read: number | null; cache_write: number | null; reasoning: number | null; gate: GateMode;
 };
 
 export type Result =
@@ -250,6 +258,7 @@ export async function runFilter(message: MessageLike, deps: Deps): Promise<Resul
 	let t0 = 0;
 	let chars_in = 0;
 	const spec = modelSpec(deps.env ?? {});
+	const mode = gateMode(deps.env ?? {});
 	const row = (outcome: Row["outcome"], reason: Row["reason"], chars_out: number, usage?: Usage): Row => {
 		let t1 = t0;
 		try {
@@ -257,7 +266,7 @@ export async function runFilter(message: MessageLike, deps: Deps): Promise<Resul
 		} catch {
 			/* no clock: ms 0 */
 		}
-		return { ts: t1, outcome, reason, model: spec?.spec ?? null, chars_in, chars_out, ms: Math.max(0, t1 - t0), input: num(usage?.input), output: num(usage?.output) };
+		return { ts: t1, outcome, reason, model: spec?.spec ?? null, chars_in, chars_out, ms: Math.max(0, t1 - t0), input: num(usage?.input), output: num(usage?.output), cache_read: num(usage?.cacheRead), cache_write: num(usage?.cacheWrite), reasoning: num(usage?.reasoning), gate: mode };
 	};
 	const kept = (reason: KeptReason, chars_out = 0, usage?: Usage): Result => ({ outcome: "kept", reason, row: row("kept", reason, chars_out, usage) });
 	try {
@@ -299,7 +308,7 @@ export async function runFilter(message: MessageLike, deps: Deps): Promise<Resul
 		const text = stripReportTags(raw);
 		if (!text.trim()) return kept("empty", 0, usage);
 		if (wordCount(text) > MAX_WORD_RATIO * wordCount(original)) return kept("reply-too-long", text.length, usage);
-		const gate = factGate(original, text);
+		const gate = factGate(original, text, mode);
 		if (gate) return kept(gate, text.length, usage);
 		if (text.trim() === original.trim()) return kept("unchanged", text.length, usage);
 		return { outcome: "replaced", reason: "ok", row: row("replaced", "ok", text.length, usage), message: replaceText(message, text), original };

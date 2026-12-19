@@ -6,7 +6,10 @@
  * Switch: off by default. On: APEX_MSG_FILTER=1, or the marker file ~/.apex-router/pi-filter.on and
  *   APEX_MSG_FILTER is not "0". /filter on|off makes or deletes the marker file.
  * Model: APEX_MSG_FILTER_MODEL "provider/id" (default foundry/it-entra-claude-haiku-5-5); no temperature,
- *   no thinking option, maxTokens 6000, time limit 20 s.
+ *   no thinking option (measured: haiku-5-5 thinks with each option value, also "off"), maxTokens 8000,
+ *   time limit 30 s. The footer status shows "apex-filter: rewrite" while the call runs.
+ * Gate: APEX_MSG_FILTER_GATE "strict" (default: no invented and no dropped fact token) or "invented" (only the
+ *   invented-token rules; the rewrite can then drop a token).
  * Original: stored with pi.appendEntry("apex-filter", { original }) before the replacement; /filter original
  *   shows the last one of the session.
  * Telemetry: ~/.apex-router/pi-filter/YYYY-MM-DD-<pid>.jsonl, one row for each eligible message (outcome, reason
@@ -18,11 +21,12 @@ import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import { appendLog, pruneLogs } from "./lib/hangguard.ts";
-import { ENTRY_TYPE, FILTER_HELP, FilterError, filterEnabled, modelSpec, parseFilterCmd, runFilter, type Reply, type Request } from "./lib/msgfilter.ts";
+import { ENTRY_TYPE, FILTER_HELP, FilterError, filterEnabled, gateMode, modelSpec, parseFilterCmd, runFilter, type Reply, type Request } from "./lib/msgfilter.ts";
 
 const APEX_DIR = join(homedir(), ".apex-router");
 const MARKER = join(APEX_DIR, "pi-filter.on");
 const LOG_DIR = join(APEX_DIR, "pi-filter");
+const STATUS_KEY = "apex-filter";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyModel = any;
@@ -61,13 +65,29 @@ export default function (pi: ExtensionAPI) {
 					messages: [{ role: "user", content: [{ type: "text", text: req.user }], timestamp: Date.now() }],
 				} as AnyModel, { maxTokens: req.maxTokens, signal: req.signal } as AnyModel)) as unknown as Reply;
 			};
-			const res = await runFilter(message, {
-				enabled: filterEnabled(process.env, markerExists()),
-				hasUI: ctx.hasUI,
-				env: process.env,
-				now: Date.now,
-				complete,
-			});
+			const status = (text: string | undefined) => {
+				try {
+					if (ctx.hasUI) ctx.ui.setStatus(STATUS_KEY, text);
+				} catch {
+					/* the status line is optional */
+				}
+			};
+			let res;
+			try {
+				res = await runFilter(message, {
+					enabled: filterEnabled(process.env, markerExists()),
+					hasUI: ctx.hasUI,
+					env: process.env,
+					now: Date.now,
+					// the status shows only while the model call runs: the user sees why the turn does not end
+					complete: async req => {
+						status("apex-filter: rewrite of the report (the text can change)");
+						return complete(req);
+					},
+				});
+			} finally {
+				status(undefined);
+			}
 			if (res.outcome === "skip") return;
 			appendLog(LOG_DIR, res.row, Date.now());
 			if (res.outcome !== "replaced") return;
@@ -125,7 +145,7 @@ export default function (pi: ExtensionAPI) {
 			const env = process.env.APEX_MSG_FILTER;
 			const why = env === "1" || env === "0" ? `APEX_MSG_FILTER=${env}` : markerExists() ? "marker file" : "default";
 			const spec = modelSpec(process.env);
-			ctx.ui.notify(`apex-filter: ${on ? "on" : "off"} (${why}); model ${spec?.spec ?? "not valid (use provider/id)"}`, on || cmd !== "on" ? "info" : "warning");
+			ctx.ui.notify(`apex-filter: ${on ? "on" : "off"} (${why}); model ${spec?.spec ?? "not valid (use provider/id)"}; gate ${gateMode(process.env)}`, on || cmd !== "on" ? "info" : "warning");
 		},
 	});
 }

@@ -385,6 +385,7 @@ Switch:
 | `~/.apex-router/pi-filter.on` exists | On, if `APEX_MSG_FILTER` is not `0`. |
 | `APEX_MSG_FILTER=0` | Off. The marker file has no effect. |
 | `APEX_MSG_FILTER_MODEL` | Filter model as `provider/id`. Default `foundry/it-entra-claude-haiku-5-5`. |
+| `APEX_MSG_FILTER_GATE` | `strict` (default) or `invented`. See "Fact gate" below. |
 
 Commands: `/filter on` makes the marker file. `/filter off` deletes it. `/filter status` shows the state and the model.
 `/filter original` shows the last original report of the session.
@@ -397,7 +398,10 @@ The filter sends a message to the model only when all of these are true:
 4. The text needs attention: a decision, a question, a blocker or an open item (regex of the pilot).
 5. The text has no credential word (`password`, `secret`, `api key`, `token=` and others). Such a text never goes to the model.
 
-Limits: maxTokens 6000, time limit 20 s, no temperature, no thinking option.
+Limits: maxTokens 8000, time limit 30 s, no temperature, no thinking option.
+Measured: `it-entra-claude-haiku-5-5` thinks with each option value, also `off`. The thinking is 40 to 80 % of the output tokens.
+Measured: the call takes 9 to 12 s for a report of 2,500 characters. pi shows the original first. After the call, pi shows the rewrite in its place.
+The footer status shows `apex-filter: rewrite of the report` while the call runs.
 
 Fact gate. The filter keeps the original message when one of these is true:
 
@@ -407,12 +411,19 @@ Fact gate. The filter keeps the original message when one of these is true:
 
 The gate rules are a port of the pilot `factcheck.py`, plus a drop check for ids. On the 30 pilot reports, 24 haiku rewrites passed the gate.
 
+| `APEX_MSG_FILTER_GATE` | Rule | Pilot (30 haiku rewrites) |
+|---|---|---|
+| `strict` (default) | No invented and no dropped fact token. | 24 passed |
+| `invented` | No invented fact token. The rewrite can drop a token, for example from the story of the work. | 30 passed |
+
+Use `invented` only if a dropped detail is acceptable: the session model also sees the rewrite, not the original.
+
 A replacement keeps the thinking blocks in their order and changes only the text. Before the replacement, the filter stores the original in a session entry (`apex-filter`).
 The UI shows one line that names `/filter original`.
 
 NOTE: The rewrite is also the text that the session model sees in the next turns.
 
-Log: `~/.apex-router/pi-filter/YYYY-MM-DD-<pid>.jsonl`, one row for each eligible message (outcome, reason code, sizes, ms, tokens; no text; 14 days).
+Log: `~/.apex-router/pi-filter/YYYY-MM-DD-<pid>.jsonl`, one row for each eligible message (outcome, reason code, gate, sizes, ms, tokens; no text; 14 days).
 Reason codes: `ok`, `invented-code`, `invented-num`, `invented-id`, `dropped-code`, `dropped-num`, `dropped-id`, `call-error`, `no-model`, `timeout`, `reply-stop`, `empty`, `reply-too-long`, `unchanged`, `internal`.
 
 Add the extension:

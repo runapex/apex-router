@@ -125,7 +125,13 @@ test("msgfilter: a good rewrite replaces the text; row has no text", async () =>
 	if (r.outcome !== "replaced") return;
 	assert.equal(r.original, REPORT);
 	assert.deepEqual(r.message.content, [{ type: "text", text: REWRITE }]);
-	assert.deepEqual(Object.keys(r.row).sort(), ["chars_in", "chars_out", "input", "model", "ms", "outcome", "output", "reason", "ts"]);
+	assert.deepEqual(Object.keys(r.row).sort(), ["cache_read", "cache_write", "chars_in", "chars_out", "gate", "input", "model", "ms", "outcome", "output", "reason", "reasoning", "ts"]);
+	assert.equal(r.row.gate, "strict");
+	assert.equal(r.row.cache_write, null);
+	assert.equal(r.row.cache_read, null); // the fake reply has no cacheRead and no reasoning count
+	assert.equal(r.row.reasoning, null);
+	const r2 = await runFilter(msg(REPORT), deps({}, reply(REWRITE, { usage: { input: 4, output: 2905, cacheRead: 1100, reasoning: 2300 } })));
+	assert.deepEqual([r2.outcome === "replaced" && r2.row.cache_read, r2.outcome === "replaced" && r2.row.reasoning], [1100, 2300]);
 	assert.equal(r.row.reason, "ok");
 	assert.equal(r.row.chars_in, REPORT.length);
 	assert.equal(r.row.chars_out, REWRITE.length);
@@ -171,6 +177,24 @@ test("msgfilter: gate reasons (invented and dropped fact tokens)", async () => {
 	assert.equal((await kept(reply(REWRITE.replace("`make check`, ", "")))).reason, "dropped-code");
 	assert.equal((await kept(reply(REWRITE.replace(" The cache step took 40 ms.", "")))).reason, "dropped-num");
 	assert.equal((await kept(reply(REWRITE.replace(", ./src/demo/app.py", "")))).reason, "dropped-id");
+});
+
+test("msgfilter: gate mode 'invented' permits a dropped token, never an invented token", async () => {
+	const env = { APEX_MSG_FILTER_GATE: "invented" };
+	for (const drop of ["`make check`, ", " The cache step took 40 ms.", ", ./src/demo/app.py"]) {
+		const r = await runFilter(msg(REPORT), deps({ env }, reply(REWRITE.replace(drop, ""))));
+		assert.equal(r.outcome, "replaced", drop);
+		if (r.outcome === "replaced") assert.equal(r.row.gate, "invented");
+	}
+	assert.equal((await kept(reply(REWRITE + " Run `make deploy`."), { env })).reason, "invented-code");
+	assert.equal((await kept(reply(REWRITE + " It took 7 s."), { env })).reason, "invented-num");
+	assert.equal((await kept(reply(REWRITE + " See ./src/demo/other.py too."), { env })).reason, "invented-id");
+	// each other value is the strict gate
+	for (const v of ["", "strict", "INVENTED", "off", "0"]) {
+		assert.equal((await kept(reply(REWRITE.replace("`make check`, ", "")), { env: { APEX_MSG_FILTER_GATE: v } })).reason, "dropped-code", v);
+	}
+	assert.equal(factGate("See `a.sh`. It took 5 s.", "It took 5 s.", "invented"), undefined);
+	assert.equal(factGate("See `a.sh`. It took 5 s.", "It took 5 s."), "dropped-code");
 });
 
 test("msgfilter: fact token rules (port of factcheck.py)", () => {
