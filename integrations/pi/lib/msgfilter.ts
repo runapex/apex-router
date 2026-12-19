@@ -69,6 +69,13 @@ export const ATTN_FULL = /decisions? for you|^#+ .*(decision|blocker|open)/im;
 /** Credential rule of the pilot (keep equal). Such a text never goes to the filter model. */
 export const CREDENTIAL = /passwor[dt]|passwd|secret|api[_ -]?key|private key|bearer |token\s*[=:]|onwards/i;
 
+/** Code markup that the fact gate does not read: a fence mark (``` or ~~~, at each place in the text), a <code> or
+ *  <pre> tag, or a backtick that is not part of a code span on one line (`...`). The filter does not touch such a
+ *  text, and it refuses such a reply. So each code span of a reply is a span that the gate compares exactly. */
+export const CODE_FENCE = /```|~~~|<\/?(?:code|pre)\b/i;
+export function hasCodeMarkup(text: string): boolean {
+	return CODE_FENCE.test(text) || text.replace(/`[^`\n]+`/g, "").includes("`");
+}
 export function needsAttention(text: string): boolean {
 	return ATTN_TAIL.test(text.slice(-500)) || ATTN_FULL.test(text);
 }
@@ -92,7 +99,7 @@ export function messageText(m: MessageLike): string {
 
 export type SkipReason =
 	| "off" | "not-assistant" | "not-stop" | "tool-call" | "no-ui" | "sub-agent"
-	| "too-short" | "too-long" | "no-attention" | "credential";
+	| "too-short" | "too-long" | "no-attention" | "credential" | "code-markup";
 
 export type Eligibility = { ok: true; text: string } | { ok: false; reason: SkipReason };
 
@@ -107,6 +114,7 @@ export function eligibility(m: MessageLike, opts: { hasUI: boolean; env: Env }):
 	if (text.length > MAX_CHARS) return { ok: false, reason: "too-long" };
 	if (hasCredentialWord(text)) return { ok: false, reason: "credential" };
 	if (!needsAttention(text)) return { ok: false, reason: "no-attention" };
+	if (hasCodeMarkup(text)) return { ok: false, reason: "code-markup" };
 	return { ok: true, text };
 }
 
@@ -136,27 +144,14 @@ export function normId(x: string): string {
 	return x.replace(/[.,;:!?]+$/, "");
 }
 
-export type Tokens = { code: Set<string>; nums: Set<string>; ids: Set<string>; fenced: Set<string> };
-/** The lines inside fenced code blocks (``` or ~~~), trimmed, with no empty line. An open fence runs to the end. */
-export function fencedLines(text: string): Set<string> {
-	const out = new Set<string>();
-	let fence: string | undefined;
-	for (const line of text.split("\n")) {
-		const m = /^\s*(`{3,}|~{3,})/.exec(line);
-		if (m && fence === undefined) fence = m[1]![0]!;
-		else if (m && m[1]![0] === fence) fence = undefined;
-		else if (fence !== undefined && line.trim()) out.add(line.trim());
-	}
-	return out;
-}
-
+export type Tokens = { code: Set<string>; nums: Set<string>; ids: Set<string> };
 export function factTokens(text: string): Tokens {
 	const code = new Set([...text.matchAll(CODE)].map(m => m[1]!.trim()));
 	let body = text.replace(/^\s*\d+[.)]\s/gm, ""); // list markers are not facts
 	body = body.replace(/^\s*\|?[\s:|-]+\|?\s*$/gm, ""); // table rules
 	const nums = new Set([...body.matchAll(NUM)].map(m => normNum(m[0])).filter(Boolean));
 	const ids = new Set([...body.matchAll(IDS)].map(m => normId(m[0])).filter(x => /[\p{L}\p{N}]/u.test(x))); // a bare "/" is not an id
-	return { code, nums, ids, fenced: fencedLines(text) };
+	return { code, nums, ids };
 }
 
 export type FactDiff = {
@@ -208,8 +203,9 @@ export function factDiff(original: string, rewrite: string): FactDiff {
 		// A code span of the rewrite must BE a code span of the original (exact, after trim). No fallback to the plain
 		// text: three review rounds each found a way through a tolerant rule here (a part of a span, "_" removal,
 		// text joined across a removed span). The cost: a rewrite that puts backticks on a plain word is kept out.
-		// The same rule for a line of a fenced code block. A span can become a fenced line and a fenced line a span.
-		invCode: [...minus(w.code, o.code).filter(c => !o.fenced.has(c)), ...minus(w.fenced, o.fenced).filter(l => !o.code.has(l))],
+		// Code blocks need no rule here: a text with a fence mark is not eligible, and a reply with one is refused
+		// (hasCodeMarkup). Round 4 found four ways through a hand-made fence parser, so there is none.
+		invCode: minus(w.code, o.code),
 		invNum: minus(w.nums, o.nums).filter(n => !numOccursWhole(original, n)),
 		invIds: minus(w.ids, o.ids).filter(i => !occursWhole(plainO, i)),
 		dropCode: minus(o.code, w.code).filter(c => !occursWhole(plainW, c)),
@@ -277,7 +273,7 @@ export type Deps = {
 };
 
 export type KeptReason =
-	| GateReason | "call-error" | "no-model" | "timeout" | "reply-stop" | "empty" | "reply-too-long" | "unchanged" | "internal";
+	| GateReason | "call-error" | "no-model" | "timeout" | "reply-stop" | "empty" | "reply-too-long" | "reply-code-markup" | "unchanged" | "internal";
 
 export type Row = {
 	ts: number; outcome: "replaced" | "kept"; reason: KeptReason | "ok"; model: string | null;
@@ -356,6 +352,7 @@ export async function runFilter(message: MessageLike, deps: Deps): Promise<Resul
 		const text = stripReportTags(raw);
 		if (!text.trim()) return kept("empty", 0, usage);
 		if (wordCount(text) > MAX_WORD_RATIO * wordCount(original)) return kept("reply-too-long", text.length, usage);
+		if (hasCodeMarkup(text)) return kept("reply-code-markup", text.length, usage);
 		const gate = factGate(original, text, mode);
 		if (gate) return kept(gate, text.length, usage);
 		if (text.trim() === original.trim()) return kept("unchanged", text.length, usage);

@@ -397,6 +397,7 @@ The filter sends a message to the model only when all of these are true:
 3. The text has 1,200 to 12,000 characters.
 4. The text needs attention: a decision, a question, a blocker or an open item (regex of the pilot).
 5. The text has no credential word (`password`, `secret`, `api key`, `token=` and others). Such a text never goes to the model.
+6. The text has no code markup (see "Fact gate" below). In the pilot, 3 of 30 reports had code markup.
 
 Limits: maxTokens 8000, time limit 30 s, no temperature, no thinking option.
 Measured: `it-entra-claude-haiku-5-5` thinks with each option value, also `off`. The thinking is 40 to 80 % of the output tokens.
@@ -413,17 +414,18 @@ The gate rules are a port of the pilot `factcheck.py`, plus a drop check for ids
 
 | `APEX_MSG_FILTER_GATE` | Rule | Pilot (30 haiku rewrites) |
 |---|---|---|
-| `strict` (default) | No invented and no dropped fact token. | 23 passed |
-| `invented` | No invented fact token. The rewrite can drop a token, for example from the story of the work. | 29 passed |
+| `strict` (default) | No invented and no dropped fact token. | 21 of the 27 eligible passed |
+| `invented` | No invented fact token. The rewrite can drop a token, for example from the story of the work. | 26 of the 27 eligible passed |
 
 Use `invented` only if a dropped detail is acceptable: the session model also sees the rewrite, not the original.
 
-A code span of the rewrite must be equal to a code span of the original, or to a line of a fenced code block of the original. The same rule applies to each line of a fenced code block of the rewrite.
-There is no fallback to the plain text: a rewrite that puts backticks on a plain word keeps the original. On the pilot reports this strict rule changed no result.
+A code span of the rewrite must be equal to a code span of the original. There is no fallback to the plain text: a rewrite that puts backticks on a plain word keeps the original.
+The filter has no parser for code blocks. A report with code markup is not eligible, and a reply with code markup keeps the original (`reply-code-markup`).
+Code markup is: a fence mark (three backticks or `~~~`) at any place, a `<code>` or `<pre>` tag, or a backtick that is not part of a code span on one line.
 
 The gate does not find these changes:
 
-1. A changed word or name that is not a code span, a number, an id or a path.
+1. A changed word or name that is not a code span, a number, an id or a path. This includes a command in plain text and a line that Markdown shows as an indented block.
 2. A number with a letter directly before it (`v40`, `p90`), and a changed minus sign.
 3. Two facts of the original that change places.
 
@@ -433,7 +435,7 @@ The UI shows one line that names `/filter original`.
 NOTE: The rewrite is also the text that the session model sees in the next turns.
 
 Log: `~/.apex-router/pi-filter/YYYY-MM-DD-<pid>.jsonl`, one row for each eligible message (outcome, reason code, gate, sizes, ms, tokens; no text; 14 days).
-Reason codes: `ok`, `invented-code`, `invented-num`, `invented-id`, `dropped-code`, `dropped-num`, `dropped-id`, `call-error`, `no-model`, `timeout`, `reply-stop`, `empty`, `reply-too-long`, `unchanged`, `internal`.
+Reason codes: `ok`, `invented-code`, `invented-num`, `invented-id`, `dropped-code`, `dropped-num`, `dropped-id`, `call-error`, `no-model`, `timeout`, `reply-stop`, `empty`, `reply-too-long`, `reply-code-markup`, `unchanged`, `internal`.
 
 Add the extension:
 

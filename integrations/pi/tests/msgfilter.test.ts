@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
-	DEFAULT_MODEL, eligibility, factDiff, factGate, fencedLines, factTokens, FilterError, filterEnabled, GUIDE, MAX_TOKENS, modelSpec,
+	DEFAULT_MODEL, eligibility, factDiff, factGate, hasCodeMarkup, factTokens, FilterError, filterEnabled, GUIDE, MAX_TOKENS, modelSpec,
 	needsAttention, numOccursWhole, occursWhole, parseFilterCmd, replaceText, runFilter, stripReportTags, userMessage,
 	type Deps, type MessageLike, type Reply, type Request,
 } from "../lib/msgfilter.ts";
@@ -222,19 +222,10 @@ test("msgfilter: a part of a token of the original is an invented token (xval 3c
 		assert.equal(factGate("Command: make `--dry-run` deploy.", "Command: make `--dry-run` deploy. Run `make deploy`.", mode), "invented-code");
 		assert.equal(factGate("Run `make deploy-prod` now.", "Now run `make deploy-prod`.", mode), undefined);
 		assert.equal(factGate("Run **`deploy_prod`** now.", "Now run `deploy_prod`.", mode), undefined);
-		// fenced code blocks: a line must be an original fenced line or an original code span
-		const fo = "Run this:\n```bash\nmake check\nmake deploy-prod\n```\nThen `git push`.";
-		assert.equal(factGate(fo, "Then `git push`. Run this:\n```\nmake deploy-prod\nmake check\n```", mode), undefined);
-		assert.equal(factGate(fo, fo + "\n```\nmake deploy\n```", mode), "invented-code");
-		assert.equal(factGate(fo, fo + "\n~~~\nrm -rf build\n~~~", mode), "invented-code");
-		assert.equal(factGate(fo, fo + "\n```\nrm -rf build", mode), "invented-code"); // an open fence runs to the end
-		assert.equal(factGate(fo, fo.replace("Then `git push`.", "Then:\n```\ngit push\n```"), mode), undefined); // a span as a fenced line
-		assert.equal(factGate(fo, fo + " Run `make check` first.", mode), undefined); // a fenced line as a span
 	}
 	assert.equal(factGate("Run `deploy_prod`.", "Run deployprod."), "dropped-code");
 	assert.equal(factGate("Run `deploy_prod`.", "Run deployprod.", "invented"), undefined);
 	assert.equal(factGate("Run `deploy_prod`.", "Run deploy_prod."), undefined); // strict: the token is there, with no backticks
-	assert.deepEqual([...fencedLines("a\n```\n x \n\n```\nb\n~~~\ny\n```\nz\n~~~\nc")], ["x", "y", "```", "z"]);
 	// whole-token rules
 	assert.equal(numOccursWhole("It took 40 ms.", "40ms"), true);
 	assert.equal(numOccursWhole("It took 40 ms.", "0ms"), false);
@@ -246,6 +237,28 @@ test("msgfilter: a part of a token of the original is an invented token (xval 3c
 	assert.equal(occursWhole("in src/a/job_record.py", "job_record.py"), false); // a cut path is another token
 	assert.equal(occursWhole("x", ""), false);
 	assert.deepEqual([...factTokens("a / b and ./ and /tmp/x.").ids], ["/tmp/x"]); // a bare "/" is not an id
+});
+
+test("msgfilter: code blocks and odd backticks: the text is not eligible, and such a reply is refused (xval qhyp)", async () => {
+	const yes = ["a\n```bash\nmake x\n```", "a\n````\nx\n````", "> ```bash\n> rm -rf build\n> ```", "```make check``` then", "a\n~~~sh\nx\n~~~", "    ```\n    x\n    ```",
+		"see ``a`b`` here", "a `make\ndeploy` b", "one ` stray", "<code>make x</code>", "<PRE>x</pre>"];
+	for (const t of yes) assert.equal(hasCodeMarkup(t), true, t);
+	for (const t of ["Run `make check` and `git push`.", "no code here", "a ~~strike~~ b", "`a` `b`\n`c`"]) assert.equal(hasCodeMarkup(t), false, t);
+	// eligibility: no model call for such a report
+	for (const add of ["\n```\nmake check\n```\n", "\n> ~~~\n> x\n> ~~~\n", " ``odd`` "]) {
+		const d = deps();
+		const r = await runFilter(msg(REPORT.replace("Result:", `${add}Result:`)), d);
+		assert.deepEqual([r.outcome, r.outcome === "skip" && r.reason, d.calls.length], ["skip", "code-markup", 0], add);
+	}
+	// the four round-4 replies, and more: each one is refused in each gate mode
+	for (const env of [{}, { APEX_MSG_FILTER_GATE: "invented" }]) {
+		for (const add of ["\n````bash\nmake check\n```\nrm -rf build\n````", "\n> ```bash\n> rm -rf build\n> ```", "\n~~~sh\nmake deploy\n~~~", "\n```\nrm -rf build",
+			" Run ``rm -rf build``.", " Run `rm -rf\nbuild`.", " Run <code>rm -rf build</code>."]) {
+			const r = await runFilter(msg(REPORT), deps({ env }, reply(REWRITE + add)));
+			assert.deepEqual([r.outcome, r.outcome === "kept" && r.reason], ["kept", "reply-code-markup"], add);
+		}
+		assert.equal((await kept(reply(REWRITE + " Run `rm -rf build`."), { env })).reason, "invented-code");
+	}
 });
 
 test("msgfilter: fact token rules (port of factcheck.py)", () => {

@@ -8,6 +8,8 @@
  * Model: APEX_MSG_FILTER_MODEL "provider/id" (default foundry/it-entra-claude-haiku-5-5); no temperature,
  *   no thinking option (measured: haiku-5-5 thinks with each option value, also "off"), maxTokens 8000,
  *   time limit 30 s. The footer status shows "apex-filter: rewrite" while the call runs.
+ * Code markup: a report with a fence mark, a <code>/<pre> tag or an odd backtick is not eligible, and such a reply
+ *   keeps the original. The gate compares only code spans on one line, exactly.
  * Gate: APEX_MSG_FILTER_GATE "strict" (default: no invented and no dropped fact token) or "invented" (only the
  *   invented-token rules; the rewrite can then drop a token).
  * Original: stored with pi.appendEntry("apex-filter", { original }) before the replacement; /filter original
