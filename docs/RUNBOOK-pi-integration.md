@@ -414,9 +414,17 @@ The gate rules are a port of the pilot `factcheck.py`, plus a drop check for ids
 | `APEX_MSG_FILTER_GATE` | Rule | Pilot (30 haiku rewrites) |
 |---|---|---|
 | `strict` (default) | No invented and no dropped fact token. | 23 passed |
-| `invented` | No invented fact token. The rewrite can drop a token, for example from the story of the work. | 30 passed |
+| `invented` | No invented fact token. The rewrite can drop a token, for example from the story of the work. | 29 passed |
 
 Use `invented` only if a dropped detail is acceptable: the session model also sees the rewrite, not the original.
+
+A new code span must be an original code span, or a whole token of the original text outside its code spans. A part of an original code span is not a copy.
+
+The gate does not find these changes:
+
+1. A changed word or name that is not a code span, a number, an id or a path.
+2. A number with a letter directly before it (`v40`, `p90`), and a changed minus sign.
+3. Two facts of the original that change places.
 
 A replacement keeps the thinking blocks in their order and changes only the text. Before the replacement, the filter stores the original in a session entry (`apex-filter`).
 The UI shows one line that names `/filter original`.

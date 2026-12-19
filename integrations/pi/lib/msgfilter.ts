@@ -189,14 +189,17 @@ export function numOccursWhole(hay: string, n: string): boolean {
  *  token in the plain text (for example a code span that the other text has with no backticks). */
 export function factDiff(original: string, rewrite: string): FactDiff {
 	const o = factTokens(original), w = factTokens(rewrite);
-	const flatO = original.replace(/[`*_]/g, ""), flatW = rewrite.replace(/[`*_]/g, "");
+	// Only the Markdown marks ` and * are removed. Each character of a token stays as it is (xval wee6: with "_"
+	// removed, `deploy_prod` and deployprod were the same token).
 	const plainO = original.replace(/[`*]/g, ""), plainW = rewrite.replace(/[`*]/g, "");
-	const inText = (flat: string, plain: string, x: string) => occursWhole(plain, x) || occursWhole(flat, x.replace(/[`*_]/g, ""));
+	// A new code span must be a whole token of the original text OUTSIDE its code spans: a part of an original
+	// code span (`deploy-prod` for `make deploy-prod`) is a cut command, not a copy.
+	const outsideO = original.replace(CODE, " ").replace(/[`*]/g, "");
 	return {
-		invCode: minus(w.code, o.code).filter(c => !inText(flatO, plainO, c)),
+		invCode: minus(w.code, o.code).filter(c => !occursWhole(outsideO, c)),
 		invNum: minus(w.nums, o.nums).filter(n => !numOccursWhole(original, n)),
 		invIds: minus(w.ids, o.ids).filter(i => !occursWhole(plainO, i)),
-		dropCode: minus(o.code, w.code).filter(c => !inText(flatW, plainW, c)),
+		dropCode: minus(o.code, w.code).filter(c => !occursWhole(plainW, c)),
 		dropNum: minus(o.nums, w.nums).filter(n => !numOccursWhole(rewrite, n)),
 		dropIds: minus(o.ids, w.ids).filter(i => !occursWhole(plainW, i)),
 	};

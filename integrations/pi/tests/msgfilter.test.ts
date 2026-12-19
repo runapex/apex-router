@@ -210,6 +210,17 @@ test("msgfilter: a part of a token of the original is an invented token (xval 3c
 		}
 	}
 	assert.deepEqual(factDiff(base, good + " See DEMO-12 too.").invIds, ["DEMO-12"]);
+	// xval wee6: each character of a code token counts, also "_"
+	assert.equal(factGate("Run deployprod.", "Run `deploy_prod`."), "invented-code");
+	assert.equal(factGate("Run deployprod.", "Run `deploy_prod`.", "invented"), "invented-code");
+	assert.equal(factGate("Run `deploy_prod`.", "Run deployprod."), "dropped-code");
+	assert.equal(factGate("Run `deploy_prod`.", "Run deployprod.", "invented"), undefined);
+	assert.equal(factGate("Run deploy_prod now.", "Run `deploy_prod` now."), undefined); // the same token with backticks
+	assert.equal(factGate("Run **`deploy_prod`** now.", "Run `deploy_prod` now."), undefined);
+	// a part of an original code span is not a copy
+	assert.equal(factGate("Run `make deploy-prod` now.", "Run `make deploy-prod` now. Run `deploy-prod`."), "invented-code");
+	assert.equal(factGate("Run `make deploy-prod` now.", "Run `make` now. Run `make deploy-prod`.", "invented"), "invented-code");
+	assert.equal(factGate("Run `make deploy-prod` now.", "Now run `make deploy-prod`."), undefined);
 	// whole-token rules
 	assert.equal(numOccursWhole("It took 40 ms.", "40ms"), true);
 	assert.equal(numOccursWhole("It took 40 ms.", "0ms"), false);
