@@ -303,6 +303,7 @@ Those units read `ornith.env` at startup — no plist edits required.
 | `apex-ste.ts` | Adds the ASD-STE100 rules to the system prompt (see `docs/STE.md`). `/ste` shows them. | `APEX_STE=0` |
 | `apex-hangguard.ts` | Changes bash calls that can hang (see below). Log: `~/.apex-router/pi-hangguard/YYYY-MM-DD-<pid>.jsonl` (no command text, 14 days). | `APEX_HANGGUARD=0`, or `# apex-hangguard: off` in one command |
 | `apex-agents.ts` | Tools `agent_spawn`, `agent_status`, `agent_wait`, `agent_cancel`, `agent_result`, and `/agents`. | remove the package |
+| `apex-filter.ts` | Opt-in, not in `install.sh`. Rewrites a final report that needs your decision, so the decision comes first (see "Message filter" below). `/filter`. | off by default; `APEX_MSG_FILTER=0` |
 
 Hang guard rules:
 
@@ -368,6 +369,57 @@ Add the extension:
 2. Add `"../../dev/apex-router/integrations/pi/apex-wait.ts"` to the `packages` list, after `apex-agents.ts`.
 3. Run `/reload` in each open pi session, or start pi again.
 4. To test it once without a change of the settings, run `pi -e ./integrations/pi/apex-wait.ts`.
+
+### Message filter
+
+The extension `apex-filter.ts` rewrites a final report that needs your attention. A small model puts the decision first and keeps the facts.
+In the pilot, the median position of the decision moved from 66 % to 2 % of the text.
+The logic is in `lib/msgfilter.ts` (pure). The guide text of the pilot is the system prompt.
+
+Switch:
+
+| Setting | Effect |
+|---|---|
+| default | Off. |
+| `APEX_MSG_FILTER=1` | On. |
+| `~/.apex-router/pi-filter.on` exists | On, if `APEX_MSG_FILTER` is not `0`. |
+| `APEX_MSG_FILTER=0` | Off. The marker file has no effect. |
+| `APEX_MSG_FILTER_MODEL` | Filter model as `provider/id`. Default `foundry/it-entra-claude-haiku-5-5`. |
+
+Commands: `/filter on` makes the marker file. `/filter off` deletes it. `/filter status` shows the state and the model.
+`/filter original` shows the last original report of the session.
+
+The filter sends a message to the model only when all of these are true:
+
+1. The message is a final assistant message (`stopReason` `stop`, no tool call).
+2. pi has a UI (`ctx.hasUI`). The session is not a sub-agent job (`APEX_AGENT_JOB` is not set).
+3. The text has 1,200 to 12,000 characters.
+4. The text needs attention: a decision, a question, a blocker or an open item (regex of the pilot).
+5. The text has no credential word (`password`, `secret`, `api key`, `token=` and others). Such a text never goes to the model.
+
+Limits: maxTokens 6000, time limit 20 s, no temperature, no thinking option.
+
+Fact gate. The filter keeps the original message when one of these is true:
+
+1. The reply adds or drops a fact token: a code span, a number with its unit, an id or a path.
+2. The call fails, the time limit ends, or the reply stop reason is not `stop`.
+3. The reply is empty, has more than 1.3 times the words of the original, or is equal to the original.
+
+The gate rules are a port of the pilot `factcheck.py`, plus a drop check for ids. On the 30 pilot reports, 24 haiku rewrites passed the gate.
+
+A replacement keeps the thinking blocks in their order and changes only the text. Before the replacement, the filter stores the original in a session entry (`apex-filter`).
+The UI shows one line that names `/filter original`.
+
+NOTE: The rewrite is also the text that the session model sees in the next turns.
+
+Log: `~/.apex-router/pi-filter/YYYY-MM-DD-<pid>.jsonl`, one row for each eligible message (outcome, reason code, sizes, ms, tokens; no text; 14 days).
+Reason codes: `ok`, `invented-code`, `invented-num`, `invented-id`, `dropped-code`, `dropped-num`, `dropped-id`, `call-error`, `no-model`, `timeout`, `reply-stop`, `empty`, `reply-too-long`, `unchanged`, `internal`.
+
+Add the extension:
+
+1. Add `"../../dev/apex-router/integrations/pi/apex-filter.ts"` to the `packages` list in `~/.pi/agent/settings.json`.
+2. Run `/reload` in each open pi session.
+3. Run `/filter on`.
 
 ### Route arms (A/B)
 
