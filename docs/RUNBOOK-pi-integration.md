@@ -419,17 +419,17 @@ The gate rules are a port of the pilot `factcheck.py`, plus a drop check for ids
 
 Use `invented` only if a dropped detail is acceptable: the session model also sees the rewrite, not the original.
 
-The gate `strict` has its own guide (`GUIDE_STRICT`): the model changes the order and the sentences, and it keeps each number, id, path, file name and text in backticks.
+The gate `strict` has its own guide (`GUIDE_STRICT`): the model changes the order and the sentences, and it keeps each number, id, path, file name and text in backticks. It does not explain a label itself.
 Measured on 2026-12-21 on the 27 eligible pilot reports, with 2 new haiku rewrites of each report for each guide:
 
 | Guide | Strict gate passed | Rank by a GPT judge (1 = best of 3, blind, 2 orders) |
 |---|---|---|
-| `GUIDE` (pilot) | 40 of 54 | 1.54 |
-| `GUIDE_STRICT` | 49 of 54 | 1.72 |
-| original report | | 2.74 |
+| `GUIDE` (pilot) | 40 of 54 | 1.46 |
+| `GUIDE_STRICT` | 51 of 54 | 1.74 |
+| original report | | 2.80 |
 
-The rank difference between the two guides is in the noise: +0.19, 95 % interval -0.28 to 0.61, n 27.
-With the gate applied (a refused rewrite shows the original), the rank of the shown text was 2.00 with `GUIDE` and 1.83 with `GUIDE_STRICT` (difference -0.17, interval -0.59 to 0.26).
+The judge put the `GUIDE` rewrite before the `GUIDE_STRICT` rewrite for 18 of the 27 reports. The pilot did not establish a rank difference: +0.28, 95 % interval -0.11 to 0.65.
+With the gate applied (a refused rewrite shows the original), the rank of the shown text was 1.98 with `GUIDE` and 1.72 with `GUIDE_STRICT`. This difference is also not established: -0.26, interval -0.67 to 0.15.
 The data is in `~/dev/ml/rsi/message_filter_pilot/strict_guide/` (local only). There is no score from real use yet.
 
 A code span of the rewrite must be equal to a code span of the original. There is no fallback to the plain text: a rewrite that puts backticks on a plain word keeps the original.

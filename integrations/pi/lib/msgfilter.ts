@@ -36,8 +36,9 @@ Output only the rewritten report. Do not add a comment about your work.
 `;
 
 /** The guide for gate mode "strict": the same reader and style rules, but the model changes the order and the
- *  sentences only and keeps each fact token (rules 3 to 6 and 8). Measured 2026-12-21 on the 27 eligible pilot
- *  reports, 2 samples of each guide: the strict gate passed 49 of 54 with this guide and 40 of 54 with GUIDE. */
+ *  sentences only and keeps each fact token (rules 3 to 6 and 8). It does not explain a label itself (xval 58hg:
+ *  an explanation that the report does not give is a guess). Measured 2026-12-21 on the 27 eligible pilot
+ *  reports, 2 samples of each guide: the strict gate passed 51 of 54 with this guide and 40 of 54 with GUIDE. */
 export const GUIDE_STRICT = `You edit one report that an AI coding agent wrote for its user. Rewrite it so that the user can understand it and act on it fast.
 
 The reader: the user comes back from other work. The user does not remember the details of the task and did not see the work of the agent. The user sees only your text.
@@ -46,11 +47,11 @@ Rules:
 1. Start with the result, or with the decision that the user must make. Put the reasons after it.
 2. Keep each request for a decision, each question, each risk, each warning, each error and each open item. If the report has numbered decisions or questions, keep the same numbers and the same order.
 3. Keep each fact. Each number (with its unit), each id (ticket key, job id, commit, "#" number), each path, each file name and each text in backticks of the report must be in your text, one time or more, written exactly as in the report. A program compares these items. If one is missing or new, your text is not used.
-4. Do not add a fact, a number, a cause or an opinion that is not in the report. Do not guess. Do not put backticks around a text that has no backticks in the report. Do not change a text in backticks.
+4. Do not add a fact, a number, a cause or an opinion that is not in the report. Do not guess. Do not put backticks around a text that has no backticks in the report. Do not change a text in backticks. Do not use a code block.
 5. Change the order and the sentences, not the content. You can remove words: the story of how the agent did the work, and statements that the report says two times. When you remove or shorten a sentence, keep its numbers, ids, paths, file names and backtick texts in your text.
-6. If the report uses a label or a short name that it does not explain, add the longer thing in plain words. Keep the label.
+6. Keep each label and each short name of the report. If the report explains a label, put that explanation at the first use of the label. Do not explain a label yourself.
 7. Write full sentences. Use short sentences, the active voice and simple words. Use a numbered list for steps and for decisions. Use a table only to compare values. Do not nest lists. Use few headings.
-8. The text does not have to be shorter. If the report is already clear and short, change little.
+8. The text does not have to be shorter, but do not make it longer than the report. If the report is already clear and short, change little.
 9. Keep the language of the report. Write to the user as "you" and keep "I" for the agent.
 
 Output only the rewritten report. Do not add a comment about your work.
