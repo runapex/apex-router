@@ -634,6 +634,29 @@ The label script takes a non-blocking lock on `labels/job_outcomes.jsonl.lock`. 
 1. To stop the catch-up and the nightly step, delete `labels/job_outcomes.on`.
 2. To see the last code, run `python -m apex_router.agent_runs collect --json`.
 
+### Job record: outside labels
+
+The inside label (haiku) is a gate only. A level change needs an outside label (design `docs/research/2026-12-21-rsi-core.md`, section 10).
+After the inside pass, `scripts/job_outcome_labels.py` runs an outside pass in the same run and lock, with the time that is left of `--max-seconds`.
+A judge of a second model family labels the ended jobs of a test arm a second time.
+
+| Item | Value |
+|---|---|
+| Opt-in marker | `labels/job_outcomes_outside.on` (the job text goes to a second upstream) |
+| Judge | `APEX_OUTCOME_JUDGE_OUTSIDE`, default `it-entra-gpt-6.1-sol`, pi provider `foundry-gpt` (local URL only) |
+| Wire | `POST <baseUrl>/responses?api-version=<V>`; `<V>` is `foundry-gpt.env.AZURE_OPENAI_API_VERSION` in `~/.pi/agent/auth.json`, default `2025-04-01-preview` |
+| Jobs | ended pi jobs with `route_eligible` true, `think_arm` `think-medium` or `think-keep`, or `turn_arm` `turn-steer` or `turn-keep` |
+| Output | `labels/job_outcomes_outside.jsonl`, the same row fields as `job_outcomes.jsonl`, `labeler` `<judge>/guide-v1` |
+| Limit | `--outside-limit` (default 60 jobs in one run). A job with an outside row gets no second outside label. |
+| Summary line | `outside labelled N, not labelled M; tokens in X out Y` |
+
+The script refuses an outside judge of the same family as the inside judge (`claude` or `gpt` in both names). It prints one line and skips the pass.
+A failure of the outside pass does not change the exit code and does not change the inside labels.
+
+1. To see the count of test arm jobs with no outside label, run `scripts/job_outcome_labels.py --dry-run`. Read the second line.
+2. To start the outside pass, create `labels/job_outcomes_outside.on`.
+3. To stop the outside pass, delete `labels/job_outcomes_outside.on`.
+
 ### Job record: unit record
 
 `apex-router job-record units [--since DAYS] [--min-n N] [--all] [--json]` reads `labels/job_record.jsonl`.

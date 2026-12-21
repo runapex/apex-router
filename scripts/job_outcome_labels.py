@@ -19,8 +19,17 @@ Time budget: --max-seconds (default 1200, 0 = no limit) for the full run. A call
 less than 20 s left, the run stops and the other jobs stay for the next run. Why (2026-12-18): the nightly step ran at wake-up before the network was ready; 5 groups failed
 (HTTPError) and 0 of 42 jobs got a label. A run 40 minutes later labelled all 42.
 
+Outside pass (design docs/research/2026-12-21-rsi-core.md, section 10): the inside label (haiku) is a gate only; a level
+change needs an outside label. After the inside pass, in the same run and lock, with the time that is left of
+--max-seconds, a judge of a second model family (APEX_OUTCOME_JUDGE_OUTSIDE, default it-entra-gpt-6.1-sol, pi provider
+`foundry-gpt`, Responses API) labels the ended jobs of a test arm a second time, into labels/job_outcomes_outside.jsonl.
+Opt-in: the pass runs only when labels/job_outcomes_outside.on exists (the text goes to a second upstream). A test arm
+job has route_eligible true, think_arm think-medium|think-keep, or turn_arm turn-steer|turn-keep. --outside-limit
+(default 60). A judge of the same family as the inside judge is refused. A failure of the outside pass never changes
+the exit code and never touches the inside labels.
+
 Usage:
-  python3 scripts/job_outcome_labels.py [--limit N] [--group N] [--max-age-days D] [--retry-wait S] [--max-seconds S] [--dry-run] [--strict]
+  python3 scripts/job_outcome_labels.py [--limit N] [--group N] [--max-age-days D] [--retry-wait S] [--max-seconds S] [--outside-limit N] [--dry-run] [--strict]
   python3 scripts/job_outcome_labels.py --eval DIR     # DIR holds batch_*.jsonl and consensus.json; writes nothing
   python3 scripts/job_outcome_labels.py --report       # counts from job_outcomes.jsonl
 """
@@ -44,9 +53,15 @@ APEX = os.environ.get("APEX_ROUTER_HOME", f"{HOME}/.apex-router")
 JOB_GLOBS = [f"{APEX}/pi-jobs/*/meta.json", f"{APEX}/pi-jobs-archive/*/meta.json"]
 OUT = f"{APEX}/labels/job_outcomes.jsonl"
 MODELS_JSON = f"{HOME}/.pi/agent/models.json"
+AUTH_JSON = f"{HOME}/.pi/agent/auth.json"
 JUDGE = os.environ.get("APEX_OUTCOME_JUDGE", "it-entra-claude-haiku-5-5")
 THINK = os.environ.get("APEX_OUTCOME_THINK", "0") == "1"  # adaptive thinking of the judge: no gain measured (0.89 vs 0.90), default off
 LABELER = f"{JUDGE}/guide-v1{'/think' if THINK else ''}"
+JUDGE_OUTSIDE = os.environ.get("APEX_OUTCOME_JUDGE_OUTSIDE", "it-entra-gpt-6.1-sol")
+OUTSIDE_PROVIDER = "foundry-gpt"
+OUTSIDE_API_VERSION = "2025-04-01-preview"   # default when auth.json has no foundry-gpt.env.AZURE_OPENAI_API_VERSION
+OUTSIDE_LIMIT = 60                            # jobs in one run (--outside-limit)
+TEST_ARMS = {"think_arm": {"think-medium", "think-keep"}, "turn_arm": {"turn-steer", "turn-keep"}}
 BRIEF_MAX, REPORT_MAX = 2500, 3000
 RETRY_WAIT = 45.0  # seconds before the second try of a failed judge call (--retry-wait, 0 = no retry)
 MAX_SECONDS = 1200.0  # time budget of one run (--max-seconds, 0 = no limit); the nightly step stops the script at 1500 s
@@ -177,6 +192,12 @@ def ask(base: str, key: str, items: list[dict], timeout: int = 180) -> tuple[lis
     content = reply.get("content")
     text = "".join(b["text"] for b in (content if isinstance(content, list) else [])
                    if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str))
+    usage = reply.get("usage")
+    return parse_rows(text, items), (usage if isinstance(usage, dict) else {})
+
+
+def parse_rows(text: str, items: list[dict]) -> list[dict]:
+    """The valid label rows of a judge reply text: one row for each asked item, the first valid one, ENUMS checked."""
     want = {i["item"] for i in items}
     rows: dict[str, dict] = {}
     for line in text.splitlines():
@@ -200,8 +221,78 @@ def ask(base: str, key: str, items: list[dict], timeout: int = 180) -> tuple[lis
         except (TypeError, ValueError):
             conf = 0.5
         rows[r["item"]] = {**{k: r[k] for k in ENUMS}, "item": r["item"], "conf": round(min(1.0, max(0.0, conf)), 2)}
+    return list(rows.values())
+
+
+def family(model: str) -> str | None:
+    m = (model or "").lower()
+    return next((f for f in ("claude", "gpt") if f in m), None)
+
+
+def same_family(a: str, b: str) -> bool:
+    """True when both names contain `claude`, or both contain `gpt`: the outside judge must be of another family."""
+    return family(a) is not None and family(a) == family(b)
+
+
+def proxy_outside() -> tuple[str, str]:
+    """Base URL and key of pi's `foundry-gpt` provider. Same rules as ``proxy``: local URL only, the URL is checked
+    before the key command runs, the key is never printed."""
+    with open(MODELS_JSON) as fh:
+        p = json.load(fh)["providers"][OUTSIDE_PROVIDER]
+    base = str(p.get("baseUrl", ""))
+    if not is_local_url(base):
+        raise RuntimeError("foundry-gpt baseUrl is not the local proxy; refusing to send job text")
+    key = str(p.get("apiKey", ""))
+    if key.startswith("!"):
+        try:
+            key = subprocess.run(key[1:], shell=True, capture_output=True, text=True, timeout=KEY_TIMEOUT).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            raise RuntimeError("the key command of the foundry-gpt provider failed") from None
+    elif key in os.environ:
+        key = os.environ[key]
+    return base.rstrip("/"), key
+
+
+def outside_api_version() -> str:
+    """foundry-gpt.env.AZURE_OPENAI_API_VERSION of pi's auth.json (only this field is read), else the default."""
+    try:
+        with open(AUTH_JSON) as fh:
+            v = json.load(fh)[OUTSIDE_PROVIDER]["env"]["AZURE_OPENAI_API_VERSION"]
+        if isinstance(v, str) and v and all(c.isalnum() or c in "-._" for c in v):
+            return v
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return OUTSIDE_API_VERSION
+
+
+def ask_outside(base: str, key: str, items: list[dict], timeout: int = 180) -> tuple[list[dict], dict]:
+    """One outside judge call (Responses API) for a group of items. Same guide, item format and checks as ``ask``."""
+    body = {
+        "model": JUDGE_OUTSIDE, "instructions": GUIDE,
+        "input": "\n".join(json.dumps(i, ensure_ascii=False) for i in items),
+        "max_output_tokens": 600 * len(items) + 4000,   # reasoning tokens count as output
+        "reasoning": {"effort": "low"}, "store": False,
+    }
+    if not is_local_url(base):
+        raise ValueError("not a local URL")
+    url = base + "/responses?" + urllib.parse.urlencode({"api-version": outside_api_version()})
+    req = urllib.request.Request(url, data=json.dumps(body).encode(),
+                                 headers={"content-type": "application/json", "authorization": "Bearer " + key})
+    with _open(req, timeout) as r:
+        raw = r.read(MAX_REPLY_BYTES + 1)
+    if len(raw) > MAX_REPLY_BYTES:
+        raise ValueError("judge reply too large")
+    reply = json.loads(raw)
+    if not isinstance(reply, dict):
+        raise ValueError("judge reply is not an object")
+    out = reply.get("output")
+    text = "".join(
+        c["text"]
+        for o in (out if isinstance(out, list) else []) if isinstance(o, dict) and o.get("type") == "message"
+        for c in (o.get("content") if isinstance(o.get("content"), list) else [])
+        if isinstance(c, dict) and c.get("type") == "output_text" and isinstance(c.get("text"), str))
     usage = reply.get("usage")
-    return list(rows.values()), (usage if isinstance(usage, dict) else {})
+    return parse_rows(text, items), (usage if isinstance(usage, dict) else {})
 
 
 def why(e: BaseException) -> str:
@@ -219,9 +310,13 @@ class Calls:
     time budget. Why (xval qgm3): 5 groups x (180 s + 45 s + 180 s) = 2025 s is above the 1500 s limit of the
     nightly step, so each call gets only the time that is left, and a failed retry stops all later retries."""
 
-    def __init__(self, base: str, key: str, wait: float, deadline: float | None):
+    def __init__(self, base: str, key: str, wait: float, deadline: float | None, outside: bool = False):
         self.base, self.key, self.wait, self.deadline = base, key, wait, deadline
         self.retry = bool(wait and wait > 0)
+        self.outside = outside  # True: ask_outside and proxy_outside (looked up at call time: tests replace them)
+
+    def reread(self) -> tuple[str, str]:
+        return proxy_outside() if self.outside else proxy()
 
     def left(self) -> float:
         return float("inf") if self.deadline is None else self.deadline - CLOCK()
@@ -230,7 +325,7 @@ class Calls:
         left = self.left()
         if left < MIN_CALL:
             raise RunBudget()
-        return ask(self.base, self.key, items, timeout=max(1, int(min(CALL_TIMEOUT, left))))
+        return (ask_outside if self.outside else ask)(self.base, self.key, items, timeout=max(1, int(min(CALL_TIMEOUT, left))))
 
 
 def ask_retry(st: Calls, items: list[dict], label: str) -> tuple[list[dict], dict]:
@@ -246,16 +341,16 @@ def ask_retry(st: Calls, items: list[dict], label: str) -> tuple[list[dict], dic
         print(f"  {label}: call failed ({why(e)}); retry in {st.wait:g} s", file=sys.stderr)
     st.retry = False                      # on again only after a retry that worked
     SLEEP(st.wait)
-    st.base, st.key = proxy()
+    st.base, st.key = st.reread()
     out = st.call(items)
     st.retry = True
     return out
 
 
-def labelled_ids() -> set[str]:
+def labelled_ids(path: str | None = None) -> set[str]:
     done = set()
     try:
-        with open(OUT) as fh:
+        with open(path or OUT) as fh:
             for line in fh:
                 try:
                     done.add(json.loads(line)["job"])
@@ -266,9 +361,10 @@ def labelled_ids() -> set[str]:
     return done
 
 
-def pending(max_age_days: float, limit: int) -> list[tuple[dict, dict]]:
-    """(judge item, job facts) for ended pi jobs with no label, oldest first."""
-    done = labelled_ids()
+def pending(max_age_days: float, limit: int, out_path: str | None = None, keep=None) -> list[tuple[dict, dict]]:
+    """(judge item, job facts) for ended pi jobs with no label in ``out_path`` (default OUT), oldest first.
+    ``keep(meta)`` is an extra filter (the outside pass: test arm jobs only)."""
+    done = labelled_ids(out_path)
     floor = (time.time() - max_age_days * 86400) * 1000
     out = []
     for g in JOB_GLOBS:
@@ -283,6 +379,8 @@ def pending(max_age_days: float, limit: int) -> list[tuple[dict, dict]]:
             if m.get("kind") != "pi" or m.get("state") not in ENDED or m["id"] in done:
                 continue
             if m.get("created", 0) < floor or len(m.get("task") or "") < 40:
+                continue
+            if keep is not None and not keep(m):
                 continue
             report = ""
             try:
@@ -324,16 +422,101 @@ def take_lock():
 
 
 def run(a) -> int:
+    start = CLOCK()
     if a.dry_run:
-        return _run(a)
+        rc = _run(a)
+        _outside_safe(a, start)
+        return rc
     fd = take_lock()  # before the list of pending jobs: a run that waited must not label the jobs of the other run
     if fd is None:
         print("another label run is active; skipped")
         return 0
     try:
-        return _run(a)
+        rc = _run(a)
+        _outside_safe(a, start)  # after the inside rows are written; its result never changes rc
+        return rc
     finally:
         os.close(fd)  # closing the descriptor releases the lock
+
+
+def out_outside() -> str:
+    return os.path.join(os.path.dirname(OUT), "job_outcomes_outside.jsonl")
+
+
+def outside_on() -> bool:
+    return os.path.exists(os.path.join(os.path.dirname(OUT), "job_outcomes_outside.on"))
+
+
+def is_test_arm(m: dict) -> bool:
+    # a value that is not a string (a list in a bad meta.json) is not an arm: `in` on a set would raise
+    return m.get("route_eligible") is True or any(isinstance(m.get(k), str) and m.get(k) in v for k, v in TEST_ARMS.items())
+
+
+def _outside_safe(a, start: float) -> None:
+    try:
+        _outside(a, start)
+    except Exception as e:  # noqa: BLE001 - the outside pass never changes the inside result
+        print(f"outside labels: stopped ({type(e).__name__})", file=sys.stderr)
+
+
+def _outside(a, start: float) -> None:
+    """The outside pass. Its own summary line; no job text in an output line."""
+    limit = getattr(a, "outside_limit", OUTSIDE_LIMIT)
+    on = outside_on()
+    if a.dry_run:
+        n = len(pending(a.max_age_days, 0, out_outside(), is_test_arm))
+        print(f"outside labels: {n} ended test arm jobs with no outside label (judge {JUDGE_OUTSIDE}, limit {limit}, "
+              f"marker {'on' if on else 'off'})")
+        return
+    if not on:
+        return
+    if same_family(JUDGE_OUTSIDE, JUDGE):
+        print(f"outside labels: skipped; judge {JUDGE_OUTSIDE} is of the same family as {JUDGE}")
+        return
+    todo = pending(a.max_age_days, limit, out_outside(), is_test_arm)
+    if not todo:
+        print("  outside labelled 0, not labelled 0; tokens in 0 out 0")
+        return
+    budget = getattr(a, "max_seconds", MAX_SECONDS)
+    deadline = start + budget if budget and budget > 0 else None   # the time that is left of the full run
+    # The key read can take KEY_TIMEOUT: start only with time for the key read and one call (the same reserve as a
+    # retry in ask_retry). Without it, a key read at the end of the budget took the run past --max-seconds (xval ndd7).
+    if deadline is not None and deadline - CLOCK() < KEY_TIMEOUT + MIN_CALL:
+        print(f"  outside labelled 0, not labelled {len(todo)}; tokens in 0 out 0")
+        print(f"  outside: the time budget of the run ({budget:g} s) is used; {len(todo)} jobs stay for the next run", file=sys.stderr)
+        return
+    base, key = proxy_outside()
+    st = Calls(base, key, getattr(a, "retry_wait", RETRY_WAIT), deadline, outside=True)
+    labeler = f"{JUDGE_OUTSIDE}/guide-v1"
+    n_ok = n_fail = 0
+    tok = collections.Counter()
+    for k in range(0, len(todo), a.group):
+        part = todo[k:k + a.group]
+        label = f"outside group {k // a.group + 1}"
+        try:
+            rows, usage = ask_retry(st, [i for i, _ in part], label)
+        except RunBudget:
+            n_fail += len(todo) - k
+            print(f"  {label}: the time budget of the run ({budget:g} s) is used; {len(todo) - k} jobs stay for the next run", file=sys.stderr)
+            break
+        except Exception as e:  # noqa: BLE001
+            n_fail += len(part)
+            print(f"  {label}: call failed ({why(e)}); skipped", file=sys.stderr)
+            continue
+        for u in ("input_tokens", "output_tokens"):
+            v = usage.get(u, 0)
+            tok[u] += v if isinstance(v, int) and not isinstance(v, bool) else 0
+        by = {r["item"]: r for r in rows}
+        with open(out_outside(), "a") as fh:
+            for _, facts in part:
+                r = by.get(facts["job"])
+                if not r:
+                    n_fail += 1
+                    continue
+                lab = {x: r[x] for x in (*ENUMS, "conf")}
+                fh.write(json.dumps({**facts, **lab, "labeler": labeler, "ts": round(time.time(), 1)}) + "\n")
+                n_ok += 1
+    print(f"  outside labelled {n_ok}, not labelled {n_fail}; tokens in {tok['input_tokens']} out {tok['output_tokens']}")
 
 
 def _run(a) -> int:
@@ -468,6 +651,8 @@ def main() -> int:
                     help="seconds before the one retry of a failed judge call (0 = no retry)")
     ap.add_argument("--max-seconds", type=float, default=MAX_SECONDS,
                     help="time budget of the run in seconds (0 = no limit)")
+    ap.add_argument("--outside-limit", type=int, default=OUTSIDE_LIMIT,
+                    help="maximum number of jobs of the outside pass in this run (0 = all)")
     ap.add_argument("--eval", metavar="DIR")
     ap.add_argument("--report", action="store_true")
     a = ap.parse_args()
