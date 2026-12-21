@@ -209,3 +209,98 @@ def test_nightly_section_never_raises(rc, monkeypatch):
     assert "rsi status" in text and "turn: arm turn_arm level L2" in text
     monkeypatch.setattr(rc, "status", lambda *a, **k: 1 / 0)
     assert "unavailable" in nightly._rsi_section()
+
+
+# ---- xval 45ys ------------------------------------------------------------------------------------------
+
+def test_a_last_ledger_line_with_no_line_end_does_not_join_the_new_row(rc):
+    p = rc.ledger_path()
+    assert rc.write_ledger(rc.status(_turn(3, 3), now=2e9), now=2e9) == len(rc.LEVERS)
+    with p.open("a") as f:
+        f.write("bad line")                                   # no line end
+    assert rc.write_ledger(rc.status(_turn(10, 10), now=2e9), now=2e9) == 1
+    assert rc.write_ledger(rc.status(_turn(10, 10), now=2e9), now=2e9) == 0      # the L2 row was read back
+    lines = p.read_text().splitlines()
+    assert lines[-2] == "bad line" and json.loads(lines[-1])["level"] == "L2"
+    assert p.read_text().endswith("\n")
+
+
+@pytest.mark.parametrize("field", ["cost_usd", "ts"])
+@pytest.mark.parametrize("value", [10 ** 400, -(10 ** 400), float("inf"), float("nan"), True, "9", None, [1]])
+def test_a_bad_number_in_a_row_never_raises(rc, field, value, capsys, monkeypatch):
+    rows = _rows(3, turn_arm="turn-steer") + [{**_rows(1, turn_arm="turn-steer")[0], field: value}]
+    for since in (None, 30):
+        a = _lever(rc.status(rows, since_days=since, now=1e9 + 86400), "turn")["arms"][0]
+        assert a["labelled"] in (3, 4) and a["cost_median"] == 1.0
+    monkeypatch.setattr(rc.jr, "_read_jsonl", lambda path: rows)
+    assert rc.main(["status", "--no-ledger"]) == 0 and rc.main(["status", "--since", "30", "--json", "--no-ledger"]) == 0
+    assert "Traceback" not in capsys.readouterr().err
+
+
+def test_main_gives_an_error_code_not_a_traceback(rc, monkeypatch, capsys):
+    def boom(*a, **k):
+        raise OverflowError("x")
+    monkeypatch.setattr(rc, "status", boom)
+    assert rc.main(["status", "--no-ledger"]) == 1
+    assert capsys.readouterr().err.strip() == "rsi: status failed (OverflowError)"
+
+
+def test_a_ledger_row_with_no_valid_state_does_not_replace_the_last_state(rc):
+    p = rc.ledger_path()
+    rep = rc.status(_turn(3, 3), now=2e9)
+    assert rc.write_ledger(rep, now=2e9) == len(rc.LEVERS)
+    with p.open("a") as f:
+        f.write('{"lever": "turn"}\n{"lever": "turn", "level": 1, "next": null}\n{"lever": ["turn"], "level": "L3-ready", "next": "x"}\n')
+    assert rc.write_ledger(rep, now=2e9) == 0
+
+
+def test_a_run_with_no_new_row_sets_the_mode_again(rc):
+    p = rc.ledger_path()
+    rep = rc.status(_turn(3, 3), now=2e9)
+    rc.write_ledger(rep, now=2e9)
+    p.chmod(0o644)
+    assert rc.write_ledger(rep, now=2e9) == 0
+    assert oct(p.stat().st_mode & 0o777) == "0o600"
+
+
+def test_level_gates_with_one_empty_arm_and_one_kind_of_label_only(rc):
+    lv = lambda rows: (lambda e: (e["level"], e["next"]))(_lever(rc.status(rows, now=2e9), "turn"))   # noqa: E731
+    assert lv(_rows(50, turn_arm="turn-steer")) == ("L1", "need_labelled:turn-keep:10")              # one empty arm
+    # many outside labels and no inside label: still L1 (the inside gate comes first)
+    out_only = _rows(40, outcome=None, git="kept", turn_arm="turn-steer") + _rows(40, outcome=None, git="kept", turn_arm="turn-keep")
+    assert lv(out_only)[0] == "L1"
+    # many inside labels and no outside label: never L3-ready
+    assert lv(_turn(500, 500)) == ("L2", "need_outside:turn-steer:30")
+    # an outside value that is not a result (no_commit, not_merged) does not count
+    weak = _rows(40, git="not_merged", turn_arm="turn-steer") + _rows(40, git="no_commit", turn_arm="turn-keep")
+    assert lv(weak)[0] == "L2"
+
+
+def test_ledger_records_level_up_and_level_down(rc):
+    p = rc.ledger_path()
+    up = _rows(30, git="kept", turn_arm="turn-steer") + _rows(30, git="reverted", turn_arm="turn-keep")
+    rc.write_ledger(rc.status(_turn(10, 10), now=2e9), now=2e9)
+    assert rc.write_ledger(rc.status(up, now=2e9), now=2e9) == 1
+    assert rc.write_ledger(rc.status(_turn(10, 10), now=2e9), now=2e9) == 1                          # down again
+    turn = [json.loads(x)["level"] for x in p.read_text().splitlines() if json.loads(x)["lever"] == "turn"]
+    assert turn == ["L2", "L3-ready", "L2"]
+
+
+def test_one_job_counts_one_time_in_a_lever_and_in_each_lever_it_belongs_to(rc):
+    rows = _rows(4, turn_arm="turn-steer", think_arm="think-medium")
+    rep = rc.status(rows, now=2e9)
+    assert sum(a["n"] for a in _lever(rep, "turn")["arms"]) == 4
+    assert sum(a["n"] for a in _lever(rep, "think")["arms"]) == 4
+
+
+def test_cli_and_nightly_write_only_the_ledger(rc, monkeypatch, tmp_path):
+    from apex_router import nightly
+    monkeypatch.setattr(rc.jr, "_read_jsonl", lambda path: [] if "rsi_ledger" in str(path) else _turn(3, 3))
+    home = rc.ledger_path().parent.parent
+    seen = lambda: sorted(str(q.relative_to(home)) for q in home.rglob("*") if q.is_file())   # noqa: E731
+    before = seen()
+    assert rc.main(["status", "--no-ledger"]) == 0 and rc.main(["status", "--since", "7"]) == 0
+    assert seen() == before
+    assert rc.main(["status"]) == 0
+    assert isinstance(nightly._rsi_section(), str)
+    assert [f for f in seen() if f not in before] == ["labels/rsi_ledger.jsonl"]

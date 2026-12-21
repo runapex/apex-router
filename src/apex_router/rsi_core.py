@@ -124,12 +124,23 @@ def level(lever: dict, ev: dict) -> tuple[str, str]:
     return "L3-ready", "owner_decision"
 
 
+NUM_LIMIT = 1e15                     # a number above this is not a cost in USD and not a time in ms
+_NUM_FIELDS = ("cost_usd", "ts")
+
+
+def _clean(r: dict) -> dict:
+    """The row with each number field that float arithmetic cannot use removed (not finite, bool, or a JSON integer
+    such as 10**400, which raises OverflowError in a sum or a division). Other fields stay as they are."""
+    bad = [k for k in _NUM_FIELDS if k in r and not (jr._is_num(r[k]) and -NUM_LIMIT <= r[k] <= NUM_LIMIT)]
+    return {k: v for k, v in r.items() if k not in bad} if bad else r
+
+
 def status(rows, since_days: float | None = None, now: float | None = None) -> dict:
     """Pure: the state of each lever. Raises ValueError only for a bad ``since_days``."""
     if since_days is not None and not (jr._is_num(since_days) and since_days >= 0):
         raise ValueError("since must be a finite number, 0 or more")
     now = time.time() if now is None else now
-    rows = [r for r in (rows or []) if isinstance(r, dict)]
+    rows = [_clean(r) for r in (rows or []) if isinstance(r, dict)]
     if since_days is not None:
         rows = [r for r in rows if jr._ts_ms(r) / 1000 >= now - since_days * 86400]
     try:   # the proposed share of the route points (route bandit, report only)
@@ -187,8 +198,8 @@ def _last_states(path: Path) -> dict[str, tuple]:
     last: dict[str, tuple] = {}
     for r in jr._read_jsonl(path):
         lv = r.get("lever")
-        if isinstance(lv, str):
-            last[lv] = _state_key(r.get("level"), r.get("next"))
+        if isinstance(lv, str) and isinstance(r.get("level"), str) and isinstance(r.get("next"), str):
+            last[lv] = _state_key(r["level"], r["next"])      # a row with no valid state does not replace a valid one
     return last
 
 
@@ -222,12 +233,17 @@ def write_ledger(rep: dict, path: Path | None = None, now: float | None = None) 
     try:
         rows = ledger_rows(rep, _last_states(path), now)
         if not rows:
+            if path.is_file():
+                os.chmod(path, 0o600)            # also a run with no new row keeps the mode
             return 0
         path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        fd = os.open(str(path), os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
         try:
             os.fchmod(fd, 0o600)
-            os.write(fd, "".join(json.dumps(r, sort_keys=True) + "\n" for r in rows).encode())
+            size = os.fstat(fd).st_size
+            # a last line with no line end (a cut write) must not join the first new row
+            sep = "\n" if size and os.pread(fd, 1, size - 1) != b"\n" else ""
+            os.write(fd, (sep + "".join(json.dumps(r, sort_keys=True) + "\n" for r in rows)).encode())
         finally:
             os.close(fd)
         return len(rows)
@@ -248,6 +264,9 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as e:
         print(f"rsi: {e}", file=sys.stderr)
         return 2
+    except Exception as e:  # noqa: BLE001 — a bad record must give an error code, not a traceback
+        print(f"rsi: status failed ({type(e).__name__})", file=sys.stderr)
+        return 1
     # The ledger holds the state of the full record. A --since window gives another state, so it writes no row.
     wrote = None if (a.no_ledger or a.since is not None) else write_ledger(rep)
     if a.json:
