@@ -448,7 +448,8 @@ def outside_on() -> bool:
 
 
 def is_test_arm(m: dict) -> bool:
-    return m.get("route_eligible") is True or any(m.get(k) in v for k, v in TEST_ARMS.items())
+    # a value that is not a string (a list in a bad meta.json) is not an arm: `in` on a set would raise
+    return m.get("route_eligible") is True or any(isinstance(m.get(k), str) and m.get(k) in v for k, v in TEST_ARMS.items())
 
 
 def _outside_safe(a, start: float) -> None:
@@ -478,7 +479,9 @@ def _outside(a, start: float) -> None:
         return
     budget = getattr(a, "max_seconds", MAX_SECONDS)
     deadline = start + budget if budget and budget > 0 else None   # the time that is left of the full run
-    if deadline is not None and deadline - CLOCK() < MIN_CALL:
+    # The key read can take KEY_TIMEOUT: start only with time for the key read and one call (the same reserve as a
+    # retry in ask_retry). Without it, a key read at the end of the budget took the run past --max-seconds (xval ndd7).
+    if deadline is not None and deadline - CLOCK() < KEY_TIMEOUT + MIN_CALL:
         print(f"  outside labelled 0, not labelled {len(todo)}; tokens in 0 out 0")
         print(f"  outside: the time budget of the run ({budget:g} s) is used; {len(todo)} jobs stay for the next run", file=sys.stderr)
         return

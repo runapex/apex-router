@@ -670,3 +670,87 @@ def test_proxy_outside_refuses_a_remote_url_before_the_key_command(mod, tmp_path
     assert mod.outside_api_version() == "2026-01-01"
     q.write_text(json.dumps({"foundry-gpt": {"env": {"AZURE_OPENAI_API_VERSION": "x&evil=1"}}}))
     assert mod.outside_api_version() == "2025-04-01-preview"
+
+
+# ---- xval ndd7 ------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("left,starts", [(79, False), (80, True)])
+def test_outside_pass_needs_time_for_the_key_read_and_one_call(mod, tmp_path, monkeypatch, capsys, left, starts):
+    now = [1000.0]
+    monkeypatch.setattr(mod, "CLOCK", lambda: now[0])
+    a, sent = _outside_setup(mod, tmp_path, monkeypatch, [_resp("\n".join(_row(j) for j in ("j1", "j3", "j4")))])
+    a.max_seconds = 600
+    keys = []
+
+    def slow_key():
+        keys.append(now[0])
+        now[0] += mod.KEY_TIMEOUT                                   # the key command uses its full time limit
+        return "http://127.0.0.1:2/gpt5/openai", "sk-out-canary"
+    monkeypatch.setattr(mod, "proxy_outside", slow_key)
+    real = mod._open
+
+    def inside_slow(req, timeout=0):
+        if "/v1/messages" in req.full_url:
+            now[0] += 600 - left                                    # the inside pass leaves `left` seconds
+        else:
+            now[0] += min(timeout, 5)
+        return real(req, timeout)
+    monkeypatch.setattr(mod, "_open", inside_slow)
+    assert mod.run(a) == 0
+    assert now[0] - 1000.0 <= 600                                   # the full run obeys --max-seconds
+    assert (len(keys) == 1) is starts
+    o = capsys.readouterr()
+    if starts:
+        assert "  outside labelled 3, not labelled 0" in o.out
+    else:
+        assert "  outside labelled 0, not labelled 3" in o.out and "the time budget of the run (600 s) is used" in o.err
+        assert not [r for r in sent if "/responses" in r.full_url]
+
+
+def test_dry_run_with_the_marker_on_calls_nothing(mod, tmp_path, monkeypatch, capsys):
+    a, sent = _outside_setup(mod, tmp_path, monkeypatch, [], marker=True)
+    monkeypatch.setattr(mod, "proxy_outside", lambda: pytest.fail("dry run read a key"))
+    monkeypatch.setattr(mod, "proxy", lambda: pytest.fail("dry run read a key"))
+    a.dry_run = True
+    assert mod.run(a) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert sent == [] and lines[1].endswith("limit 60, marker on)") and "3 ended test arm jobs" in lines[1]
+    assert not Path(mod.out_outside()).exists() and not Path(mod.OUT).exists()
+
+
+@pytest.mark.parametrize("meta,want", [
+    ({"route_eligible": True}, True), ({"think_arm": "think-medium"}, True), ({"think_arm": "think-keep"}, True),
+    ({"turn_arm": "turn-steer"}, True), ({"turn_arm": "turn-keep"}, True),
+    ({"route_eligible": False, "think_arm": "none", "turn_arm": "none"}, False), ({}, False),
+    ({"route_eligible": "true"}, False), ({"route_eligible": 1}, False), ({"think_arm": "error"}, False),
+    ({"turn_arm": ["turn-steer"]}, False), ({"route_arm": "worker-opus"}, False),
+])
+def test_is_test_arm(mod, meta, want):
+    assert mod.is_test_arm(meta) is want
+
+
+def test_inside_summary_and_strict_exit_code_stay_with_the_outside_pass_on(mod, tmp_path, monkeypatch, capsys):
+    # the inside judge labels 3 of 4 jobs: --strict gives exit code 1, with the outside pass on or off
+    inside = "\n".join(_row(j) for j in ("j1", "j2", "j3"))
+    outs = {}
+    for marker in (False, True):
+        home = tmp_path / ("on" if marker else "off")
+        home.mkdir()
+        monkeypatch.setattr(mod, "OUT", str(home / "labels" / "job_outcomes.jsonl"))
+        monkeypatch.setattr(mod, "JOB_GLOBS", [str(home / "pi-jobs" / "*" / "meta.json")])
+        a, sent = _outside_setup(mod, home, monkeypatch, [_resp("\n".join(_row(j) for j in ("j1", "j3", "j4")))], marker=marker, inside=inside)
+        a.strict = True
+        rc = mod.run(a)
+        o = capsys.readouterr().out.splitlines()
+        outs[marker] = (rc, [l for l in o if "outside" not in l], len(_rows(mod.OUT)))
+    assert outs[True] == outs[False] and outs[True][0] == 1 and outs[True][2] == 3
+
+
+def test_the_outside_call_uses_the_opener_that_refuses_a_redirect(mod):
+    # _open is the one network call of ask and ask_outside; its opener has the handler that refuses each redirect
+    import inspect
+    src = inspect.getsource(mod.ask_outside)
+    assert "_open(req" in src and "urlopen" not in src
+    h = mod._NoRedirect()
+    assert h.redirect_request(None, None, 302, "Found", {}, "http://example.com/") is None
+    assert "_NoRedirect" in inspect.getsource(mod._open)
