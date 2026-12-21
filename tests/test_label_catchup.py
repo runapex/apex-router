@@ -5,8 +5,6 @@ import importlib
 import json
 import os
 import subprocess
-import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
@@ -198,6 +196,16 @@ def test_no_text_in_the_state_file_or_the_result(home):
     assert "SECRET" not in blob and "http" not in blob and "sk-" not in blob
 
 
+def test_a_state_file_that_cannot_be_written_stops_before_the_run(home, monkeypatch):
+    # with no state file there is no 2 hour wait: a run on each collect is worse than no run
+    def boom(state, data):
+        raise OSError(30, "read-only")
+    monkeypatch.setattr(lc, "_write_state", boom)
+    f = Fake()
+    assert f.go(home) == ("error", 0)
+    assert [c[0] for c in f.calls] == ["dry", "power", "probe"]
+
+
 # ---- power state (port of az-token-keepwarm power_state) ----
 
 PMSET = """2026-12-19 08:59:00 +0100 Sleep               	Entering Sleep state due to 'Idle Sleep'
@@ -266,40 +274,52 @@ def test_pmset_log_has_a_5_s_limit(monkeypatch):
 
 # ---- probe ----
 
-class _H(BaseHTTPRequestHandler):
-    status = 200
-
-    def do_GET(self):  # noqa: N802
-        self.send_response(type(self).status)
-        self.end_headers()
-
-    def log_message(self, *a):
-        pass
-
-
 @pytest.fixture
-def server():
-    srv = HTTPServer(("127.0.0.1", 0), _H)
-    t = threading.Thread(target=srv.serve_forever, daemon=True)
-    t.start()
-    yield srv
-    srv.shutdown()
-    srv.server_close()
+def wire(monkeypatch):
+    """No socket: the last step of urllib (`HTTPHandler.http_open`) gives a prepared answer or raises. The real
+    opener of `probe` (no proxy settings, no redirect) and the real urllib error steps run on that answer."""
+    import io
+    from email.message import Message
+    from urllib.response import addinfourl
+    box = {"status": 200, "location": None, "raise": None, "urls": []}
+
+    def http_open(self, req):
+        box["urls"].append(req.full_url)
+        if box["raise"] is not None:
+            raise box["raise"]
+        h = Message()
+        if box["location"]:
+            h["Location"] = box["location"]
+        r = addinfourl(io.BytesIO(b""), h, req.full_url, box["status"])
+        r.msg = "x"
+        return r
+    monkeypatch.setattr(lc.urllib.request.HTTPHandler, "http_open", http_open)
+    return box
 
 
 @pytest.mark.parametrize("status,ok", [(200, True), (401, True), (404, True), (302, True), (500, False), (503, False)])
-def test_probe_counts_each_status_below_500(server, status, ok, monkeypatch):
-    monkeypatch.setattr(_H, "status", status)
-    assert lc.probe(f"http://127.0.0.1:{server.server_port}") is ok
+def test_probe_counts_each_status_below_500(wire, status, ok):
+    wire["status"] = status
+    assert lc.probe("http://127.0.0.1:8788") is ok
+    assert wire["urls"] == ["http://127.0.0.1:8788/health"]
 
 
-def test_probe_refused_connection_and_remote_url():
-    srv = HTTPServer(("127.0.0.1", 0), _H)
-    port = srv.server_port
-    srv.server_close()                                  # nothing listens on the port now
-    assert lc.probe(f"http://127.0.0.1:{port}") is False
+@pytest.mark.parametrize("status", [301, 302, 307])
+def test_probe_does_not_follow_a_redirect(wire, status):
+    wire.update(status=status, location="http://127.0.0.1:8788/other")
+    assert lc.probe("http://127.0.0.1:8788") is True            # an answer below 500
+    assert wire["urls"] == ["http://127.0.0.1:8788/health"]     # one request: the Location is not opened
+
+
+def test_probe_refused_connection_and_remote_url(wire):
+    wire["raise"] = lc.urllib.error.URLError(ConnectionRefusedError(61, "refused"))
+    assert lc.probe("http://127.0.0.1:8788") is False
+    wire["raise"] = TimeoutError()
+    assert lc.probe("http://127.0.0.1:8788") is False
+    wire.update({"raise": None, "urls": []})
     assert lc.probe("https://example.com") is False
     assert lc.probe("http://127.0.0.1.evil.example:1") is False
+    assert wire["urls"] == []                                   # a URL that is not the local proxy gets no request
 
 
 def test_probe_time_limit(monkeypatch):
