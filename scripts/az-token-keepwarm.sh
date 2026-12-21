@@ -7,6 +7,8 @@
 # This agent runs every 60 s. When less than 240 s are left it refreshes synchronously (rule 3 of
 # az-token-cached), 30 s deadline per try, up to 3 tries (5 s, 10 s apart). A failed tick is retried at
 # once, not 60 s later. A pi call meanwhile still gets the cached token while > 60 s are left.
+# Dark wake (2026-12-21): after the first failed try the script reads the power state. In a dark wake it
+# exits 0 with no log line and no more tries (the Mac often has no network and sleeps again in seconds).
 # Known limit: after Mac sleep longer than the token life, the first pi request can still race the
 # first keep-warm run (launchd starts it at wake). Only pi itself can wait longer than 10 s.
 # Usage:
@@ -36,10 +38,12 @@ power_state() {
   local last
   # the whole log (about 17k lines, < 1 s, only on a failure): a Wake can be hours of other lines back
   # bounded: perl alarm stops the command after 5 s (a stalled pmset must not hold the failure line)
+  # two whitespace characters after the word: the domain "Wake Requests" (one space) is not a Wake line
   local cmd
   read -r -a cmd <<< "${AZ_KEEPWARM_PMSET:-pmset -g log}"      # words only: no shell runs the value
   last=$(perl -e 'alarm 5; exec { $ARGV[0] } @ARGV' "${cmd[@]}" 2>/dev/null \
-         | grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:]{8} [+-][0-9]{4} (Sleep|Wake|DarkWake) ' | tail -n 1 \
+         | grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:]{8} [+-][0-9]{4} (Sleep|Wake|DarkWake)[[:space:]]{2}' \
+         | tail -n 1 \
          | awk '{print $4}') || true
   case "$last" in
     DarkWake) echo dark-wake ;;
@@ -52,14 +56,17 @@ case "${1:-}" in
   run)
     # stdout of az-token-cached is the token: never print it. One stderr line only after the last try.
     tries="${AZ_KEEPWARM_TRIES:-3}"; i=1
-    while :; do
-      AZ_TOKEN_MIN_S=240 AZ_TOKEN_REFRESH_S=240 AZ_TOKEN_DEADLINE_S=30 "$BIN" "$RES" >/dev/null 2>&1 && exit 0
-      [ "$i" -ge "$tries" ] && break
-      sleep $(( i * 5 )); i=$((i + 1))
-    done
-    # D3 (2026-10-28): 40 of 43 such lines came in a DarkWake (the Mac wakes for maintenance, often with no
-    # network). The line names the power state, so a real failure (awake) is not lost in that noise.
+    refresh() { AZ_TOKEN_MIN_S=240 AZ_TOKEN_REFRESH_S=240 AZ_TOKEN_DEADLINE_S=30 "$BIN" "$RES" >/dev/null 2>&1; }
+    refresh && exit 0                                     # success: no pmset call
+    # D3 (2026-12-21): since 12-07 the log had 1,873 failure lines: 1,826 in dark wake, 32 unknown, 15 awake.
+    # In a dark wake (maintenance wake, often no network) a failure is noise: no line, no more tries, exit 0.
+    # Other states (awake, unknown) keep all tries and the line, so a real failure is not lost.
     # The state is the last Sleep/Wake/DarkWake line of `pmset -g log` (read only on a failure).
+    [ "$(power_state)" = dark-wake ] && exit 0
+    while [ "$i" -lt "$tries" ]; do
+      sleep $(( i * 5 )); i=$((i + 1))
+      refresh && exit 0
+    done
     state=$(power_state)
     echo "$(date '+%Y-%m-%dT%H:%M:%S%z') az-token-keepwarm: refresh failed after $tries tries (power: $state)" >&2
     exit 1

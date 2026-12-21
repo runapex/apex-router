@@ -240,7 +240,21 @@ def keepwarm_env(env, tmp_path):
     bindir = tmp_path / ".local" / "bin"
     bindir.mkdir(parents=True, exist_ok=True)
     shutil.copy(SCRIPT, bindir / "az-token-cached")
-    return {**env, "AZ_KEEPWARM_NO_LOAD": "1", "PATH": f"{tmp_path}:{env['PATH']}"}
+    # default power state "awake": a test must not depend on the real pmset of the host
+    awake = fake_pmset(tmp_path, ["2026-12-21 10:25:54 -0800 Wake                \tWake from Deep Idle"],
+                       name="awake-pmset")
+    return {**env, "AZ_KEEPWARM_NO_LOAD": "1", "PATH": f"{tmp_path}:{env['PATH']}",
+            "AZ_KEEPWARM_PMSET": str(awake)}
+
+
+def fake_pmset(tmp_path, lines, name="fake-pmset", mark=None):
+    """A fake `pmset -g log`. With mark, each call appends one line to that file."""
+    log = tmp_path / f"{name}.log"
+    log.write_text("".join(l + "\n" for l in lines))
+    fake = tmp_path / name
+    fake.write_text("#!/bin/sh\n" + (f"echo call >> '{mark}'\n" if mark else "") + f"cat '{log}'\n")
+    fake.chmod(0o755)
+    return fake
 
 
 def test_keepwarm_run_retries_a_failed_refresh_at_once(env, tmp_path):
@@ -295,21 +309,75 @@ def test_refresh_that_returns_too_short_a_token_fails(env):
 
 # ---- D3 (2026-10-28): the failure line names the power state ---------------------------------------------
 
-@pytest.mark.parametrize("last,word", [("DarkWake", "dark-wake"), ("Wake", "awake"), ("Sleep", "unknown"), ("", "unknown")])
+@pytest.mark.parametrize("last,word", [("Wake", "awake"), ("Sleep", "unknown"), ("", "unknown")])
 def test_keepwarm_failure_line_names_the_power_state(env, tmp_path, last, word):
     e = keepwarm_env(env, tmp_path)
-    fake = tmp_path / "fake-pmset"
     lines = ["2026-10-28 02:11:00 -0700 Sleep                \tEntering Sleep"]
     if last:
         lines.append(f"2026-10-28 02:11:20 -0700 {last:<20}\tsomething")
-    fake.write_text("#!/bin/sh\nprintf '%s\\n' " + " ".join(f"'{l}'" for l in lines) + "\n")
-    fake.chmod(0o755)
+    fake = fake_pmset(tmp_path, lines)
     p = subprocess.run(["bash", str(KEEPWARM), "run"], env={**e, "FAKE_SLEEP": "0", "FAKE_FAIL": "1",
                        "AZ_KEEPWARM_TRIES": "1", "AZ_KEEPWARM_PMSET": str(fake)},
                        capture_output=True, text=True, timeout=60)
-    want = word if last != "Sleep" else "unknown"
-    assert p.returncode == 1 and p.stderr.strip().endswith(f"(power: {want})"), p.stderr
+    assert p.returncode == 1 and p.stderr.strip().endswith(f"(power: {word})"), p.stderr
     assert "TOK" not in p.stderr
+
+
+# ---- D3 (2026-12-21): a failure in dark wake writes no line and stops after the first try ----------------
+
+PMSET_DARK = ["2026-12-19 09:00:00 -0800 Sleep               \tEntering Sleep state due to 'Idle Sleep'",
+              "2026-12-19 09:00:00 -0800 DarkWake            \tDarkWake from Deep Idle [CDNP] : due to RTC"]
+
+
+def test_keepwarm_dark_wake_failure_is_silent_after_one_try(env, tmp_path):
+    e = keepwarm_env(env, tmp_path)
+    t = time.monotonic()
+    p = subprocess.run(["bash", str(KEEPWARM), "run"], env={**e, "FAKE_SLEEP": "0", "FAKE_FAIL": "1",
+                       "AZ_KEEPWARM_PMSET": str(fake_pmset(tmp_path, PMSET_DARK))},   # default 3 tries
+                       capture_output=True, text=True, timeout=60)
+    assert (p.returncode, p.stdout, p.stderr) == (0, "", "") and calls(env) == 1
+    assert time.monotonic() - t < 4                            # no 5 s retry pause
+
+
+@pytest.mark.parametrize("lines,word", [
+    (["2026-12-21 10:25:54 -0800 Wake                \tWake from Deep Idle"], "awake"),
+    ([], "unknown"),
+])
+def test_keepwarm_awake_or_unknown_failure_keeps_all_tries_and_the_line(env, tmp_path, lines, word):
+    e = keepwarm_env(env, tmp_path)
+    mark = tmp_path / "pmset-calls"
+    p = subprocess.run(["bash", str(KEEPWARM), "run"], env={**e, "FAKE_SLEEP": "0", "FAKE_FAIL": "1",
+                       "AZ_KEEPWARM_TRIES": "2",
+                       "AZ_KEEPWARM_PMSET": str(fake_pmset(tmp_path, lines, mark=mark))},
+                       capture_output=True, text=True, timeout=60)
+    assert p.returncode == 1 and p.stdout == "" and calls(env) == 2
+    assert p.stderr.count("\n") == 1 and p.stderr.strip().endswith(f"after 2 tries (power: {word})"), p.stderr
+    assert mark.read_text().count("call") == 2                 # read after try 1 and again for the line
+
+
+def test_keepwarm_success_makes_no_pmset_call(env, tmp_path):
+    e = keepwarm_env(env, tmp_path)
+    mark = tmp_path / "pmset-calls"
+    p = subprocess.run(["bash", str(KEEPWARM), "run"], env={**e, "FAKE_SLEEP": "0",
+                       "AZ_KEEPWARM_PMSET": str(fake_pmset(tmp_path, PMSET_DARK, mark=mark))},
+                       capture_output=True, text=True, timeout=60)
+    assert (p.returncode, p.stdout, p.stderr) == (0, "", "") and calls(env) == 1
+    assert not mark.exists()
+
+
+@pytest.mark.parametrize("before,word", [("DarkWake", "dark-wake"), ("Wake", "awake"), ("Sleep", "unknown")])
+def test_keepwarm_wake_requests_is_not_a_wake_line(env, tmp_path, before, word):
+    """pmset writes "Wake Requests" at each sleep: it must not count as the newest Wake."""
+    e = keepwarm_env(env, tmp_path)
+    lines = [f"2026-12-21 10:23:34 -0800 {before:<20}\tsomething",
+             "2026-12-21 10:23:36 -0800 Wake Requests       \t[process=mDNSResponder request=Maintenance]"]
+    p = subprocess.run(["bash", str(KEEPWARM), "run"], env={**e, "FAKE_SLEEP": "0", "FAKE_FAIL": "1",
+                       "AZ_KEEPWARM_TRIES": "1", "AZ_KEEPWARM_PMSET": str(fake_pmset(tmp_path, lines))},
+                       capture_output=True, text=True, timeout=60)
+    if word == "dark-wake":
+        assert (p.returncode, p.stderr) == (0, "")
+    else:
+        assert p.returncode == 1 and p.stderr.strip().endswith(f"(power: {word})"), p.stderr
 
 
 def test_keepwarm_failure_line_survives_a_missing_pmset(env, tmp_path):
