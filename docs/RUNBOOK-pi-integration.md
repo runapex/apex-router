@@ -691,6 +691,22 @@ For `thin` and `same_judge`, `proposed` is the current value. Why: the nightly j
 3. Apply a `proposed` value only when the state of its point is `ok`.
 4. Set the value by hand in `~/.apex-router/models.json` (`route_arms`).
 
+### Job record: outside sources
+
+`apex-router job-record build` joins two outside sources into each pi job row. The fields hold codes and numbers only.
+
+| Field | Source | Value |
+|---|---|---|
+| `outcome_out` | `labels/job_outcomes_outside.jsonl` (`judge:gpt`) | `success`, `partial`, `fail`; a bad value gives `null` |
+| `labeler_out` | the same row | the id of the judge; a value that is not an id gives `null` |
+| `xval_first` | the xval jobs of the job branch (`outcome:xval`) | `GO` or `NO-GO` of the earliest xval job with a verdict; `null` when none has one |
+| `xval_rounds` | the same xval jobs | the count of these xval jobs |
+
+The job branch is `git_branch` in `meta.json`, else `apexjob/<last folder of cwd>`. Only a job in a worktree (`/pi-jobs-wt/`) has a branch.
+An xval job joins when its `kind` is `xval`, its `branch` is equal to the job branch, and it was created after the job started.
+The verdict comes from `result.md` (`agent_runs._verdict`). The build reads each `result.md` one time, only for an xval job that joins.
+A missing file or a bad row gives no field. It does not stop the build.
+
 ### Job record: RSI core status
 
 `apex-router rsi status [--since DAYS] [--json] [--no-ledger]` reads `labels/job_record.jsonl`.
@@ -708,7 +724,22 @@ Design: `docs/research/2026-12-21-rsi-core.md`. The output holds codes and numbe
 | `L0` | shadow lever. Evidence: jobs with a prediction and a label, share that agrees. |
 | `L1` | an arm has fewer than 10 jobs with an `outcome` label |
 | `L2` | each arm has 10 or more labelled jobs |
-| `L3-ready` | each arm also has 30 or more outside labels (`git`: `kept`, `reverted`, `fixed_later`) |
+| `L3-ready` | each arm also has 30 or more jobs with an outside label |
+
+| Outside source, in order | Counts when |
+|---|---|
+| `outcome:git` | `git` is `kept`, `reverted` or `fixed_later` |
+| `outcome:xval` | `xval_first` is `GO` or `NO-GO` |
+| `judge:gpt` | `outcome_out` is valid and `labeler_out` is not of the family of the model of the job (rule of `same_judge`) |
+
+| Arm column | Value |
+|---|---|
+| `out` | jobs with 1 or more outside sources (the L3 gate counts this value) |
+| `git`, `xval`, `gpt` | jobs with each source (`out_git`, `out_xval`, `out_gpt` in the JSON) |
+| `osucc` | share of `out` where the first source in the order above says `kept`, `GO` or `success` |
+
+The line `agree inside/judge:gpt k of n` shows each arm lever. n is the count of jobs with an `outcome` label and a `judge:gpt` label that counts. k is the count where `outcome` is equal to `outcome_out`.
+A low share means that the inside label is not a safe gate.
 
 | Next code | Meaning |
 |---|---|
