@@ -272,6 +272,16 @@ def test_pmset_log_has_a_5_s_limit(monkeypatch):
     assert seen == {"cmd": ["pmset", "-g", "log"], "timeout": 5}
 
 
+def test_pmset_log_of_a_failed_pmset_is_empty(monkeypatch):
+    # a part of the log can end at an old Wake line: the state must be "unknown", not "awake"
+    def fake_run(cmd, **k):
+        return subprocess.CompletedProcess(cmd, 1, stdout=PMSET + WAKE, stderr="")
+    monkeypatch.setattr(lc.subprocess, "run", fake_run)
+    assert lc._pmset_log() == "" and lc.power_state() == "unknown"
+    monkeypatch.setattr(lc.subprocess, "run", lambda cmd, **k: subprocess.CompletedProcess(cmd, 0, stdout=PMSET + WAKE, stderr=""))
+    assert lc._pmset_log() == PMSET + WAKE
+
+
 # ---- probe ----
 
 @pytest.fixture

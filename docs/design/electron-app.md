@@ -24,7 +24,7 @@ and the plists on the owner Mac (names and `ProgramArguments` only). This table 
 | `com.apex-router.mesh-worker` | `~/.local/bin/apex-router mesh worker` | RunAtLoad, KeepAlive | `mesh/launchd.py` |
 | `com.ornith.worker`, `com.ornith.overnight` | `<venv>/python -m apex_router.ornith.*` | idle / 01:30 | `--ornith-serve` |
 | `com.apex.ornith-drain`, `com.apex.ornith-daily` | other venv / `~/.apex-router/daily_report.sh` | KeepAlive / calendar | by hand (owner) |
-| `com.apex.az-token-keepwarm` | `/bin/bash ~/.local/bin/az-token-keepwarm run` | every 60 s | `--az-keepwarm` |
+| `com.apex.az-token-keepwarm` | `/bin/bash ~/.local/bin/az-token-keepwarm run` | every 60 s; a failure in dark wake stops after one try and writes no log line | `--az-keepwarm` |
 | `com.apex.ollama-keepwarm` | `scripts/ollama-keepwarm.sh` | every 240 s | `--ollama-keepwarm` |
 
 Finding: the owner plists point at three different Python homes (dev checkout venv, `~/.local/bin`,

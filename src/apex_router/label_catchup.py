@@ -66,7 +66,7 @@ def _pmset_log() -> str:
     """Output of `pmset -g log`, 5 s limit. Any error gives an empty text (power state "unknown")."""
     try:
         p = subprocess.run(["pmset", "-g", "log"], capture_output=True, text=True, timeout=PMSET_TIMEOUT)
-        return p.stdout
+        return p.stdout if p.returncode == 0 else ""       # a failed pmset: its output can be a part of the log
     except (OSError, subprocess.SubprocessError, ValueError):
         return ""
 
