@@ -485,6 +485,29 @@ Thinking arm (after the model arm, with a second, independent random number):
 
 Measured: opus workers at thinking `medium` and `high` had the same success (0.40 and 0.42). The cost for each success at `medium` was half.
 
+Turn arm (`pickTurnArm` in `lib/routearm.ts`, with a third, independent random number):
+
+| Condition | Arm | Effect |
+|---|---|---|
+| agent `worker`, kind `pi`, random < `worker_turn_steer` (0.5) | `turn-steer` | the child gets `APEX_AGENT_TURN_STEER=60` |
+| the same condition, random ≥ `worker_turn_steer` | `turn-keep` | no change |
+| `APEX_ROUTE_AB=0`, or all other spawns | `none` | no change |
+| an error in the choice | `error` | no change |
+
+Measured on 868 labelled worker jobs: success 0.61 below 20 turns, 0.32 at 60 to 99 turns, 0.18 at 100 turns or more. Jobs with 60 or more turns take 63 % of the worker cost.
+The test: does a check message at turn 60 lower the cost of the jobs that do not succeed, and keep the success rate?
+
+1. The child counts its assistant messages, as the manager counts `usage.turns`. After a resume, it starts from `usage.turns` in `meta.json`.
+2. At turn 60 (or at the next turn that calls a tool), the child writes `<job dir>/turn_steer.json` (`{at, turn}`) one time.
+3. The child then sends one steer (`apex-turn-check`): finish in 10 turns or fewer, else write the final report (DONE, NOT DONE, NEXT STEP).
+4. The manager copies `at` to `meta.json` as `turn_steer_at`.
+
+The steer never blocks a tool call. A job after the cost soft cap (`steer.json`) gets no turn check.
+A child never passes `APEX_AGENT_TURN_STEER` to its own sub-agents. A sub-agent gets only its own turn arm.
+A bad value (not a whole number from 1 to 10000) gives no steer. An error in the arm choice never stops a spawn.
+For `turn-steer`, the `agent_spawn` text has one more line: `turn arm turn-steer: one check message at turn 60 (…)`.
+Compare the arms with `apex-router job-record report --by turn_arm`.
+
 Route table: the model ids and the probabilities are data. The built-in table is `DEFAULT_ROUTE_TABLE` in `lib/routearm.ts`. It is equal to `route_arms` in `src/apex_router/model_registry.py` (`DEFAULTS`). A node test makes sure that the two are equal.
 `lib/routetable.ts` reads `route_arms` from `~/.apex-router/models.json` (`APEX_MODEL_REGISTRY` moves the file) at each spawn.
 
@@ -499,6 +522,7 @@ Route table: the model ids and the probabilities are data. The built-in table is
 | `worker_sonnet_test` | 0.5 | probability of rule f |
 | `heavy_opus` | 0.5 | probability of rule g |
 | `worker_think_medium` | 0.5 | probability of `think-medium` |
+| `worker_turn_steer` | 0.5 | probability of `turn-steer` |
 
 A probability must be a number from 0 to 1. A model id must be a string that is not empty. Each bad or missing key gets the built-in value. A file that is missing or bad gives the built-in table.
 
@@ -514,6 +538,8 @@ Fields in `meta.json`:
 | `route_eligible` | `true` when the agent is `worker` and the task names a test command |
 | `parent_model` | the model id of the parent at spawn |
 | `think_arm` | `think-medium`, `think-keep`, `none` or `error` |
+| `turn_arm` | `turn-steer`, `turn-keep`, `none` or `error` |
+| `turn_steer_at` | the time (ms) of the turn-check steer (`turn-steer` jobs that reached turn 60) |
 | `brief_steps` | the number of numbered steps in the task (`pi` jobs) |
 | `brief_chars` | the number of characters in the task (`pi` jobs) |
 

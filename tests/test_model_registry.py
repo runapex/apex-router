@@ -193,8 +193,10 @@ class TestModelRegistry(unittest.TestCase):
     def test_route_arms_defaults_are_valid(self):
         ra = model_registry.DEFAULTS["route_arms"]
         self.assertEqual(set(ra), {"model_sonnet", "model_opus", "model_fable", "model_haiku", "scout_haiku",
-                                   "scout_sonnet", "worker_sonnet_test", "heavy_opus", "worker_think_medium"})
-        for k in ("scout_haiku", "scout_sonnet", "worker_sonnet_test", "heavy_opus", "worker_think_medium"):
+                                   "scout_sonnet", "worker_sonnet_test", "heavy_opus", "worker_think_medium",
+                                   "worker_turn_steer"})
+        for k in ("scout_haiku", "scout_sonnet", "worker_sonnet_test", "heavy_opus", "worker_think_medium",
+                  "worker_turn_steer"):
             self.assertIsInstance(ra[k], float, k)
             self.assertTrue(0.0 <= ra[k] <= 1.0, k)
         # the model ids are the tier ids with the foundry prefix

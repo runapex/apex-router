@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Fake `pi --mode json -p` child for the job-manager tests. Writes scripted JSONL events to stdout.
-// argv[2] = mode: commit | spend-notext | proxy-502 | report-then-502 | spend-big-final | xval-truncate | xval-rotate | self-steer | xval-stderr | spend | spend-ignore | normal | slow | silent | crash | grandchild | ignore-term | term-spawn | error | recover-429 | fail-429
+// argv[2] = mode: turn-env | commit | spend-notext | proxy-502 | report-then-502 | spend-big-final | xval-truncate | xval-rotate | self-steer | xval-stderr | spend | spend-ignore | normal | slow | silent | crash | grandchild | ignore-term | term-spawn | error | recover-429 | fail-429
 import { spawn } from "node:child_process";
 import { appendFileSync, existsSync, renameSync, truncateSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -53,6 +53,15 @@ if (mode === "xval-stderr") {
 if (mode === "self-steer") {
   writeFileSync(join(process.env.APEX_AGENT_JOB_DIR, "steer.json"), JSON.stringify({ kind: "soft_cap", message: "COST LIMIT", at: 4242 }));
   msg("SALVAGE REPORT: self-steered"); out({ type: "agent_end" }); process.exit(0);
+}
+// turn-env: records APEX_AGENT_TURN_STEER in <job dir>/turn_env.txt ("-" when unset); with the variable it writes
+// turn_steer.json as the child turn check does, then a final report, exit 0.
+if (mode === "turn-env") {
+  const dir = process.env.APEX_AGENT_JOB_DIR;
+  const v = process.env.APEX_AGENT_TURN_STEER;
+  writeFileSync(join(dir, "turn_env.txt"), v ?? "-");
+  if (v) writeFileSync(join(dir, "turn_steer.json"), JSON.stringify({ at: 4343, turn: Number(v) }));
+  msg("FINAL REPORT: turn env"); out({ type: "agent_end" }); process.exit(0);
 }
 // xval-truncate: big stderr, then stderr.log is truncated to 0; small progress after that, then the result (F2).
 // xval-rotate: big stderr, then stderr.log is renamed away (missing for 600 ms); a new small stderr.log grows (F2).

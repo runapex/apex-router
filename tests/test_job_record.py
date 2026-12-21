@@ -343,3 +343,19 @@ def test_units_rank_uses_the_unrounded_interval(jr):
     assert (cells["m-low"]["rank"], cells["m-high"]["rank"]) == ("worst", "best")
     assert "_ci" not in cells["m-low"]
 
+
+
+# --- turn arm (A/B test: one turn-check steer at turn 60) ---
+
+def test_turn_arm_and_turn_steer_at_reach_the_row_and_the_report(jr):
+    _job(jr, "j1", turn_arm="turn-steer", turn_steer_at=1_700_000_123_456)
+    _job(jr, "j2", turn_arm="turn-keep")
+    _job(jr, "j3", turn_arm="PRIVATE BRIEF /srv/x.txt", turn_steer_at="at turn 60")
+    jr.build()
+    rows = _rows(jr)
+    assert (rows["j1"]["turn_arm"], rows["j1"]["turn_steer_at"]) == ("turn-steer", 1_700_000_123_456)
+    assert rows["j2"]["turn_arm"] == "turn-keep" and "turn_steer_at" not in rows["j2"]
+    assert "turn_arm" not in rows["j3"] and "turn_steer_at" not in rows["j3"]
+    assert "turn_arm" in jr.BY and {"turn_arm", "turn_steer_at"} <= set(jr.META_FIELDS)
+    rep = jr.report(by="turn_arm")
+    assert {g["turn_arm"] for g in rep["groups"]} == {"turn-steer", "turn-keep", "-"}

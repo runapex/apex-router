@@ -24,6 +24,8 @@ import { closeSync, existsSync, fstatSync, mkdirSync, opendirSync, openSync, rea
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 
+import { TURN_STEER_AT } from "./routearm.ts";
+
 export type JobState = "queued" | "queued(pressure)" | "running" | "done" | "failed" | "killed" | "timed_out(idle)" | "timed_out(wall)" | "killed(cost)";
 export const FINAL: ReadonlySet<string> = new Set(["done", "failed", "killed", "timed_out(idle)", "timed_out(wall)", "killed(cost)"]);
 
@@ -58,6 +60,8 @@ export type Spec = {
 	brief_chars?: number;
 	/** Thinking arm of the A/B test (lib/routearm.ts pickThinkArm). */
 	think_arm?: string;
+	/** Turn arm of the A/B test (lib/routearm.ts pickTurnArm). "turn-steer" gives the child APEX_AGENT_TURN_STEER. */
+	turn_arm?: string;
 	/** Local brief classifier, shadow mode (lib/routeclassifier.ts): recorded, used by no decision. */
 	pred_xclass?: string;
 	pred_test_oracle?: string;
@@ -112,6 +116,8 @@ export type Meta = {
 	notified?: boolean;
 	/** Time the soft-cap message was written to steer.json (85 % of max_cost). */
 	soft_cap_at?: number;
+	/** Time the child wrote turn_steer.json (turn arm "turn-steer": the one turn-check message). */
+	turn_steer_at?: number;
 	/** Cost when the soft cap fired. */
 	soft_cap_cost?: number;
 	/** A2: time of the final turn (assistant message with stopReason "stop") after the soft cap. The report exists,
@@ -158,6 +164,8 @@ export type Meta = {
 	brief_chars?: number;
 	/** Thinking arm of the A/B test (lib/routearm.ts pickThinkArm). */
 	think_arm?: string;
+	/** Turn arm of the A/B test (lib/routearm.ts pickTurnArm). "turn-steer" gives the child APEX_AGENT_TURN_STEER. */
+	turn_arm?: string;
 	/** Local brief classifier, shadow mode (lib/routeclassifier.ts): recorded, used by no decision. */
 	pred_xclass?: string;
 	pred_test_oracle?: string;
@@ -212,6 +220,97 @@ export function childSelfSteer(dir: string | undefined, cost: number, maxCost: n
 	if (!dir || costAction(cost, maxCost, false) === "none" || readSteer(dir)) return false;
 	writeSteer(dir, at, `child-${process.pid}`);
 	return true;
+}
+
+/** Turn arm (lib/routearm.ts pickTurnArm). The parent gives a "turn-steer" child TURN_STEER_ENV; the child sends
+ *  one turn-check steer at that turn and writes TURN_STEER_FILE ({at, turn}) once. The manager copies `at` to
+ *  meta.json as turn_steer_at. The steer never blocks a tool call. */
+export const TURN_STEER_ENV = "APEX_AGENT_TURN_STEER";
+export const TURN_STEER_FILE = "turn_steer.json";
+export function turnCheckMessage(turn: number): string {
+	return `TURN CHECK: this job is at turn ${turn}. Jobs that go above 60 turns succeed less often. `
+		+ "If you can complete the task in 10 turns or fewer, complete it. "
+		+ "If not, stop the work now and write your final report: DONE, NOT DONE, NEXT STEP. The caller then splits the rest.";
+}
+
+/** Child side: the turn of the one turn-check steer, or undefined (no steer). Fail safe: the value must be a whole
+ *  number from 1 to 10000, and APEX_AGENT_JOB_DIR must belong to this job (its last segment is APEX_AGENT_JOB), so
+ *  a value that an old parent copied from its own env does not count. */
+export function childTurnSteerAt(env: NodeJS.ProcessEnv): number | undefined {
+	const v = env[TURN_STEER_ENV] ?? "";
+	const id = env.APEX_AGENT_JOB ?? "";
+	const dir = env.APEX_AGENT_JOB_DIR;
+	if (!/^[0-9]{1,5}$/.test(v) || !id || !dir || basename(dir) !== id) return undefined;
+	const n = Number(v);
+	return n >= 1 && n <= 10_000 ? n : undefined;
+}
+
+/** The turn steer of a job dir, or null. */
+export function readTurnSteer(dir: string | undefined): { at: number; turn: number } | null {
+	if (!dir) return null;
+	try {
+		const s = JSON.parse(readFileSync(join(dir, TURN_STEER_FILE), "utf8"));
+		return typeof s?.at === "number" && typeof s?.turn === "number" ? s : null;
+	} catch {
+		return null;
+	}
+}
+
+/** Child side: at turn >= steerAt, write turn_steer.json once (only when none exists). Returns true when it wrote
+ *  the file: the caller then sends the one steer. A job after the cost soft cap (steer.json) gets no turn check. */
+export function childTurnSteer(dir: string | undefined, turn: number, steerAt: number | undefined, at: number): boolean {
+	if (!dir || steerAt === undefined || turn < steerAt || readTurnSteer(dir) || readSteer(dir)) return false;
+	const p = join(dir, TURN_STEER_FILE);
+	const tmp = `${p}.child-${process.pid}.tmp`;
+	writeFileSync(tmp, JSON.stringify({ at, turn }));
+	renameSync(tmp, p);
+	return true;
+}
+
+/** Child side: the turns the manager counted before this process started (usage.turns in meta.json; > 0 after a
+ *  resume). A failure gives 0. */
+export function childTurnsBefore(dir: string | undefined): number {
+	if (!dir) return 0;
+	try {
+		const n = JSON.parse(readFileSync(join(dir, "meta.json"), "utf8"))?.usage?.turns;
+		return Number.isInteger(n) && n > 0 ? n : 0;
+	} catch {
+		return 0;
+	}
+}
+
+/** Child side of the turn arm: a message_end handler, or null (no APEX_AGENT_TURN_STEER, a bad value, no job dir).
+ *  It counts turns as the manager does (each assistant message; the count before a resume comes from meta.json).
+ *  At the first assistant message at or after the steer turn that goes on (stopReason "toolUse"), it writes
+ *  turn_steer.json and calls send once. It never blocks. A failure ends the turn check (one try only). Never throws. */
+export function makeTurnSteer(env: NodeJS.ProcessEnv, send: (content: string) => void, now: () => number = Date.now, root: string = DEFAULT_ROOT): ((message: unknown) => void) | null {
+	let steerAt: number | undefined;
+	let dir: string | undefined;
+	let turns = 0;
+	try {
+		steerAt = childTurnSteerAt(env);
+		if (steerAt === undefined) return null;
+		dir = childCostCap(env, root).dir;
+		if (!dir) return null;
+		turns = childTurnsBefore(dir);
+	} catch {
+		return null;
+	}
+	let sent = false;
+	return (message: unknown) => {
+		try {
+			const msg = message as { role?: string; stopReason?: string } | null;
+			if (sent || msg?.role !== "assistant") return;
+			turns++;
+			// A final message ends the run: a steer then reaches nobody. Wait for a turn that goes on.
+			if (msg.stopReason !== "toolUse") return;
+			if (!childTurnSteer(dir, turns, steerAt, now())) return;
+			sent = true;
+			send(turnCheckMessage(turns));
+		} catch {
+			sent = true;
+		}
+	};
 }
 
 /** Child side (F1): the job dir and budget of this child, also under a parent with old code.
@@ -353,7 +452,7 @@ export function readPressure(path = join(homedir(), ".apex-router", "pressure.js
  *  inherited env: a plain child (no maxDepth) gets max = its depth, so it cannot spawn; a child with
  *  maxDepth N may nest N - 1 more levels. Hard ceiling MAX_TREE_DEPTH, and bad inputs mean "leaf". */
 export const MAX_TREE_DEPTH = 3;
-export function childEnv(env: NodeJS.ProcessEnv, jobId: string, maxDepth?: number, jobDir?: string, maxCost?: number): NodeJS.ProcessEnv {
+export function childEnv(env: NodeJS.ProcessEnv, jobId: string, maxDepth?: number, jobDir?: string, maxCost?: number, turnSteer?: number): NodeJS.ProcessEnv {
 	const parent = Number(env.APEX_AGENT_DEPTH ?? "0");
 	const depth = Math.min((Number.isInteger(parent) && parent >= 0 ? parent : MAX_TREE_DEPTH) + 1, MAX_TREE_DEPTH + 1);
 	const extra = maxDepth !== undefined && Number.isInteger(maxDepth) && maxDepth > 1 ? maxDepth - 1 : 0;
@@ -363,6 +462,8 @@ export function childEnv(env: NodeJS.ProcessEnv, jobId: string, maxDepth?: numbe
 	else delete out.APEX_AGENT_JOB_DIR; // never inherit the parent's job dir (it would read the parent's steer)
 	if (maxCost !== undefined && Number.isFinite(maxCost)) out.APEX_AGENT_MAX_COST = String(maxCost);
 	else delete out.APEX_AGENT_MAX_COST; // never inherit the parent's budget
+	if (turnSteer !== undefined && Number.isInteger(turnSteer) && turnSteer > 0) out[TURN_STEER_ENV] = String(turnSteer);
+	else delete out[TURN_STEER_ENV]; // never inherit the parent's turn arm (a grandchild gets only its own)
 	return out;
 }
 
@@ -635,6 +736,7 @@ export class JobManager {
 			...(spec.brief_steps !== undefined ? { brief_steps: spec.brief_steps } : {}),
 			...(spec.brief_chars !== undefined ? { brief_chars: spec.brief_chars } : {}),
 			...(spec.think_arm !== undefined ? { think_arm: spec.think_arm } : {}),
+			...(spec.turn_arm !== undefined ? { turn_arm: spec.turn_arm } : {}),
 			...(spec.pred_xclass !== undefined ? { pred_xclass: spec.pred_xclass } : {}),
 			...(spec.pred_test_oracle !== undefined ? { pred_test_oracle: spec.pred_test_oracle } : {}),
 			...(spec.pred_task_type !== undefined ? { pred_task_type: spec.pred_task_type } : {}),
@@ -687,7 +789,7 @@ export class JobManager {
 		try {
 			const child = spawn(cmd!, args, {
 				cwd: m.cwd, detached: true, stdio: ["ignore", out, err],
-				env: childEnv(process.env, m.id, m.max_depth, dir, m.max_cost),
+				env: childEnv(process.env, m.id, m.max_depth, dir, m.max_cost, m.kind === "pi" && m.turn_arm === "turn-steer" ? TURN_STEER_AT : undefined),
 			});
 			pid = child.pid;
 			child.on("error", e => {
@@ -791,10 +893,17 @@ export class JobManager {
 
 	/** F3: the child can write steer.json itself (C1a). Record soft_cap_at from it, so finish() sees the cap.
 	 *  The parent stays the only meta.json writer. */
-	private syncSteer(m: Meta): Meta {
+	private syncSteer(m0: Meta): Meta {
+		const m = this.syncTurnSteer(m0);
 		if (m.soft_cap_at !== undefined) return m;
 		const s = readSteer(this.dir(m.id));
 		return s && typeof s.at === "number" ? { ...m, soft_cap_at: s.at } : m;
+	}
+	/** Turn arm: the child writes turn_steer.json; record turn_steer_at from it (only the parent writes meta.json). */
+	private syncTurnSteer(m: Meta): Meta {
+		if (m.turn_arm !== "turn-steer" || m.turn_steer_at !== undefined) return m;
+		const s = readTurnSteer(this.dir(m.id));
+		return s ? { ...m, turn_steer_at: s.at } : m;
 	}
 
 	tick() {
