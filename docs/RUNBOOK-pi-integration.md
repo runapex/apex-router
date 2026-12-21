@@ -374,7 +374,7 @@ Add the extension:
 
 The extension `apex-filter.ts` rewrites a final report that needs your attention. A small model puts the decision first and keeps the facts.
 In the pilot, the median position of the decision moved from 66 % to 2 % of the text.
-The logic is in `lib/msgfilter.ts` (pure). The guide text of the pilot is the system prompt.
+The logic is in `lib/msgfilter.ts` (pure). The system prompt is `GUIDE_STRICT` for the gate `strict` and the guide text of the pilot (`GUIDE`) for the gate `invented`.
 
 Switch:
 
@@ -418,6 +418,19 @@ The gate rules are a port of the pilot `factcheck.py`, plus a drop check for ids
 | `invented` | No invented fact token. The rewrite can drop a token, for example from the story of the work. | 26 of the 27 eligible passed |
 
 Use `invented` only if a dropped detail is acceptable: the session model also sees the rewrite, not the original.
+
+The gate `strict` has its own guide (`GUIDE_STRICT`): the model changes the order and the sentences, and it keeps each number, id, path, file name and text in backticks.
+Measured on 2026-12-21 on the 27 eligible pilot reports, with 2 new haiku rewrites of each report for each guide:
+
+| Guide | Strict gate passed | Rank by a GPT judge (1 = best of 3, blind, 2 orders) |
+|---|---|---|
+| `GUIDE` (pilot) | 40 of 54 | 1.54 |
+| `GUIDE_STRICT` | 49 of 54 | 1.72 |
+| original report | | 2.74 |
+
+The rank difference between the two guides is in the noise: +0.19, 95 % interval -0.28 to 0.61, n 27.
+With the gate applied (a refused rewrite shows the original), the rank of the shown text was 2.00 with `GUIDE` and 1.83 with `GUIDE_STRICT` (difference -0.17, interval -0.59 to 0.26).
+The data is in `~/dev/ml/rsi/message_filter_pilot/strict_guide/` (local only). There is no score from real use yet.
 
 A code span of the rewrite must be equal to a code span of the original. There is no fallback to the plain text: a rewrite that puts backticks on a plain word keeps the original.
 The filter has no parser for code blocks. A report with code markup is not eligible, and a reply with code markup keeps the original (`reply-code-markup`).

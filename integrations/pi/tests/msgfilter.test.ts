@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
-	DEFAULT_MODEL, eligibility, factDiff, factGate, hasCodeMarkup, factTokens, FilterError, filterEnabled, GUIDE, MAX_TOKENS, modelSpec,
+	DEFAULT_MODEL, eligibility, factDiff, factGate, hasCodeMarkup, factTokens, FilterError, filterEnabled, GUIDE, GUIDE_STRICT, guideFor, MAX_TOKENS, modelSpec,
 	needsAttention, numOccursWhole, occursWhole, parseFilterCmd, replaceText, runFilter, stripReportTags, userMessage,
 	type Deps, type MessageLike, type Reply, type Request,
 } from "../lib/msgfilter.ts";
@@ -106,13 +106,35 @@ test("msgfilter: credential rule keeps every credential word away from the model
 	}
 });
 
+test("msgfilter: the guide follows the gate mode (strict guide for the strict gate, pilot guide for invented)", async () => {
+	assert.equal(guideFor("strict"), GUIDE_STRICT);
+	assert.equal(guideFor("invented"), GUIDE);
+	assert.notEqual(GUIDE_STRICT, GUIDE);
+	for (const [env, want] of [[{}, GUIDE_STRICT], [{ APEX_MSG_FILTER_GATE: "strict" }, GUIDE_STRICT], [{ APEX_MSG_FILTER_GATE: "x" }, GUIDE_STRICT], [{ APEX_MSG_FILTER_GATE: "invented" }, GUIDE]] as const) {
+		const d = deps({ env });
+		await runFilter(msg(REPORT), d);
+		assert.equal(d.calls.length, 1);
+		assert.equal(d.calls[0]!.systemPrompt, want, JSON.stringify(env));
+	}
+	// the strict guide names each token class of the gate, and it has no character that ends the template text
+	for (const w of ["number", "id", "path", "file name", "backticks", "A program compares these items"]) assert.ok(GUIDE_STRICT.includes(w), w);
+	assert.ok(!GUIDE_STRICT.includes("`") && !GUIDE.includes("`"));
+	// rules 1, 2, 7 and 9 of the strict guide are rules 1, 2, 6 and 8 of the pilot guide
+	const rule = (g: string, n: number) => g.split("\n").find(l => l.startsWith(`${n}. `))!.slice(3);
+	assert.equal(rule(GUIDE_STRICT, 1), rule(GUIDE, 1));
+	assert.equal(rule(GUIDE_STRICT, 2), rule(GUIDE, 2));
+	assert.equal(rule(GUIDE_STRICT, 7), rule(GUIDE, 6));
+	assert.equal(rule(GUIDE_STRICT, 9), rule(GUIDE, 8));
+});
+
 test("msgfilter: request has the guide, the report tags, maxTokens and no temperature or thinking", async () => {
 	const d = deps();
 	await runFilter(msg(REPORT), d);
 	assert.equal(d.calls.length, 1);
 	const req = d.calls[0]!;
-	assert.equal(req.systemPrompt, GUIDE);
+	assert.equal(req.systemPrompt, GUIDE_STRICT); // the default gate is "strict"
 	assert.ok(GUIDE.startsWith("You edit one report that an AI coding agent wrote for its user."));
+	assert.ok(GUIDE_STRICT.startsWith("You edit one report that an AI coding agent wrote for its user."));
 	assert.equal(req.user, `<report>\n${REPORT}\n</report>`);
 	assert.equal(req.user, userMessage(REPORT));
 	assert.equal(req.maxTokens, MAX_TOKENS);
