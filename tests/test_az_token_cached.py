@@ -355,6 +355,30 @@ def test_keepwarm_awake_or_unknown_failure_keeps_all_tries_and_the_line(env, tmp
     assert mark.read_text().count("call") == 2                 # read after try 1 and again for the line
 
 
+@pytest.mark.parametrize("tail", ["exit 1", "kill -9 $$", "sleep 20"])
+def test_keepwarm_partial_pmset_output_is_unknown_not_dark_wake(env, tmp_path, tail):
+    # xval q0um: a pmset that prints a DarkWake line and then fails or stalls gave "dark-wake" and hid the failure
+    e = keepwarm_env(env, tmp_path)
+    fake = tmp_path / "part-pmset"
+    fake.write_text("#!/bin/sh\n" + "".join(f"echo '{l}'\n" for l in PMSET_DARK) + tail + "\n")
+    fake.chmod(0o755)
+    p = subprocess.run(["bash", str(KEEPWARM), "run"], env={**e, "FAKE_SLEEP": "0", "FAKE_FAIL": "1",
+                       "AZ_KEEPWARM_TRIES": "1", "AZ_KEEPWARM_PMSET": str(fake)},
+                       capture_output=True, text=True, timeout=60)
+    assert p.returncode == 1 and p.stdout == ""
+    assert p.stderr.count("\n") == 1 and p.stderr.strip().endswith("after 1 tries (power: unknown)"), p.stderr
+
+
+def test_keepwarm_log_with_no_valid_line_is_unknown(env, tmp_path):
+    e = keepwarm_env(env, tmp_path)
+    bad = ["DarkWake", "garbage DarkWake            \tx", "2026-12-19 09:00:00 -0800 DarkWakeX           \tx",
+           "2026-12-19 09:00:00 -0800 Wake Requests       \t[process=x]", " 2026-12-19 09:00:00 -0800 DarkWake            \tx"]
+    p = subprocess.run(["bash", str(KEEPWARM), "run"], env={**e, "FAKE_SLEEP": "0", "FAKE_FAIL": "1",
+                       "AZ_KEEPWARM_TRIES": "1", "AZ_KEEPWARM_PMSET": str(fake_pmset(tmp_path, bad))},
+                       capture_output=True, text=True, timeout=60)
+    assert p.returncode == 1 and p.stderr.strip().endswith("(power: unknown)"), p.stderr
+
+
 def test_keepwarm_success_makes_no_pmset_call(env, tmp_path):
     e = keepwarm_env(env, tmp_path)
     mark = tmp_path / "pmset-calls"

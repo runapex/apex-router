@@ -44,7 +44,7 @@ power_state() {
   last=$(perl -e 'alarm 5; exec { $ARGV[0] } @ARGV' "${cmd[@]}" 2>/dev/null \
          | grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:]{8} [+-][0-9]{4} (Sleep|Wake|DarkWake)[[:space:]]{2}' \
          | tail -n 1 \
-         | awk '{print $4}') || true
+         | awk '{print $4}') || last=""       # a failed or stopped pmset gives "unknown": its output can be a part of the log
   case "$last" in
     DarkWake) echo dark-wake ;;
     Wake) echo awake ;;
