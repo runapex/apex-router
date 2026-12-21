@@ -1,0 +1,282 @@
+"""RSI core, step S1: lever registry, evidence, level and next requirement for each lever. Report only.
+
+Design: docs/research/2026-12-21-rsi-core.md. This command reads ``labels/job_record.jsonl``. It changes no
+route table and no share. The only file that it writes is the ledger ``labels/rsi_ledger.jsonl`` (one row for
+each lever whose level or kind of next requirement changed; ``--no-ledger`` writes nothing).
+
+Lever kinds:
+  arm     the harness picks one arm for each job with a fixed share (route arm, think arm, turn arm).
+  shadow  the harness records a value; no decision uses it (brief classifier: ``pred_xclass`` against ``xclass``).
+
+Levels of an arm lever (S1 never applies a change):
+  L1        an arm has fewer than MIN_LABELLED jobs with an inside label (``outcome``)
+  L2        each arm has MIN_LABELLED or more labelled jobs
+  L3-ready  each arm also has MIN_OUTSIDE or more jobs with an outside label (``git``: kept, reverted, fixed_later)
+A shadow lever is L0. ``same_judge`` (route_bandit) is a flag only; the L3 gate counts outside labels only.
+
+Next requirement (code): ``need_labelled:<arm>:<k>``, ``need_outside:<arm>:<k>``, ``owner_decision``, ``none``.
+The arm in a need code is the arm with the largest gap (the first arm on a tie).
+
+No text: each value comes through ``job_record._key`` or is a constant of this module. Codes and numbers only.
+
+Usage:  apex-router rsi status [--since DAYS] [--json] [--no-ledger]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+from . import job_record as jr
+from . import route_bandit as rb
+
+MIN_LABELLED = 10                    # L1 -> L2 gate (inside label, each arm)
+MIN_OUTSIDE = 30                     # L2 -> L3 gate (outside label, each arm)
+OUTSIDE_VALUES = ("kept", "reverted", "fixed_later")
+OUTSIDE_SOURCE = "outcome:git"
+LEDGER_NAME = "rsi_ledger.jsonl"
+
+_POINT_SCOPE = {"scout": ("scout",), "worker_test": ("worker",), "heavy": ("worker", "reviewer"), "think": ("worker",)}
+
+
+def _arm_test(field: str, value: str):
+    return lambda r: jr._key(r.get(field)) == value
+
+
+def _levers() -> tuple[dict, ...]:
+    out = []
+    for name, field, arms in rb.POINTS:          # the route points of the route bandit (arm tests reused)
+        out.append({"name": name, "kind": "arm", "scope": _POINT_SCOPE.get(name, ("worker",)), "field": field,
+                    "arms": tuple(a for a, _t in arms), "_tests": tuple(t for _a, t in arms), "point": name})
+    turn = ("turn-steer", "turn-keep")
+    out.append({"name": "turn", "kind": "arm", "scope": ("worker",), "field": "turn_arm", "arms": turn,
+                "_tests": tuple(_arm_test("turn_arm", a) for a in turn), "point": None})
+    out.append({"name": "brief_xclass", "kind": "shadow", "scope": ("all",), "field": "pred_xclass", "label": "xclass",
+                "arms": (), "_tests": (), "point": None})
+    return tuple(out)
+
+
+# Lever registry: name, kind (arm or shadow), scope (agents), record field, arm values.
+LEVERS = _levers()
+
+
+def _outside(r: dict) -> bool:
+    return r.get("git") in OUTSIDE_VALUES
+
+
+def _r(v, d=3):
+    return None if v is None else round(v, d)
+
+
+def _arm_evidence(arm: str, rs: list[dict]) -> dict:
+    lab = [r for r in rs if r.get("outcome") in jr.OUTCOME_VALUES]
+    ok = [r for r in lab if r["outcome"] == "success"]
+    bad = [r for r in lab if r["outcome"] != "success"]
+    cost = [r["cost_usd"] for r in rs if jr._is_num(r.get("cost_usd"))]
+    lab_cost = sum(r["cost_usd"] for r in lab if jr._is_num(r.get("cost_usd")))
+    ci = jr.wilson(len(ok), len(lab))
+    out = [r for r in rs if _outside(r)]
+    return {
+        "arm": arm, "n": len(rs), "labelled": len(lab), "success": len(ok),
+        "success_share": _r(len(ok) / len(lab)) if lab else None,
+        "ci": [round(ci[0], 3), round(ci[1], 3)] if ci else None,
+        "cost_median": _r(jr._median(cost)),
+        "cost_per_success": round(lab_cost / len(ok), 2) if ok else None,
+        "cost_not_success": round(sum(r["cost_usd"] for r in bad if jr._is_num(r.get("cost_usd"))), 2),
+        "outside": len(out),
+        "outside_kept": sum(1 for r in out if r["git"] == "kept"),
+    }
+
+
+def evidence(lever: dict, rows: list[dict]) -> dict:
+    """Pure: the evidence of one lever. ``rows`` are dicts (filtered before)."""
+    if lever["kind"] == "shadow":
+        pred = [(jr._key(r.get(lever["field"])), jr._key(r.get(lever["label"]))) for r in rows]
+        pred = [(p, l) for p, l in pred if p != "-"]
+        both = [(p, l) for p, l in pred if l != "-"]
+        agree = sum(1 for p, l in both if p == l)
+        return {"n_pred": len(pred), "n": len(both), "agree": agree, "agree_share": _r(agree / len(both)) if both else None}
+    arms, lab_rows = [], []
+    for arm, test in zip(lever["arms"], lever["_tests"]):
+        rs = [r for r in rows if test(r)]
+        lab_rows += [r for r in rs if r.get("outcome") in jr.OUTCOME_VALUES]
+        arms.append(_arm_evidence(arm, rs))
+    return {"arms": arms, "same_judge": any(rb._same_judge(r) for r in lab_rows)}
+
+
+def level(lever: dict, ev: dict) -> tuple[str, str]:
+    """(level, next requirement code) from the gates of section 3 of the design. S1 never goes above L3-ready."""
+    if lever["kind"] == "shadow":
+        return "L0", "none"
+    arms = ev["arms"]
+    if not arms:
+        return "L1", "none"
+    gap = lambda key, lim: max(arms, key=lambda a: lim - a[key])   # noqa: E731  (max keeps the first on a tie)
+    a = gap("labelled", MIN_LABELLED)
+    if a["labelled"] < MIN_LABELLED:
+        return "L1", f"need_labelled:{a['arm']}:{MIN_LABELLED - a['labelled']}"
+    a = gap("outside", MIN_OUTSIDE)
+    if a["outside"] < MIN_OUTSIDE:
+        return "L2", f"need_outside:{a['arm']}:{MIN_OUTSIDE - a['outside']}"
+    return "L3-ready", "owner_decision"
+
+
+NUM_LIMIT = 1e15                     # a number above this is not a cost in USD and not a time in ms
+_NUM_FIELDS = ("cost_usd", "ts")
+
+
+def _clean(r: dict) -> dict:
+    """The row with each number field that float arithmetic cannot use removed (not finite, bool, or a JSON integer
+    such as 10**400, which raises OverflowError in a sum or a division). Other fields stay as they are."""
+    bad = [k for k in _NUM_FIELDS if k in r and not (jr._is_num(r[k]) and -NUM_LIMIT <= r[k] <= NUM_LIMIT)]
+    return {k: v for k, v in r.items() if k not in bad} if bad else r
+
+
+def status(rows, since_days: float | None = None, now: float | None = None) -> dict:
+    """Pure: the state of each lever. Raises ValueError only for a bad ``since_days``."""
+    if since_days is not None and not (jr._is_num(since_days) and since_days >= 0):
+        raise ValueError("since must be a finite number, 0 or more")
+    now = time.time() if now is None else now
+    rows = [_clean(r) for r in (rows or []) if isinstance(r, dict)]
+    if since_days is not None:
+        rows = [r for r in rows if jr._ts_ms(r) / 1000 >= now - since_days * 86400]
+    try:   # the proposed share of the route points (route bandit, report only)
+        prop = {p["point"]: p for p in rb.propose(rows, {}, None, MIN_LABELLED, now=now)["points"]}
+    except Exception:  # noqa: BLE001 — a proposal error must not stop the status
+        prop = {}
+    levers = []
+    for lv in LEVERS:
+        ev = evidence(lv, rows)
+        lvl, nxt = level(lv, ev)
+        e = {"lever": lv["name"], "kind": lv["kind"], "scope": list(lv["scope"]), "field": lv["field"],
+             "level": lvl, "next": nxt, **ev}
+        if lv["kind"] == "arm":
+            p = prop.get(lv["point"]) if lv["point"] else None
+            # a share from a point that is not "ok" (thin, same_judge) is not a proposal: show none
+            shares = {a["arm"]: a["share"] for a in p["arms"]} if p and p.get("state") == "ok" else {}
+            e["bandit_state"] = p.get("state") if p else None
+            for a in e["arms"]:
+                a["proposed_share"] = shares.get(a["arm"])
+        levers.append(e)
+    return {"since_days": since_days, "jobs": len(rows), "outside_source": OUTSIDE_SOURCE,
+            "min_labelled": MIN_LABELLED, "min_outside": MIN_OUTSIDE, "levers": levers}
+
+
+def format_status(rep: dict) -> str:
+    f = lambda v, spec="%.3f": "-" if v is None else spec % v   # noqa: E731
+    lines = [f"rsi status: {rep['jobs']} jobs" + (f", last {rep['since_days']:g} days" if rep["since_days"] is not None else "")
+             + f", gates labelled {rep['min_labelled']} outside {rep['min_outside']} ({rep['outside_source']})"]
+    for e in rep["levers"]:
+        flag = " same_judge" if e.get("same_judge") else ""
+        bs = f" bandit {e['bandit_state']}" if e.get("bandit_state") else ""
+        lines.append(f"{e['lever']}: {e['kind']} {e['field']} level {e['level']} next {e['next']}{flag}{bs}")
+        if e["kind"] == "shadow":
+            lines.append(f"  pred {e['n_pred']}  pred+label {e['n']}  agree {e['agree']}  share {f(e['agree_share'])}")
+            continue
+        lines.append(f"  {'arm':<22}{'n':>6}{'lab':>6}{'succ':>6}{'share':>7}{'ci95':>12}{'$med':>8}{'$/succ':>8}"
+                     f"{'$notsucc':>10}{'out':>5}{'kept':>5}{'prop':>8}")
+        for a in e["arms"]:
+            ci = f"{a['ci'][0]:.2f}-{a['ci'][1]:.2f}" if a["ci"] else "-"
+            lines.append(f"  {a['arm']:<22}{a['n']:>6}{a['labelled']:>6}{a['success']:>6}{f(a['success_share']):>7}{ci:>12}"
+                         f"{f(a['cost_median'], '%.2f'):>8}{f(a['cost_per_success'], '%.2f'):>8}{f(a['cost_not_success'], '%.2f'):>10}"
+                         f"{a['outside']:>5}{a['outside_kept']:>5}{f(a['proposed_share'], '%.4f'):>8}")
+    lines.append("report only: no route table changed. L1 < 10 labelled, L2 >= 10 labelled, L3-ready >= 30 outside for each arm. "
+                 "same_judge is a flag only.")
+    return "\n".join(lines)
+
+
+# ---- ledger --------------------------------------------------------------------------------------------
+
+def ledger_path() -> Path:
+    return jr.LABELS / LEDGER_NAME
+
+
+def _last_states(path: Path) -> dict[str, tuple]:
+    last: dict[str, tuple] = {}
+    for r in jr._read_jsonl(path):
+        lv = r.get("lever")
+        if isinstance(lv, str) and isinstance(r.get("level"), str) and isinstance(r.get("next"), str):
+            last[lv] = _state_key(r["level"], r["next"])      # a row with no valid state does not replace a valid one
+    return last
+
+
+def _state_key(lvl, nxt) -> tuple:
+    """The state that makes a new ledger row: the level and the kind of the next requirement. The arm and the
+    count k of a need code are not part of it: each new labelled job changes k, and that is not a change of state."""
+    return (lvl, nxt.split(":", 1)[0] if isinstance(nxt, str) else nxt)
+
+
+def ledger_rows(rep: dict, last: dict[str, tuple], now: float | None = None) -> list[dict]:
+    """Pure: the new ledger rows (one for each lever whose level or kind of next requirement differs from its last
+    row; see _state_key). ``last`` comes from _last_states."""
+    ts = int((time.time() if now is None else now) * 1000)
+    out = []
+    for e in rep["levers"]:
+        if last.get(e["lever"]) == _state_key(e["level"], e["next"]):
+            continue
+        row = {"ts": ts, "lever": e["lever"], "level": e["level"], "next": e["next"]}
+        if e["kind"] == "shadow":
+            row["n"] = e["n"]
+            row["arms"] = {}
+        else:
+            row["arms"] = {a["arm"]: {"n": a["n"], "labelled": a["labelled"], "outside": a["outside"]} for a in e["arms"]}
+        out.append(row)
+    return out
+
+
+def write_ledger(rep: dict, path: Path | None = None, now: float | None = None) -> int:
+    """Append the new rows (mode 0600). Returns the number of rows, or -1 on a write error. Never raises."""
+    path = ledger_path() if path is None else path
+    try:
+        rows = ledger_rows(rep, _last_states(path), now)
+        if not rows:
+            if path.is_file():
+                os.chmod(path, 0o600)            # also a run with no new row keeps the mode
+            return 0
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(path), os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            size = os.fstat(fd).st_size
+            # a last line with no line end (a cut write) must not join the first new row
+            sep = "\n" if size and os.pread(fd, 1, size - 1) != b"\n" else ""
+            os.write(fd, (sep + "".join(json.dumps(r, sort_keys=True) + "\n" for r in rows)).encode())
+        finally:
+            os.close(fd)
+        return len(rows)
+    except Exception:  # noqa: BLE001
+        return -1
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="apex-router rsi", description="RSI core: lever level and evidence. Report only.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("status", help="level, next requirement and evidence for each lever")
+    s.add_argument("--since", type=float, default=None, metavar="DAYS")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--no-ledger", action="store_true", help="write no ledger row")
+    a = ap.parse_args(argv)
+    try:
+        rep = status(jr._read_jsonl(jr.OUT), a.since)
+    except ValueError as e:
+        print(f"rsi: {e}", file=sys.stderr)
+        return 2
+    except Exception as e:  # noqa: BLE001 — a bad record must give an error code, not a traceback
+        print(f"rsi: status failed ({type(e).__name__})", file=sys.stderr)
+        return 1
+    # The ledger holds the state of the full record. A --since window gives another state, so it writes no row.
+    wrote = None if (a.no_ledger or a.since is not None) else write_ledger(rep)
+    if a.json:
+        rep["ledger_rows"] = wrote
+        print(json.dumps(rep))
+    else:
+        print(format_status(rep))
+        print("ledger: " + ("not written" if wrote is None else ("write error" if wrote < 0 else f"{wrote} new rows")))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

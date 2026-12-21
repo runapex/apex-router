@@ -272,6 +272,19 @@ def _job_record_section() -> str:
         return f"  (unavailable: {type(e).__name__})"
 
 
+def _rsi_section() -> str:
+    """RSI core status (S1): level and next requirement for each lever, from the job record that
+    _job_record_section built. Appends the ledger rows of the levers that changed. No model call, no text. Never raises."""
+    try:
+        from . import job_record, rsi_core
+        rep = rsi_core.status(job_record._read_jsonl(job_record.OUT))
+        wrote = rsi_core.write_ledger(rep)
+        return ("```\n" + rsi_core.format_status(rep) + "\nledger: "
+                + ("write error" if wrote < 0 else f"{wrote} new rows") + "\n```")
+    except Exception as e:  # noqa: BLE001
+        return f"  (unavailable: {type(e).__name__})"
+
+
 def run(*, now: float | None = None) -> str:
     """Run all nightly steps; return the Markdown digest section. Never raises."""
     now = time.time() if now is None else now
@@ -316,6 +329,9 @@ def run(*, now: float | None = None) -> str:
 
     parts.append("### job record (outcome by route arm and thinking arm, 30 days)")
     parts.append(_job_record_section())
+
+    parts.append("### rsi core (lever levels, report only)")
+    parts.append(_rsi_section())
 
     parts.append("### judge drift probe")
     if not (os.environ.get("CODEQA_JUDGE_BASE") or os.environ.get("CHAIN_JUDGE_URL")):
