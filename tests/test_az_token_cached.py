@@ -379,6 +379,24 @@ def test_keepwarm_log_with_no_valid_line_is_unknown(env, tmp_path):
     assert p.returncode == 1 and p.stderr.strip().endswith("(power: unknown)"), p.stderr
 
 
+def test_keepwarm_default_is_three_tries_with_pauses_of_5_and_10_s(env, tmp_path):
+    # xval q0um/c0so: the default path (no AZ_KEEPWARM_TRIES). A fake `sleep` on PATH records the pauses, so no wait.
+    e = keepwarm_env(env, tmp_path)
+    e.pop("AZ_KEEPWARM_TRIES", None)
+    bindir, mark = tmp_path / "fakebin", tmp_path / "sleeps"
+    bindir.mkdir()
+    (bindir / "sleep").write_text(f"#!/bin/sh\necho \"$1\" >> '{mark}'\n")
+    (bindir / "sleep").chmod(0o755)
+    t = time.monotonic()
+    p = subprocess.run(["bash", str(KEEPWARM), "run"],
+                       env={**e, "FAKE_SLEEP": "0", "FAKE_FAIL": "1", "PATH": f"{bindir}:{e.get('PATH', os.environ['PATH'])}"},
+                       capture_output=True, text=True, timeout=60)
+    assert p.returncode == 1 and p.stdout == "" and calls(env) == 3
+    assert [x for x in mark.read_text().split() if x != "0"] == ["5", "10"]     # "0" is the sleep of the fake token command
+    assert p.stderr.count("\n") == 1 and p.stderr.strip().endswith("after 3 tries (power: awake)"), p.stderr
+    assert time.monotonic() - t < 10
+
+
 def test_keepwarm_success_makes_no_pmset_call(env, tmp_path):
     e = keepwarm_env(env, tmp_path)
     mark = tmp_path / "pmset-calls"
