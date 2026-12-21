@@ -585,7 +585,7 @@ It starts `scripts/job_outcome_labels.py --limit 400 --max-seconds 600` (900 s l
 | 2 | `labels/job_outcomes.jsonl` is older than 20 hours, or is missing | `fresh` |
 | 3 | the last try in `labels/job_outcomes.catchup.json` is older than 2 hours | `throttled` |
 | 4 | `--dry-run` shows 1 or more jobs with no label (60 s limit) | `none-pending` |
-| 5 | the newest Sleep/Wake/DarkWake line of `pmset -g log` is `Wake` (5 s limit) | `not-awake` |
+| 5 | the newest Sleep/Wake/DarkWake line of `pmset -g log` is a `Wake` line, 120 s old or older (5 s limit) | `not-awake` |
 | 6 | `GET <foundry baseUrl>/health` gives a status below 500 in 5 s | `no-upstream` |
 
 A run gives `ran`; the collect line then ends with `, labels +N`. A failure of the step gives `error`. `--json` gives `label_catchup`.

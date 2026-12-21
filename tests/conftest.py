@@ -200,6 +200,7 @@ def pytest_terminal_summary(terminalreporter, exitstatus, config):
 # Env vars that redirect state locations. Path overrides are dropped (so they fall back to the
 # sandboxed HOME); the roots are pointed at the sandbox.
 _PATH_OVERRIDES = (
+    "APEX_ROUTER_HOME",  # label_catchup and nightly read it: a test must not find the live labels/job_outcomes.on
     "APEX_TELEMETRY", "APEX_ROUTER_LOG", "APEX_LABELED_TABLE", "APEX_ORNITH_TIER_FILE",
     "APEX_ROUTE_TABLE", "APEX_MODEL_REGISTRY", "APEX_LOCAL_POINTER", "APEX_LEARN_CHAIN_LOG",
     "APEX_CHAIN_PAYLOADS", "APEX_RAG_CYCLE_LOG", "APEX_POLICY_PATH", "APEX_CONFORMANCE_LOG",

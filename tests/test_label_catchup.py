@@ -206,15 +206,45 @@ PMSET = """2026-12-19 08:59:00 +0100 Sleep               	Entering Sleep state d
 """
 
 
+WAKE = "2026-12-19 09:10:00 +0100 Wake                \tWake from Deep Idle [CDNP] : due to UserActivity\n"
+WAKE_AT = 1797667800.0          # 2026-12-19 09:10:00 +0100
+
+
 @pytest.mark.parametrize("log,want", [
     (PMSET, "dark-wake"),
-    (PMSET + "2026-12-19 09:10:00 +0100 Wake                	Wake from Deep Idle [CDNP] : due to UserActivity\n", "awake"),
-    (PMSET + "2026-12-19 09:20:00 +0100 Sleep               	Entering Sleep\n", "unknown"),
+    (PMSET + WAKE, "awake"),
+    (PMSET + "2026-12-19 09:20:00 +0100 Sleep               \tEntering Sleep\n", "unknown"),
+    # "Wake Requests" is another domain (pmset writes it at each sleep): it is not a Wake line
+    (PMSET + "2026-12-19 09:00:02 +0100 Wake Requests       \t[process=mDNSResponder request=Maintenance]\n", "dark-wake"),
+    (PMSET + WAKE + "2026-12-19 09:20:00 +0100 Sleep               \tEntering Sleep\n"
+     + "2026-12-19 09:20:02 +0100 Wake Requests       \t[process=mDNSResponder request=Maintenance]\n", "unknown"),
     ("", "unknown"),
     ("garbage\nWake from nothing\n", "unknown"),
 ])
 def test_power_state_uses_the_newest_line(log, want):
-    assert lc.power_state(lambda: log) == want
+    assert lc.power_state(lambda: log, now=lambda: WAKE_AT + 3600) == want
+
+
+@pytest.mark.parametrize("age,want", [(2, "just-woke"), (119, "just-woke"), (120, "awake"), (-30, "just-woke")])
+def test_a_wake_line_newer_than_120_s_is_not_awake(age, want):
+    # 2026-12-21: the Mac woke 2 s before the nightly run and each judge call timed out
+    assert lc.power_state(lambda: PMSET + WAKE, now=lambda: WAKE_AT + age) == want
+
+
+def test_wake_time_uses_the_zone_of_the_line():
+    from datetime import datetime, timezone
+    assert datetime(2026, 12, 19, 8, 10, tzinfo=timezone.utc).timestamp() == WAKE_AT
+
+
+def test_just_woke_stops_the_run(home):
+    f = Fake(power="just-woke")
+    assert f.go(home) == ("not-awake", 0)
+    assert [c[0] for c in f.calls] == ["dry", "power"]             # no probe, no label run
+
+
+def test_power_state_with_a_bad_time_is_unknown():
+    bad = "2026-13-45 09:10:00 +0100 Wake                \tWake from Deep Idle\n"
+    assert lc.power_state(lambda: bad, now=lambda: WAKE_AT) == "unknown"
 
 
 def test_power_state_never_raises():

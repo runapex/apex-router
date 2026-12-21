@@ -1,6 +1,6 @@
 """Catch-up run of the job outcome labels (scripts/job_outcome_labels.py) from the 30-minute `collect` job.
 
-Why (2026-12-19): the nightly step runs the label script at 09:00. On 3 days it labelled 0 jobs: the Mac was in
+Why (2026-12-21): the nightly step runs the label script at 09:00. On 3 days it labelled 0 jobs: the Mac was in
 dark wake, or woke 2 s before, and the upstream was not ready. Manual runs later labelled all jobs.
 
 ``maybe_run`` starts the label script only when all checks pass, in this order:
@@ -9,7 +9,8 @@ dark wake, or woke 2 s before, and the upstream was not ready. Manual runs later
 2. ``labels/job_outcomes.jsonl`` is older than 20 hours (mtime), or does not exist.     else "fresh"
 3. The last catch-up try (``labels/job_outcomes.catchup.json``) is older than 2 hours.  else "throttled"
 4. ``--dry-run`` of the script reports 1 or more jobs with no label.                    else "none-pending"
-5. The power state is "awake" (newest Sleep/Wake/DarkWake line of ``pmset -g log``).    else "not-awake"
+5. The power state is "awake": the newest Sleep/Wake/DarkWake line of ``pmset -g log``
+   is a Wake line that is 120 s old or older.                                           else "not-awake"
 6. GET <base>/health of the local proxy gives an HTTP status below 500 in 5 s.          else "no-upstream"
 
 Then it writes the state file and runs the script (``--limit 400 --max-seconds 600``, 900 s limit): "ran".
@@ -26,6 +27,7 @@ import os
 import re
 import subprocess
 import time
+from datetime import datetime
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -37,6 +39,7 @@ FRESH_S = 20 * 3600          # a labels file newer than this: the nightly run wo
 THROTTLE_S = 2 * 3600        # least time between two catch-up tries
 DRY_RUN_TIMEOUT = 60         # seconds: the dry run reads meta.json files only
 PMSET_TIMEOUT = 5
+WAKE_SETTLE_S = 120          # a newer Wake line: the network is not ready (12-21: the Mac woke 2 s before the run)
 PROBE_TIMEOUT = 5
 RUN_TIMEOUT = 900            # subprocess limit; the script stops itself at --max-seconds 600
 RUN_ARGS = ("--limit", "400", "--max-seconds", "600")
@@ -45,7 +48,8 @@ LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 _PENDING = re.compile(r"^job outcome labels: (\d+) ended pi jobs with no label")
 _LABELLED = re.compile(r"^\s*labelled (\d+), not labelled \d+", re.M)
-_POWER = re.compile(r"^\d{4}-\d{2}-\d{2} [0-9:]{8} [+-]\d{4} (Sleep|Wake|DarkWake) ")
+# The domain column is padded with spaces, so "\s\s" refuses the domain "Wake Requests" (a line of each sleep).
+_POWER = re.compile(r"^(\d{4}-\d{2}-\d{2} [0-9:]{8} [+-]\d{4}) (Sleep|Wake|DarkWake)\s\s")
 
 
 def apex_home() -> Path:
@@ -67,17 +71,23 @@ def _pmset_log() -> str:
         return ""
 
 
-def power_state(log: Callable[[], str] = _pmset_log) -> str:
-    """dark-wake | awake | unknown from the newest Sleep/Wake/DarkWake line (port of az-token-keepwarm)."""
-    last = None
+def power_state(log: Callable[[], str] = _pmset_log, now: Callable[[], float] = time.time) -> str:
+    """dark-wake | awake | just-woke | unknown from the newest Sleep/Wake/DarkWake line (az-token-keepwarm has the
+    same method). "awake" needs a Wake line that is WAKE_SETTLE_S old or older. Any error gives "unknown"."""
     try:
+        last = None
         for line in (log() or "").splitlines():
             m = _POWER.match(line)
             if m:
-                last = m.group(1)
+                last = m
+        if last is None or last.group(2) == "Sleep":
+            return "unknown"
+        if last.group(2) == "DarkWake":
+            return "dark-wake"
+        at = datetime.strptime(last.group(1), "%Y-%m-%d %H:%M:%S %z").timestamp()
+        return "awake" if now() - at >= WAKE_SETTLE_S else "just-woke"
     except Exception:  # noqa: BLE001
         return "unknown"
-    return {"DarkWake": "dark-wake", "Wake": "awake"}.get(last or "", "unknown")
 
 
 def is_local_url(url: str) -> bool:
