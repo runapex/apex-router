@@ -386,7 +386,7 @@ def test_bad_outside_fields_never_raise_and_give_no_text(rc):
 
 @pytest.mark.parametrize("model,labeler,ok", [
     ("it-entra-claude-opus-5-5", "it-entra-gpt-6.1-sol/guide-v1", True),
-    ("it-entra-gpt-6.1-sol", "it-entra-claude-haiku-5-5/guide-v1", True),
+    ("it-entra-gpt-6.1-sol", "it-entra-claude-haiku-5-5/guide-v1", False),   # haiku is the inside judge: not in OUTSIDE_JUDGES
     ("it-entra-gpt-6.1-sol", "it-entra-gpt-6/guide-v1", False),              # two ids of one family
     ("it-entra-claude-opus-5-5", "it-entra-claude-haiku-5-5/guide-v1", False),
     ("it-entra-claude-opus-5-5", "it-entra-claude-opus-5-5/guide-v1", False),
@@ -396,6 +396,16 @@ def test_bad_outside_fields_never_raise_and_give_no_text(rc):
     ("it-entra-claude-opus-5-5", "it-entra-gpt-6.1-sol", False),             # no guide part
     ("it-entra-claude-opus-5-5", "claude-and-gpt/guide-v1", False),          # two families in one name
     ("it-entra-claude-opus-5-5", "chatgptx/guide-v1", False),                # gpt is not its own token
+    # xval s8tx: a judge counts only by its exact id in OUTSIDE_JUDGES
+    ("it-entra-claude-opus-5-5", "gpt6customer/guide-v1", False),
+    ("it-entra-claude-opus-5-5", "gpt-6/guide-v1", False),
+    ("it-entra-claude-opus-5-5", "it-entra-gpt-6.1-sol/guide-v1\n", False),
+    ("it-entra-claude-opus-5-5", "it-entra-gpt-6.1-sol/guide-v1/think", False),
+    ("it-entra-claude-opus-5-5", " it-entra-gpt-6.1-sol/guide-v1", False),
+    ("it-entra-claude-opus-5-5", "it-entra-gpt-6.1-sol/guide-v1x", False),
+    ("it-entra-claude-opus-5-5", "IT-ENTRA-GPT-6.1-SOL/guide-v1", False),
+    ("claude6customer", "it-entra-gpt-6.1-sol/guide-v1", False),             # claude is not its own token
+    ("it-entra-claude-opus-5-5\n", "it-entra-gpt-6.1-sol/guide-v1", True),   # the job model family is a token search
     ("it-entra-claude-opus-5-5", None, False), (None, "it-entra-gpt-6.1-sol/guide-v1", False),
     ("it-entra-claude-opus-5-5", ["it-entra-gpt-6.1-sol/guide-v1"], False),
 ])

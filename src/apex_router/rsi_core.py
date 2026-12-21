@@ -74,12 +74,17 @@ def _levers() -> tuple[dict, ...]:
 LEVERS = _levers()
 
 
-_FAMILY_RES = (("claude", re.compile(r"(?<![a-z0-9])claude(?![a-z])")), ("gpt", re.compile(r"(?<![a-z0-9])gpt(?![a-z])")))
+# The family of a job model: the word as its own token (no letter and no digit before or after it).
+_FAMILY_RES = (("claude", re.compile(r"(?<![a-z0-9])claude(?![a-z0-9])")), ("gpt", re.compile(r"(?<![a-z0-9])gpt(?![a-z0-9])")))
+# The outside judges, by exact model id, with their family. A judge that is not in this table never counts.
+# Why a table and not a pattern (xval n8sb, s8tx): two review rounds each found a string that a pattern let pass.
+OUTSIDE_JUDGES = {"it-entra-gpt-6.1-sol": "gpt"}
+_GUIDE_RE = re.compile(r"guide-v[0-9]{1,3}")
 
 
 def family(name) -> str | None:
-    """The model family that a name carries as its own token (`claude`, `gpt`), or None. A name with both, or with
-    none, has no known family."""
+    """The model family that a job model name carries as its own token (`claude`, `gpt`), or None. A name with
+    both, or with none, has no known family."""
     if not isinstance(name, str):
         return None
     hit = [f for f, rx in _FAMILY_RES if rx.search(name.lower())]
@@ -87,12 +92,15 @@ def family(name) -> str | None:
 
 
 def outside_judge_ok(model, labeler) -> bool:
-    """True only when the label is proved to come from another model family (xval n8sb). Fail closed: the labeler
-    must be `<judge model>/guide-vN[/variant]`, the family of the judge and of the job model must both be known,
-    and they must differ. Two ids of one family (gpt-6.1 and gpt-6) are the same judge family."""
-    if not isinstance(labeler, str) or not jr.LABELER_OUT_RE.match(labeler):
+    """True only when the label is proved to come from another model family. Fail closed: the labeler must be
+    exactly `<judge id>/guide-vN` with a judge id of OUTSIDE_JUDGES, the family of the job model must be known,
+    and the two families must differ."""
+    if not isinstance(labeler, str):
         return False
-    fj, fm = family(labeler.split("/", 1)[0]), family(model)
+    parts = labeler.split("/")
+    if len(parts) != 2 or not _GUIDE_RE.fullmatch(parts[1]):
+        return False
+    fj, fm = OUTSIDE_JUDGES.get(parts[0]), family(model)
     return fj is not None and fm is not None and fj != fm
 
 

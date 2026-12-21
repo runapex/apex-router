@@ -730,7 +730,7 @@ Design: `docs/research/2026-12-21-rsi-core.md`. The output holds codes and numbe
 |---|---|
 | `outcome:git` | `git` is `kept`, `reverted` or `fixed_later` |
 | `outcome:xval` | `xval_first` is `GO` or `NO-GO` |
-| `judge:gpt` | `outcome_out` is valid, and the family (`claude` or `gpt`) of the judge and of the job model are both known and are not the same. Two ids of one family are the same family. An unknown family does not count. |
+| `judge:gpt` | `outcome_out` is valid, `labeler_out` is exactly `<judge id>/guide-vN` with a judge id of the table `OUTSIDE_JUDGES` in `rsi_core.py` (today `it-entra-gpt-6.1-sol`, family `gpt`), and the family of the job model (`claude` or `gpt` as its own word) is known and is not the family of the judge. Each other case does not count. |
 
 | Arm column | Value |
 |---|---|

@@ -122,7 +122,7 @@ def _num(v):
 
 
 # `<judge model>/guide-vN[/variant]`: the only form of a labeler that the outside label join keeps
-LABELER_OUT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}/guide-v[0-9]{1,3}(?:/[a-z]{1,12})?$")
+LABELER_OUT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,79}/guide-v[0-9]{1,3}(?:/[a-z]{1,12})?")   # use fullmatch: `$` lets a line end pass
 
 
 def end_class(meta: dict) -> str:
@@ -345,7 +345,7 @@ def record(meta: dict, run: dict | None, label: dict | None, git: dict | None,
     if out:
         # a labeler that is not `<judge model>/guide-vN[/variant]` is not kept, and its label is not kept (xval n8sb:
         # a token-shaped string such as a branch name passed the token check)
-        lab_out = out.get("labeler") if isinstance(out.get("labeler"), str) and LABELER_OUT_RE.match(out["labeler"]) else None
+        lab_out = out.get("labeler") if isinstance(out.get("labeler"), str) and LABELER_OUT_RE.fullmatch(out["labeler"]) else None
         row["labeler_out"] = lab_out
         row["outcome_out"] = out.get("outcome") if lab_out and out.get("outcome") in OUTCOME_VALUES else None
     if xval:

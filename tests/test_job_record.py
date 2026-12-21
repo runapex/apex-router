@@ -461,7 +461,8 @@ def test_record_enum_checks_the_outside_fields(jr):
 # ---- xval n8sb ------------------------------------------------------------------------------------------
 
 def test_outside_label_with_a_labeler_that_is_not_a_judge_is_not_kept(jr):
-    bad = ["feature/customer", "it-entra-gpt-6.1-sol", "gpt-6/guide", "gpt-6/guide-v1/../../x", "/guide-v1", "a b/guide-v1", ""]
+    bad = ["feature/customer", "it-entra-gpt-6.1-sol", "gpt-6/guide", "gpt-6/guide-v1/../../x", "/guide-v1", "a b/guide-v1", "",
+           "it-entra-gpt-6.1-sol/guide-v1\n", "\nit-entra-gpt-6.1-sol/guide-v1", "it-entra-gpt-6.1-sol/guide-v1 "]
     for k, _ in enumerate(bad):
         _job(jr, f"b{k}")
     _job(jr, "ok1")
