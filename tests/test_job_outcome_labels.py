@@ -406,3 +406,66 @@ def test_max_seconds_option(mod, monkeypatch):
         assert mod.main() == 0
     assert seen == [1200.0, 0.0, 600.0]
 
+
+
+# --- lock (2026-12-19): the catch-up run of `collect` and the nightly run must not label the same jobs ---
+
+def _hold_lock(mod):
+    import fcntl
+    import os
+    os.makedirs(os.path.dirname(mod.OUT), exist_ok=True)
+    fd = os.open(mod.OUT + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return fd
+
+
+def test_a_held_lock_skips_the_run_before_any_judge_call(mod, tmp_path, monkeypatch, capsys):
+    import os
+    monkeypatch.setattr(mod.time, "time", lambda: 2_000_000_100.0)
+    _job(tmp_path, "j1")
+    calls = []
+    monkeypatch.setattr(mod, "proxy", lambda: calls.append("proxy") or ("http://127.0.0.1:1", "k"))
+    monkeypatch.setattr(mod, "_open", lambda *a, **k: calls.append("open"))
+    fd = _hold_lock(mod)
+    try:
+        a = type("A", (), {"max_age_days": 30, "limit": 0, "group": 10, "dry_run": False, "strict": True})()
+        assert mod.run(a) == 0
+    finally:
+        os.close(fd)
+    assert calls == [] and not Path(mod.OUT).exists()
+    assert capsys.readouterr().out.strip() == "another label run is active; skipped"
+
+
+def test_the_lock_is_free_after_a_run_and_dry_run_needs_no_lock(mod, tmp_path, monkeypatch, capsys):
+    import os
+    monkeypatch.setattr(mod.time, "time", lambda: 2_000_000_100.0)
+    _job(tmp_path, "j1")
+    monkeypatch.setattr(mod, "proxy", lambda: ("http://127.0.0.1:1", "k"))
+    monkeypatch.setattr(mod, "_open", _fake_urlopen(_row("j1")))
+    a = type("A", (), {"max_age_days": 30, "limit": 0, "group": 10, "dry_run": False, "strict": False})()
+    assert mod.run(a) == 0
+    assert [json.loads(x)["job"] for x in Path(mod.OUT).read_text().splitlines()] == ["j1"]
+    os.close(_hold_lock(mod))                        # the run released the lock
+    _job(tmp_path, "j2")
+    fd = _hold_lock(mod)
+    try:
+        a.dry_run = True
+        capsys.readouterr()
+        assert mod.run(a) == 0
+    finally:
+        os.close(fd)
+    assert capsys.readouterr().out.startswith("job outcome labels: 1 ended pi jobs with no label")
+
+
+def test_the_lock_is_released_when_the_run_raises(mod, tmp_path, monkeypatch):
+    import os
+    monkeypatch.setattr(mod.time, "time", lambda: 2_000_000_100.0)
+    _job(tmp_path, "j1")
+
+    def bad():
+        raise RuntimeError("no key")
+    monkeypatch.setattr(mod, "proxy", bad)
+    a = type("A", (), {"max_age_days": 30, "limit": 0, "group": 10, "dry_run": False, "strict": False})()
+    with pytest.raises(RuntimeError):
+        mod.run(a)
+    os.close(_hold_lock(mod))

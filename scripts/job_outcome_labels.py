@@ -13,6 +13,8 @@ The text goes to the same upstream (the foundry gateway behind the local proxy) 
 Fail-open: a failed call skips its group; the next run labels it again. Exit code 0 unless --strict.
 Retry: a judge call that fails with a network or HTTP error gets one more try after --retry-wait seconds (default 45,
 0 = no retry), with the key read again. After a retry that also fails, the later groups of the run get no retry.
+Lock: a run that labels takes a non-blocking flock on labels/job_outcomes.jsonl.lock. When another run holds it,
+the run prints "another label run is active; skipped" and exits 0. --dry-run takes no lock.
 Time budget: --max-seconds (default 1200, 0 = no limit) for the full run. A call gets only the time that is left; with
 less than 20 s left, the run stops and the other jobs stay for the next run. Why (2026-12-18): the nightly step ran at wake-up before the network was ready; 5 groups failed
 (HTTPError) and 0 of 42 jobs got a label. A run 40 minutes later labelled all 42.
@@ -26,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import fcntl
 import glob
 import json
 import os
@@ -307,7 +310,33 @@ def pending(max_age_days: float, limit: int) -> list[tuple[dict, dict]]:
     return out[:limit] if limit else out
 
 
+def take_lock():
+    """A non-blocking flock on OUT + ".lock". Returns the open file descriptor, or None when another run holds it.
+    Why: the catch-up run of the `collect` job and the nightly run must not label the same jobs at the same time."""
+    os.makedirs(os.path.dirname(OUT), exist_ok=True)
+    fd = os.open(OUT + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    return fd
+
+
 def run(a) -> int:
+    if a.dry_run:
+        return _run(a)
+    fd = take_lock()  # before the list of pending jobs: a run that waited must not label the jobs of the other run
+    if fd is None:
+        print("another label run is active; skipped")
+        return 0
+    try:
+        return _run(a)
+    finally:
+        os.close(fd)  # closing the descriptor releases the lock
+
+
+def _run(a) -> int:
     todo = pending(a.max_age_days, a.limit)
     print(f"job outcome labels: {len(todo)} ended pi jobs with no label (judge {JUDGE}, group {a.group})")
     if a.dry_run or not todo:

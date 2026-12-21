@@ -521,6 +521,14 @@ def main(argv: list[str] | None = None) -> int:
         if a.refresh_verdicts:
             res["verdicts_refreshed"] = refresh_verdicts()
         tail = f", verdicts refreshed {res['verdicts_refreshed']}" if a.refresh_verdicts else ""
+        try:                                                 # after the collection: a late label run, never a crash
+            from . import label_catchup
+            code, labelled = label_catchup.maybe_run()
+        except Exception:  # noqa: BLE001
+            code, labelled = "error", 0
+        res["label_catchup"] = code
+        if code == "ran":
+            tail += f", labels +{labelled}"
         print(json.dumps(res) if a.json else f"agent runs +{res['runs_new']}, band alerts +{res['alerts_new']}, archived {res['archived']}{tail}")
         return 0
     rep = report(a.since)
