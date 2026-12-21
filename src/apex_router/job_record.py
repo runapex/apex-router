@@ -35,6 +35,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -109,15 +110,19 @@ def _read_jsonl(path: Path) -> list[dict]:
 
 
 def _num(v):
-    """meta.json holds numbers as numbers or as strings."""
+    """meta.json holds numbers as numbers or as strings. None for a value that is not a finite number that float
+    arithmetic can use (inf, nan, a JSON integer such as 10**400): such a value cannot be compared or summed."""
     if isinstance(v, bool):
         return None
-    if isinstance(v, (int, float)):
-        return v
     try:
-        return float(v) if v is not None else None
-    except (TypeError, ValueError):
+        n = v if isinstance(v, (int, float)) else (float(v) if v is not None else None)
+        return n if n is not None and math.isfinite(n) and abs(n) < 1e300 else None
+    except (TypeError, ValueError, OverflowError):
         return None
+
+
+# `<judge model>/guide-vN[/variant]`: the only form of a labeler that the outside label join keeps
+LABELER_OUT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}/guide-v[0-9]{1,3}(?:/[a-z]{1,12})?$")
 
 
 def end_class(meta: dict) -> str:
@@ -268,7 +273,7 @@ class XvalIndex:
         self._verdicts: dict[str, str | None] = {}
         self.reads = 0
         for xid, (m, d) in scan.items():
-            b, created = m.get("branch"), _num(m.get("created"))
+            b, created = m.get("branch"), _num(m.get("created"))   # a time that is not finite cannot be compared (xval n8sb)
             if m.get("kind") != "xval" or not isinstance(b, str) or not b.strip() or created is None:
                 continue
             self.by_branch.setdefault(b.strip(), []).append((created, xid, d))
@@ -338,8 +343,11 @@ def record(meta: dict, run: dict | None, label: dict | None, git: dict | None,
         row["conf"] = _num(label.get("conf"))
         row["labeler"] = _token(label.get("labeler"), ID_RE)
     if out:
-        row["outcome_out"] = out.get("outcome") if out.get("outcome") in OUTCOME_VALUES else None
-        row["labeler_out"] = _token(out.get("labeler"), ID_RE) if isinstance(out.get("labeler"), str) else None
+        # a labeler that is not `<judge model>/guide-vN[/variant]` is not kept, and its label is not kept (xval n8sb:
+        # a token-shaped string such as a branch name passed the token check)
+        lab_out = out.get("labeler") if isinstance(out.get("labeler"), str) and LABELER_OUT_RE.match(out["labeler"]) else None
+        row["labeler_out"] = lab_out
+        row["outcome_out"] = out.get("outcome") if lab_out and out.get("outcome") in OUTCOME_VALUES else None
     if xval:
         row["xval_first"] = xval.get("first") if xval.get("first") in XVAL_VERDICTS else None
         n = xval.get("rounds")

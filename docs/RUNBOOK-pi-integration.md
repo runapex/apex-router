@@ -698,7 +698,7 @@ For `thin` and `same_judge`, `proposed` is the current value. Why: the nightly j
 | Field | Source | Value |
 |---|---|---|
 | `outcome_out` | `labels/job_outcomes_outside.jsonl` (`judge:gpt`) | `success`, `partial`, `fail`; a bad value gives `null` |
-| `labeler_out` | the same row | the id of the judge; a value that is not an id gives `null` |
+| `labeler_out` | the same row | the judge, in the form `<judge model>/guide-vN[/variant]`; each other value gives `null`, and `outcome_out` is then `null` too |
 | `xval_first` | the xval jobs of the job branch (`outcome:xval`) | `GO` or `NO-GO` of the earliest xval job with a verdict; `null` when none has one |
 | `xval_rounds` | the same xval jobs | the count of these xval jobs |
 
@@ -730,7 +730,7 @@ Design: `docs/research/2026-12-21-rsi-core.md`. The output holds codes and numbe
 |---|---|
 | `outcome:git` | `git` is `kept`, `reverted` or `fixed_later` |
 | `outcome:xval` | `xval_first` is `GO` or `NO-GO` |
-| `judge:gpt` | `outcome_out` is valid and `labeler_out` is not of the family of the model of the job (rule of `same_judge`) |
+| `judge:gpt` | `outcome_out` is valid, and the family (`claude` or `gpt`) of the judge and of the job model are both known and are not the same. Two ids of one family are the same family. An unknown family does not count. |
 
 | Arm column | Value |
 |---|---|

@@ -450,6 +450,61 @@ def test_xval_result_is_read_one_time(jr, monkeypatch):
 def test_record_enum_checks_the_outside_fields(jr):
     m = {"id": "j", "kind": "pi"}
     r = jr.record(m, None, None, None, {"outcome": "success", "labeler": f"a/{SECRET}"}, {"first": SECRET, "rounds": True})
-    assert (r["outcome_out"], r["labeler_out"], r["xval_first"], r["xval_rounds"]) == ("success", None, None, None)
+    # a label with no valid labeler is not kept (xval n8sb)
+    assert (r["outcome_out"], r["labeler_out"], r["xval_first"], r["xval_rounds"]) == (None, None, None, None)
     r = jr.record(m, None, None, None, {"outcome": "fail", "labeler": ["x"]}, {"first": "NO-GO", "rounds": 2})
-    assert (r["outcome_out"], r["labeler_out"], r["xval_first"], r["xval_rounds"]) == ("fail", None, "NO-GO", 2)
+    assert (r["outcome_out"], r["labeler_out"], r["xval_first"], r["xval_rounds"]) == (None, None, "NO-GO", 2)
+    r = jr.record(m, None, None, None, {"outcome": "fail", "labeler": "it-entra-gpt-6.1-sol/guide-v1"}, None)
+    assert (r["outcome_out"], r["labeler_out"]) == ("fail", "it-entra-gpt-6.1-sol/guide-v1")
+
+
+# ---- xval n8sb ------------------------------------------------------------------------------------------
+
+def test_outside_label_with_a_labeler_that_is_not_a_judge_is_not_kept(jr):
+    bad = ["feature/customer", "it-entra-gpt-6.1-sol", "gpt-6/guide", "gpt-6/guide-v1/../../x", "/guide-v1", "a b/guide-v1", ""]
+    for k, _ in enumerate(bad):
+        _job(jr, f"b{k}")
+    _job(jr, "ok1")
+    _job(jr, "ok2")
+    jr.LABELS.mkdir(parents=True, exist_ok=True)
+    jr.OUTSIDE.write_text("\n".join(
+        [json.dumps({"job": f"b{k}", "outcome": "success", "labeler": lab}) for k, lab in enumerate(bad)]
+        + [json.dumps({"job": "ok1", "outcome": "success", "labeler": "it-entra-gpt-6.1-sol/guide-v1"}),
+           json.dumps({"job": "ok2", "outcome": "fail", "labeler": "it-entra-gpt-6.1-sol/guide-v1/think"})]))
+    res = jr.build()
+    rows = _rows(jr)
+    for k, _ in enumerate(bad):
+        assert (rows[f"b{k}"]["outcome_out"], rows[f"b{k}"]["labeler_out"]) == (None, None), bad[k]
+    assert (rows["ok1"]["outcome_out"], rows["ok1"]["labeler_out"]) == ("success", "it-entra-gpt-6.1-sol/guide-v1")
+    assert rows["ok2"]["outcome_out"] == "fail" and res["with_outside_label"] == 2
+    assert "customer" not in jr.OUT.read_text()
+
+
+@pytest.mark.parametrize("created", ["Infinity", "-Infinity", "NaN", 10 ** 400, "1e999", None, True, "x"])
+def test_xval_job_with_a_time_that_is_not_finite_does_not_join(jr, created):
+    _job(jr, "w1", cwd=WT + "w1", started="100")
+    _xval(jr, "x1", "apexjob/w1", created, "VERDICT: GO\n")
+    jr.build()
+    assert _rows(jr)["w1"].get("xval_first") is None and not _rows(jr)["w1"].get("xval_rounds")
+
+
+@pytest.mark.parametrize("started", ["Infinity", "NaN", 10 ** 400, None])
+def test_worker_job_with_a_start_time_that_is_not_finite_does_not_join(jr, started):
+    _job(jr, "w1", cwd=WT + "w1", started=started)
+    _xval(jr, "x1", "apexjob/w1", 200, "VERDICT: GO\n")
+    jr.build()
+    assert _rows(jr)["w1"].get("xval_first") is None
+
+
+def test_build_writes_only_the_record(jr):
+    _job(jr, "w1", cwd=WT + "w1", started="100")
+    _xval(jr, "x1", "apexjob/w1", 200, "VERDICT: GO\n")
+    jr.LABELS.mkdir(parents=True, exist_ok=True)
+    jr.OUTSIDE.write_text(json.dumps({"job": "w1", "outcome": "success", "labeler": "it-entra-gpt-6.1-sol/guide-v1"}) + "\n")
+    home = jr.LABELS.parent
+    seen = lambda: {str(q.relative_to(home)): q.stat().st_mtime_ns for q in home.rglob("*") if q.is_file()}   # noqa: E731
+    before = seen()
+    jr.build()
+    after = seen()
+    assert [f for f in after if f not in before] == [str(jr.OUT.relative_to(home))]
+    assert all(after[f] == before[f] for f in before)

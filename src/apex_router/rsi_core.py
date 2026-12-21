@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -73,9 +74,31 @@ def _levers() -> tuple[dict, ...]:
 LEVERS = _levers()
 
 
+_FAMILY_RES = (("claude", re.compile(r"(?<![a-z0-9])claude(?![a-z])")), ("gpt", re.compile(r"(?<![a-z0-9])gpt(?![a-z])")))
+
+
+def family(name) -> str | None:
+    """The model family that a name carries as its own token (`claude`, `gpt`), or None. A name with both, or with
+    none, has no known family."""
+    if not isinstance(name, str):
+        return None
+    hit = [f for f, rx in _FAMILY_RES if rx.search(name.lower())]
+    return hit[0] if len(hit) == 1 else None
+
+
+def outside_judge_ok(model, labeler) -> bool:
+    """True only when the label is proved to come from another model family (xval n8sb). Fail closed: the labeler
+    must be `<judge model>/guide-vN[/variant]`, the family of the judge and of the job model must both be known,
+    and they must differ. Two ids of one family (gpt-6.1 and gpt-6) are the same judge family."""
+    if not isinstance(labeler, str) or not jr.LABELER_OUT_RE.match(labeler):
+        return False
+    fj, fm = family(labeler.split("/", 1)[0]), family(model)
+    return fj is not None and fm is not None and fj != fm
+
+
 def _gpt(r: dict) -> bool:
-    """A judge:gpt label that counts: a valid outcome and a labeler of another family than the model of the job."""
-    return r.get("outcome_out") in jr.OUTCOME_VALUES and not rb._same_judge({"model": r.get("model"), "labeler": r.get("labeler_out")})
+    """A judge:gpt label that counts: a valid outcome and a labeler of another, known family than the job model."""
+    return r.get("outcome_out") in jr.OUTCOME_VALUES and outside_judge_ok(r.get("model"), r.get("labeler_out"))
 
 
 def _sources(r: dict) -> tuple[bool, bool, bool]:
