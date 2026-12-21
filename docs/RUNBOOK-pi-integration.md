@@ -573,6 +573,28 @@ To continue the work, run the `resume:` command.
 
 Each git call has a time limit of 1.5 s. A git failure leaves the field empty. It does not stop the job.
 
+### Job record: label catch-up
+
+The nightly step labels the ended pi jobs at 09:00. When the Mac is in dark wake, that run can label 0 jobs.
+The `collect` job (`com.apex-router.collect`, every 1800 s) then runs `label_catchup.maybe_run()` after the collection.
+It starts `scripts/job_outcome_labels.py --limit 400 --max-seconds 600` (900 s limit) only when all checks pass, in this order:
+
+| Step | Check | Code when it stops |
+|---|---|---|
+| 1 | `labels/job_outcomes.on` exists | `off` |
+| 2 | `labels/job_outcomes.jsonl` is older than 20 hours, or is missing | `fresh` |
+| 3 | the last try in `labels/job_outcomes.catchup.json` is older than 2 hours | `throttled` |
+| 4 | `--dry-run` shows 1 or more jobs with no label (60 s limit) | `none-pending` |
+| 5 | the newest Sleep/Wake/DarkWake line of `pmset -g log` is `Wake` (5 s limit) | `not-awake` |
+| 6 | `GET <foundry baseUrl>/health` gives a status below 500 in 5 s | `no-upstream` |
+
+A run gives `ran`; the collect line then ends with `, labels +N`. A failure of the step gives `error`. `--json` gives `label_catchup`.
+The state file holds `last_try`, `rc` and `labelled` only. The step writes `last_try` before the run, so a hung run also waits 2 hours.
+The label script takes a non-blocking lock on `labels/job_outcomes.jsonl.lock`. A second run prints `another label run is active; skipped`.
+
+1. To stop the catch-up and the nightly step, delete `labels/job_outcomes.on`.
+2. To see the last code, run `python -m apex_router.agent_runs collect --json`.
+
 ### Job record: unit record
 
 `apex-router job-record units [--since DAYS] [--min-n N] [--all] [--json]` reads `labels/job_record.jsonl`.
