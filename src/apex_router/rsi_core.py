@@ -2,7 +2,7 @@
 
 Design: docs/research/2026-12-21-rsi-core.md. This command reads ``labels/job_record.jsonl``. It changes no
 route table and no share. The only file that it writes is the ledger ``labels/rsi_ledger.jsonl`` (one row for
-each lever whose level or next requirement changed; ``--no-ledger`` writes nothing).
+each lever whose level or kind of next requirement changed; ``--no-ledger`` writes nothing).
 
 Lever kinds:
   arm     the harness picks one arm for each job with a fixed share (route arm, think arm, turn arm).
@@ -144,7 +144,9 @@ def status(rows, since_days: float | None = None, now: float | None = None) -> d
              "level": lvl, "next": nxt, **ev}
         if lv["kind"] == "arm":
             p = prop.get(lv["point"]) if lv["point"] else None
-            shares = {a["arm"]: a["share"] for a in p["arms"]} if p else {}
+            # a share from a point that is not "ok" (thin, same_judge) is not a proposal: show none
+            shares = {a["arm"]: a["share"] for a in p["arms"]} if p and p.get("state") == "ok" else {}
+            e["bandit_state"] = p.get("state") if p else None
             for a in e["arms"]:
                 a["proposed_share"] = shares.get(a["arm"])
         levers.append(e)
@@ -158,7 +160,8 @@ def format_status(rep: dict) -> str:
              + f", gates labelled {rep['min_labelled']} outside {rep['min_outside']} ({rep['outside_source']})"]
     for e in rep["levers"]:
         flag = " same_judge" if e.get("same_judge") else ""
-        lines.append(f"{e['lever']}: {e['kind']} {e['field']} level {e['level']} next {e['next']}{flag}")
+        bs = f" bandit {e['bandit_state']}" if e.get("bandit_state") else ""
+        lines.append(f"{e['lever']}: {e['kind']} {e['field']} level {e['level']} next {e['next']}{flag}{bs}")
         if e["kind"] == "shadow":
             lines.append(f"  pred {e['n_pred']}  pred+label {e['n']}  agree {e['agree']}  share {f(e['agree_share'])}")
             continue
@@ -185,16 +188,23 @@ def _last_states(path: Path) -> dict[str, tuple]:
     for r in jr._read_jsonl(path):
         lv = r.get("lever")
         if isinstance(lv, str):
-            last[lv] = (r.get("level"), r.get("next"))
+            last[lv] = _state_key(r.get("level"), r.get("next"))
     return last
 
 
+def _state_key(lvl, nxt) -> tuple:
+    """The state that makes a new ledger row: the level and the kind of the next requirement. The arm and the
+    count k of a need code are not part of it: each new labelled job changes k, and that is not a change of state."""
+    return (lvl, nxt.split(":", 1)[0] if isinstance(nxt, str) else nxt)
+
+
 def ledger_rows(rep: dict, last: dict[str, tuple], now: float | None = None) -> list[dict]:
-    """Pure: the new ledger rows (one for each lever whose (level, next) differs from its last row)."""
+    """Pure: the new ledger rows (one for each lever whose level or kind of next requirement differs from its last
+    row; see _state_key). ``last`` comes from _last_states."""
     ts = int((time.time() if now is None else now) * 1000)
     out = []
     for e in rep["levers"]:
-        if last.get(e["lever"]) == (e["level"], e["next"]):
+        if last.get(e["lever"]) == _state_key(e["level"], e["next"]):
             continue
         row = {"ts": ts, "lever": e["lever"], "level": e["level"], "next": e["next"]}
         if e["kind"] == "shadow":

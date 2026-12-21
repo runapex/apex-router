@@ -718,7 +718,8 @@ Design: `docs/research/2026-12-21-rsi-core.md`. The output holds codes and numbe
 | `none` | no requirement (shadow lever) |
 
 `same_judge` is a flag only. It does not change the level. S1 never applies a change.
-The ledger `labels/rsi_ledger.jsonl` (mode 0600) gets one row for each lever whose level or next code changed.
+The ledger `labels/rsi_ledger.jsonl` (mode 0600) gets one row for each lever whose level or kind of next code changed. A new count or a new arm in a need code makes no row.
+The column `prop` shows a share only when the route bandit state of the point is `ok`.
 The nightly step writes the ledger. `--no-ledger` and `--since` write no row.
 
 1. Run `apex-router job-record build`.

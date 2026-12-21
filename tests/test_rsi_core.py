@@ -97,8 +97,14 @@ def test_route_point_uses_bandit_arms_and_share(rc):
     e = _lever(rc.status(rows, now=2e9), "heavy")
     assert [a["arm"] for a in e["arms"]] == ["opus", "inherit"]
     assert (e["level"], e["next"]) == ("L1", "need_labelled:inherit:5")
-    assert all(isinstance(a["proposed_share"], float) for a in e["arms"])
-    assert _lever(rc.status(rows, now=2e9), "turn")["arms"][0]["proposed_share"] is None
+    # an arm with fewer than 10 labelled jobs: the bandit state is "thin", and a thin share is not a proposal
+    assert e["bandit_state"] == "thin" and all(a["proposed_share"] is None for a in e["arms"])
+    ok = _rows(12, route_arm="worker-opus") + _rows(12, outcome="fail", route_arm="worker-inherit")
+    e = _lever(rc.status(ok, now=2e9), "heavy")
+    assert e["bandit_state"] == "ok" and all(isinstance(a["proposed_share"], float) for a in e["arms"])
+    assert abs(sum(a["proposed_share"] for a in e["arms"]) - 1) < 1e-6
+    t = _lever(rc.status(rows, now=2e9), "turn")
+    assert t["bandit_state"] is None and t["arms"][0]["proposed_share"] is None
 
 
 def test_evidence_numbers(rc):
@@ -146,7 +152,9 @@ def test_ledger_new_row_only_on_change(rc):
     assert rc.write_ledger(rc.status(_turn(3, 3), now=2e9), now=2e9) == 0
     same = _turn(3, 3) + _rows(5, outcome=None, turn_arm="turn-steer")
     assert rc.write_ledger(rc.status(same, now=2e9), now=2e9) == 0                  # same level and next
-    assert rc.write_ledger(rc.status(_turn(4, 3), now=2e9), now=2e9) == 1          # next code changed
+    # one more labelled job changes only the count k (and possibly the arm) of the need code: no new row
+    assert rc.write_ledger(rc.status(_turn(4, 3), now=2e9), now=2e9) == 0
+    assert rc.write_ledger(rc.status(_turn(3, 9), now=2e9), now=2e9) == 0
     with p.open("a") as f:
         f.write("not json\n[1]\n")
     assert rc.write_ledger(rc.status(_turn(10, 10), now=2e9), now=2e9) == 1
