@@ -469,3 +469,204 @@ def test_the_lock_is_released_when_the_run_raises(mod, tmp_path, monkeypatch):
     with pytest.raises(RuntimeError):
         mod.run(a)
     os.close(_hold_lock(mod))
+
+
+# --- outside pass (design 2026-12-21-rsi-core.md, section 10): a judge of a second model family ---
+
+def _resp(text, usage=None):
+    return json.dumps({"output": [{"type": "reasoning", "summary": []},
+                                  {"type": "message", "content": [{"type": "output_text", "text": text}]}],
+                       "usage": usage or {"input_tokens": 11, "output_tokens": 7}}).encode()
+
+
+def _outside_setup(mod, tmp_path, monkeypatch, opens, marker=True, inside=None):
+    """Jobs: j1 test arm (route_eligible), j2 not a test arm, j3 think-keep, j4 turn-steer. ``opens`` answers the
+    outside calls in order; an inside call gets ``inside`` (default: rows for all jobs)."""
+    monkeypatch.setattr(mod.time, "time", lambda: 2_000_000_100.0)
+    _job(tmp_path, "j1", created=2_000_000_000_001)
+    _job(tmp_path, "j2", route_eligible=False, think_arm="none", created=2_000_000_000_002)
+    _job(tmp_path, "j3", route_eligible=False, think_arm="think-keep", created=2_000_000_000_003)
+    _job(tmp_path, "j4", route_eligible=None, turn_arm="turn-steer", created=2_000_000_000_004)
+    (tmp_path / "labels").mkdir(exist_ok=True)
+    if marker:
+        (tmp_path / "labels" / "job_outcomes_outside.on").write_text("")
+    monkeypatch.setattr(mod, "proxy", lambda: ("http://127.0.0.1:1", "sk-in-canary"))
+    monkeypatch.setattr(mod, "proxy_outside", lambda: ("http://127.0.0.1:2/gpt5/openai", "sk-out-canary"))
+    monkeypatch.setattr(mod, "outside_api_version", lambda: "2025-04-01-preview")
+    sent = []
+
+    def fake_open(req, timeout=0):
+        sent.append(req)
+        if "/v1/messages" in req.full_url:
+            return _fake_urlopen(inside if inside is not None else "\n".join(_row(j) for j in ("j1", "j2", "j3", "j4", "j5")))(req, timeout)
+        step = opens[sum("/responses" in r.full_url for r in sent) - 1]
+        if isinstance(step, BaseException):
+            raise step
+        return _fake_urlopen(step)(req, timeout)
+    monkeypatch.setattr(mod, "_open", fake_open)
+    a = type("A", (), {"max_age_days": 30, "limit": 0, "group": 10, "dry_run": False, "strict": False,
+                       "retry_wait": 45.0, "outside_limit": 60})()
+    return a, sent
+
+
+def _rows(path):
+    return [json.loads(x) for x in Path(path).read_text().splitlines()] if Path(path).exists() else []
+
+
+def test_outside_pass_is_off_with_no_marker(mod, tmp_path, monkeypatch, capsys):
+    a, sent = _outside_setup(mod, tmp_path, monkeypatch, [], marker=False)
+    assert mod.run(a) == 0
+    assert all("/v1/messages" in r.full_url for r in sent) and len(sent) == 1
+    assert not Path(mod.out_outside()).exists()
+    assert "outside" not in capsys.readouterr().out
+    assert len(_rows(mod.OUT)) == 4                   # the inside pass is unchanged
+
+
+def test_outside_pass_labels_test_arm_jobs_only_with_the_wire_format(mod, tmp_path, monkeypatch, capsys):
+    a, sent = _outside_setup(mod, tmp_path, monkeypatch, [_resp("\n".join(_row(j, outcome="fail") for j in ("j1", "j3", "j4")))])
+    assert mod.run(a) == 0
+    out = [r for r in sent if "/responses" in r.full_url]
+    assert len(out) == 1
+    req = out[0]
+    assert req.full_url == "http://127.0.0.1:2/gpt5/openai/responses?api-version=2025-04-01-preview"
+    assert req.get_header("Authorization") == "Bearer sk-out-canary" and req.get_header("X-api-key") is None
+    body = json.loads(req.data)
+    assert set(body) == {"model", "instructions", "input", "max_output_tokens", "reasoning", "store"}
+    assert body["model"] == mod.JUDGE_OUTSIDE and body["instructions"] == mod.GUIDE
+    assert body["reasoning"] == {"effort": "low"} and body["store"] is False and body["max_output_tokens"] >= 4000
+    items = [json.loads(x) for x in body["input"].splitlines()]
+    assert [i["item"] for i in items] == ["j1", "j3", "j4"]       # j2 is not a test arm
+    inside_items = [json.loads(x) for x in json.loads([r for r in sent if "/v1/messages" in r.full_url][0].data)["messages"][0]["content"].splitlines()]
+    assert items == [i for i in inside_items if i["item"] != "j2"]   # the same item format as the inside pass
+    rows = _rows(mod.out_outside())
+    assert [r["job"] for r in rows] == ["j1", "j3", "j4"] and {r["outcome"] for r in rows} == {"fail"}
+    assert {r["labeler"] for r in rows} == {f"{mod.JUDGE_OUTSIDE}/guide-v1"}
+    assert set(rows[0]) == set(_rows(mod.OUT)[0])                   # the same row fields as job_outcomes.jsonl
+    assert len(_rows(mod.OUT)) == 4 and {r["outcome"] for r in _rows(mod.OUT)} == {"success"}
+    o = capsys.readouterr()
+    assert "  outside labelled 3, not labelled 0; tokens in 11 out 7" in o.out
+    text = Path(mod.out_outside()).read_text() + o.out + o.err
+    for s in ("fix the parser", "CHANGED", "canary"):
+        assert s not in text
+    assert mod.run(a) == 0                                            # a job with a row gets no second outside label
+    assert len([r for r in sent if "/responses" in r.full_url]) == 1 and len(_rows(mod.out_outside())) == 3
+
+
+def test_outside_reply_parse_keeps_only_valid_message_text(mod, monkeypatch):
+    reply = json.dumps({"output": [
+        {"type": "reasoning", "content": [{"type": "output_text", "text": _row("a")}]},   # not a message: ignored
+        {"type": "message", "content": [{"type": "output_text", "text": _row("b", outcome="great") + "\n"},
+                                        {"type": "refusal", "text": _row("b")},
+                                        {"type": "output_text", "text": _row("c") + "\n" + _row("zzz")}]},
+        "x", {"type": "message", "content": "bad"}], "usage": {"input_tokens": 3, "output_tokens": 4}}).encode()
+    monkeypatch.setattr(mod, "_open", _fake_urlopen(reply))
+    rows, usage = mod.ask_outside("http://127.0.0.1:1", "k", [{"item": "a"}, {"item": "b"}, {"item": "c"}])
+    assert [r["item"] for r in rows] == ["c"] and usage == {"input_tokens": 3, "output_tokens": 4}
+    for raw in (b"[]", b"not json", b'{"output": "x"}', b"x" * (mod.MAX_REPLY_BYTES + 5)):
+        monkeypatch.setattr(mod, "_open", _fake_urlopen(raw))
+        try:
+            rows, _ = mod.ask_outside("http://127.0.0.1:1", "k", [{"item": "a"}])
+            assert rows == []
+        except ValueError:
+            pass
+    with pytest.raises(ValueError):
+        mod.ask_outside("http://127.0.0.1.evil.example", "k", [{"item": "a"}])
+
+
+def test_outside_limit_takes_the_oldest_jobs(mod, tmp_path, monkeypatch, capsys):
+    a, sent = _outside_setup(mod, tmp_path, monkeypatch, [_resp("\n".join(_row(j) for j in ("j1", "j3")))])
+    a.outside_limit = 2
+    assert mod.run(a) == 0
+    assert [r["job"] for r in _rows(mod.out_outside())] == ["j1", "j3"]
+    seen = []
+    monkeypatch.setattr(mod, "run", lambda a: seen.append(a.outside_limit) or 0)
+    for argv in (["x"], ["x", "--outside-limit", "5"]):
+        monkeypatch.setattr(mod.sys, "argv", argv)
+        assert mod.main() == 0
+    assert seen == [60, 5]
+
+
+def test_outside_judge_of_the_same_family_is_refused(mod, tmp_path, monkeypatch, capsys):
+    a, sent = _outside_setup(mod, tmp_path, monkeypatch, [])
+    monkeypatch.setattr(mod, "JUDGE_OUTSIDE", "it-entra-claude-sonnet-5-5")
+    assert mod.run(a) == 0
+    assert all("/v1/messages" in r.full_url for r in sent)
+    out = capsys.readouterr().out
+    assert out.count("outside labels: skipped; judge it-entra-claude-sonnet-5-5 is of the same family") == 1
+    assert mod.same_family("x-gpt-5", "y-GPT-6") and not mod.same_family("gpt-6", "claude-haiku") and not mod.same_family("a", "b")
+
+
+def test_a_failed_outside_call_never_changes_the_inside_result(mod, tmp_path, monkeypatch, capsys):
+    a, sent = _outside_setup(mod, tmp_path, monkeypatch, [_http_error(502), _http_error(502)])
+    a.strict = True
+    assert mod.run(a) == 0                                # the inside pass labelled all: rc 0, also with --strict
+    assert mod.slept == [45.0]                            # the same retry rule
+    assert len(_rows(mod.OUT)) == 4 and not _rows(mod.out_outside())
+    o = capsys.readouterr()
+    assert "outside group 1: call failed (HTTPError 502); retry in 45 s" in o.err
+    assert "outside group 1: call failed (HTTPError 502); skipped" in o.err
+    assert "  outside labelled 0, not labelled 3; tokens in 0 out 0" in o.out
+    assert "canary" not in o.out + o.err
+
+    def boom():
+        raise RuntimeError("the key command of the foundry-gpt provider failed sk-canary")
+    monkeypatch.setattr(mod, "proxy_outside", boom)
+    _job(tmp_path, "j5")
+    assert mod.run(a) == 0
+    err = capsys.readouterr().err
+    assert "outside labels: stopped (RuntimeError)" in err and "canary" not in err
+    assert len(_rows(mod.OUT)) == 5
+
+
+def test_outside_pass_uses_the_time_that_is_left(mod, tmp_path, monkeypatch, capsys):
+    now = [1000.0]
+    monkeypatch.setattr(mod, "CLOCK", lambda: now[0])
+    a, sent = _outside_setup(mod, tmp_path, monkeypatch, [_resp(_row("j1")), _resp(_row("j3"))])
+    a.group, a.max_seconds = 1, 600
+    real = mod._open
+    timeouts = []
+
+    def slow(req, timeout=0):
+        if "/v1/messages" in req.full_url:
+            now[0] += 90                                            # each of the 4 inside calls takes 90 s
+        else:
+            assert timeout <= 600 - 4 * 90                          # only the time that is left of the full run
+            timeouts.append(timeout)
+            now[0] += timeout                                       # the outside call uses all of it
+        return real(req, timeout)
+    monkeypatch.setattr(mod, "_open", slow)
+    assert mod.run(a) == 0
+    assert now[0] - 1000.0 <= 600
+    assert timeouts == [180, 60]                                    # 600 - 360 = 240 s left: 180 s, then 60 s
+    assert [r["job"] for r in _rows(mod.out_outside())] == ["j1", "j3"]
+    o = capsys.readouterr()
+    assert "outside group 3: the time budget of the run (600 s) is used; 1 jobs stay for the next run" in o.err
+    assert "  outside labelled 2, not labelled 1" in o.out
+
+
+def test_dry_run_prints_the_outside_count_and_calls_nothing(mod, tmp_path, monkeypatch, capsys):
+    a, sent = _outside_setup(mod, tmp_path, monkeypatch, [], marker=False)
+    monkeypatch.setattr(mod, "proxy_outside", lambda: pytest.fail("dry run read a key"))
+    a.dry_run = True
+    (tmp_path / "labels" / "job_outcomes_outside.jsonl").write_text(json.dumps({"job": "j3"}) + "\n")
+    assert mod.run(a) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert sent == [] and len(lines) == 2
+    assert lines[0].startswith("job outcome labels: 4 ended pi jobs with no label")
+    assert lines[1] == f"outside labels: 2 ended test arm jobs with no outside label (judge {mod.JUDGE_OUTSIDE}, limit 60, marker off)"
+
+
+def test_proxy_outside_refuses_a_remote_url_before_the_key_command(mod, tmp_path, monkeypatch):
+    p = tmp_path / "models.json"
+    p.write_text(json.dumps({"providers": {"foundry-gpt": {"baseUrl": "http://127.0.0.1@evil.example", "apiKey": "!echo k"}}}))
+    monkeypatch.setattr(mod, "MODELS_JSON", str(p))
+    monkeypatch.setattr(mod.subprocess, "run", lambda *a, **k: pytest.fail("the key command ran for a remote URL"))
+    with pytest.raises(RuntimeError):
+        mod.proxy_outside()
+    q = tmp_path / "auth.json"
+    monkeypatch.setattr(mod, "AUTH_JSON", str(q))
+    assert mod.outside_api_version() == "2025-04-01-preview"
+    q.write_text(json.dumps({"foundry-gpt": {"key": "sk-x", "env": {"AZURE_OPENAI_API_VERSION": "2026-01-01"}}}))
+    assert mod.outside_api_version() == "2026-01-01"
+    q.write_text(json.dumps({"foundry-gpt": {"env": {"AZURE_OPENAI_API_VERSION": "x&evil=1"}}}))
+    assert mod.outside_api_version() == "2025-04-01-preview"
