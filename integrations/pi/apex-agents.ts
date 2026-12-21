@@ -22,10 +22,10 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
 import { loadAgents, THINKING, type AgentDef } from "./lib/agentdefs.ts";
-import { childCostCap, childSelfSteer, codeHash, costAdviceLine, effectiveMaxCost, FINAL, JobManager, softCapGate, spawnGate, STALE_CODE_NOTE, withEvidence, withPolicy, XCLASS_HELP, type Meta } from "./lib/agents.ts";
+import { childCostCap, childSelfSteer, codeHash, costAdviceLine, effectiveMaxCost, FINAL, JobManager, softCapGate, spawnGate, STALE_CODE_NOTE, makeTurnSteer, withEvidence, withPolicy, XCLASS_HELP, type Meta } from "./lib/agents.ts";
 import { briefAdvice, briefSize, type BriefSize } from "./lib/briefsize.ts";
 import { InboxOverlay, InboxStore, makeCliRunner, overlayOptionsFor, REFRESH_MS, startPoller, TOGGLE_KEY, widgetLine, widgetText, type TuiFns } from "./lib/inbox.ts";
-import { DEFAULT_ROUTE_TABLE, legacyRoute, pickRouteArm, pickThinkArm, routeNote, thinkNote, type RouteInput, type RouteResult, type RouteTable, type ThinkResult } from "./lib/routearm.ts";
+import { DEFAULT_ROUTE_TABLE, legacyRoute, pickRouteArm, pickThinkArm, pickTurnArm, routeNote, thinkNote, turnNote, type RouteInput, type RouteResult, type RouteTable, type ThinkResult, type TurnResult } from "./lib/routearm.ts";
 import { loadRouteTable } from "./lib/routetable.ts";
 import { predictBrief, type Prediction } from "./lib/routeclassifier.ts";
 import { briefText, rulesText, steEnabled } from "./lib/ste.ts";
@@ -109,8 +109,20 @@ function costSoftCap(pi: ExtensionAPI) {
 	});
 }
 
+/** Child side of the turn arm (lib/routearm.ts pickTurnArm, lib/agents.ts makeTurnSteer). Only a "turn-steer" child
+ *  has APEX_AGENT_TURN_STEER. At that turn it writes <job dir>/turn_steer.json and sends one steer, one time. It never
+ *  blocks a tool call. Runs in every job child, also a leaf, so it is wired before the depth return. */
+function turnSteer(pi: ExtensionAPI) {
+	const onMessage = makeTurnSteer(process.env, content => {
+		pi.sendMessage({ customType: "apex-turn-check", content, display: true }, { deliverAs: "steer" });
+	});
+	if (!onMessage) return;
+	pi.on("message_end", async event => onMessage(event.message));
+}
+
 export default function (pi: ExtensionAPI) {
 	costSoftCap(pi);
+	turnSteer(pi);
 	// A sub-agent at the depth limit gets no tools and no manager: it cannot start jobs or take a parent's messages.
 	if (depth() >= maxDepth()) return;
 	let jobs: JobManager | null = null;
@@ -228,6 +240,13 @@ export default function (pi: ExtensionAPI) {
 			} catch {
 				think = { arm: "error", thinking: route.thinking };
 			}
+			// Turn arm (A/B test, lib/routearm.ts): a third, independent random number. A failure gives "error" (no steer).
+			let turnArm: TurnResult;
+			try {
+				turnArm = pickTurnArm({ agent: def.name, kind, random: Math.random(), env: process.env }, table);
+			} catch {
+				turnArm = { arm: "error" };
+			}
 			// Brief size (lib/briefsize.ts): counts for meta.json and one advice line. A failure never stops the spawn.
 			let brief: BriefSize | undefined;
 			try {
@@ -248,7 +267,7 @@ export default function (pi: ExtensionAPI) {
 				gate_override: gate.override,
 				...(xclass ? { xclass } : {}),
 				...(kind === "xval" && place ? { repo: place.repo, branch: place.branch, head: place.head } : {}),
-				model: route.model, provider: route.provider, thinking: think.thinking, think_arm: think.arm,
+				model: route.model, provider: route.provider, thinking: think.thinking, think_arm: think.arm, turn_arm: turnArm.arm,
 				route_arm: route.arm, route_eligible: route.eligible, parent_model: ctx.model?.id,
 				...(brief ? { brief_steps: brief.steps, brief_chars: brief.chars } : {}),
 				...(pred ?? {}),
@@ -261,7 +280,8 @@ export default function (pi: ExtensionAPI) {
 			const routeLine = routeNote(route, legacyModel); // D7: only when the arm changed the model
 			const briefLine = briefAdvice(def.name, kind, brief); // never refuses; "" for a small brief
 			const thinkLine = thinkNote(think);
-			const advice = [routeLine, thinkLine, briefLine, advice0, budget.note, stale, ...gate.warnings].filter(Boolean).join("\n");
+			const turnLine = turnNote(turnArm);
+			const advice = [routeLine, thinkLine, turnLine, briefLine, advice0, budget.note, stale, ...gate.warnings].filter(Boolean).join("\n");
 			const wait = Math.min(Math.max(p.wait_s ?? 0, 0), MAX_WAIT_S);
 			if (wait > 0) {
 				const [r] = await holdWait([m.id], () => manager().wait([m.id], wait * 1000, "all", signal));

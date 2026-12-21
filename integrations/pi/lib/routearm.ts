@@ -34,6 +34,11 @@
  *   All other spawns: arm "none" (thinking unchanged). An exception gives arm "error" (thinking unchanged).
  *   Measured: opus workers at medium and high had the same success (0.40, 0.42) at half the cost for each success.
  *
+ * Turn arm (pickTurnArm, a third, independent random number r3): agent "worker", kind "pi", APEX_ROUTE_AB not "0":
+ *   r3 < worker_turn_steer (0.5) -> arm "turn-steer": the child gets APEX_AGENT_TURN_STEER=60 and steers itself once at
+ *   turn 60 (apex-agents.ts turnSteer). Else arm "turn-keep". All other spawns: arm "none". An exception gives "error".
+ *   Measured on 868 labelled worker jobs: success 0.61 below 20 turns, 0.32 at 60 to 99, 0.18 at 100 or more.
+ *
  * Route table (data): the model ids and the probabilities come from a RouteTable. The built-in constants below are
  * the defaults (DEFAULT_ROUTE_TABLE, equal to `route_arms` in apex_router.model_registry.DEFAULTS). lib/routetable.ts
  * reads `route_arms` from ~/.apex-router/models.json. resolveRouteTable uses the default for each bad or missing field.
@@ -50,6 +55,9 @@ export const P_SCOUT_SONNET = 0.5;
 export const P_WORKER_SONNET_TEST = 0.5; // owner decision 2026-12-17: 0.2 -> 0.5 (the test-command regex matches few briefs)
 export const P_OPUS = 0.5;
 export const P_THINK_MEDIUM = 0.5;
+export const P_TURN_STEER = 0.5;
+/** Turn of the one turn-check steer in the arm "turn-steer" (env APEX_AGENT_TURN_STEER of the child). */
+export const TURN_STEER_AT = 60;
 
 /** Model ids and probabilities of the A/B test. Keys are equal to `route_arms` in model_registry.DEFAULTS. */
 export type RouteTable = {
@@ -62,6 +70,7 @@ export type RouteTable = {
 	worker_sonnet_test: number;
 	heavy_opus: number;
 	worker_think_medium: number;
+	worker_turn_steer: number;
 };
 
 export const DEFAULT_ROUTE_TABLE: Readonly<RouteTable> = Object.freeze({
@@ -74,10 +83,11 @@ export const DEFAULT_ROUTE_TABLE: Readonly<RouteTable> = Object.freeze({
 	worker_sonnet_test: P_WORKER_SONNET_TEST,
 	heavy_opus: P_OPUS,
 	worker_think_medium: P_THINK_MEDIUM,
+	worker_turn_steer: P_TURN_STEER,
 });
 
 const TABLE_MODELS = ["model_sonnet", "model_opus", "model_fable", "model_haiku"] as const;
-const TABLE_PROBS = ["scout_haiku", "scout_sonnet", "worker_sonnet_test", "heavy_opus", "worker_think_medium"] as const;
+const TABLE_PROBS = ["scout_haiku", "scout_sonnet", "worker_sonnet_test", "heavy_opus", "worker_think_medium", "worker_turn_steer"] as const;
 
 /** A complete, valid table from any value. A probability is a finite number from 0 to 1; a model id is a non-empty
  *  string. Each bad or missing field gets the built-in value. Never throws. */
@@ -236,6 +246,39 @@ export function pickThinkArm(input: ThinkInput, table?: Partial<RouteTable> | nu
 /** The thinking arm changed the thinking: agent_spawn then adds one line to its text. */
 export function thinkNote(t: ThinkResult): string {
 	return t?.arm === "think-medium" ? "think arm think-medium: thinking medium (A/B test; set thinking to override, APEX_ROUTE_AB=0 to stop)" : "";
+}
+
+export type TurnInput = {
+	agent: string;
+	kind: string;
+	/** Uniform random number in [0,1), independent of the route and thinking numbers. The caller passes Math.random(). */
+	random: number;
+	env: Record<string, string | undefined>;
+};
+
+/** turnSteer: the turn of the one steer (TURN_STEER_AT) in the arm "turn-steer", else undefined. */
+export type TurnResult = { arm: string; turnSteer?: number };
+
+function decideTurn(i: TurnInput, t: RouteTable): TurnResult {
+	if (i.kind !== "pi" || i.agent !== "worker") return { arm: "none" };
+	if (i.env.APEX_ROUTE_AB === "0") return { arm: "none" };
+	const r = i.random;
+	if (typeof r !== "number" || !(r >= 0 && r < 1)) throw new RangeError(`random must be in [0,1), got ${r}`);
+	return r < t.worker_turn_steer ? { arm: "turn-steer", turnSteer: TURN_STEER_AT } : { arm: "turn-keep" };
+}
+
+/** Pick the turn arm. Never throws: an exception gives arm "error" (no steer). */
+export function pickTurnArm(input: TurnInput, table?: Partial<RouteTable> | null): TurnResult {
+	try {
+		return decideTurn(input, table == null ? DEFAULT_ROUTE_TABLE : resolveRouteTable(table));
+	} catch {
+		return { arm: "error" };
+	}
+}
+
+/** The turn arm gives the child a turn check: agent_spawn then adds one line to its text. */
+export function turnNote(t: TurnResult): string {
+	return t?.arm === "turn-steer" ? `turn arm turn-steer: one check message at turn ${t.turnSteer ?? TURN_STEER_AT} (A/B test; APEX_ROUTE_AB=0 to stop)` : "";
 }
 
 /** The model changed against the old behaviour: agent_spawn then adds one line to its text (D7). */
