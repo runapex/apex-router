@@ -304,3 +304,116 @@ def test_cli_and_nightly_write_only_the_ledger(rc, monkeypatch, tmp_path):
     assert rc.main(["status"]) == 0
     assert isinstance(nightly._rsi_section(), str)
     assert [f for f in seen() if f not in before] == ["labels/rsi_ledger.jsonl"]
+
+
+# ---- S2: outside sources (design section 10) -------------------------------------------------------------
+
+GPT = "it-entra-gpt-6.1-sol/guide-v1"
+CLAUDE = "it-entra-claude-opus-5-5"          # the job model: a judge:gpt label counts only for a known other family
+
+
+def _rc(n, **k):
+    return _rows(n, **{"model": CLAUDE, **k})
+
+
+def test_each_outside_source_counts_and_a_job_counts_one_time(rc):
+    rows = (_rc(10, turn_arm="turn-steer", git="kept", xval_first="GO", outcome_out="success", labeler_out=GPT)   # 3 sources
+            + _rc(10, turn_arm="turn-steer", outcome=None, xval_first="NO-GO")
+            + _rc(10, turn_arm="turn-steer", outcome=None, outcome_out="fail", labeler_out=GPT)
+            + _rc(5, turn_arm="turn-steer", outcome=None, xval_first="BLOCKED", git="no_commit", outcome_out=SECRET, labeler_out=GPT))
+    a = _lever(rc.status(rows, now=2e9), "turn")["arms"][0]
+    assert (a["out_git"], a["out_xval"], a["out_gpt"], a["outside"], a["n"]) == (10, 20, 20, 30, 35)
+
+
+def test_judge_gpt_of_the_same_family_does_not_count(rc):
+    same = _rc(10, turn_arm="turn-steer", model="m-x", outcome_out="success", labeler_out="m-x/guide-v1")
+    same += _rc(10, turn_arm="turn-steer", model="m-x", outcome_out="success", labeler_out="m-x")
+    bad = _rc(5, turn_arm="turn-steer", outcome_out="success", labeler_out=None) + _rc(5, turn_arm="turn-steer", model=SECRET,
+                                                                                           outcome_out="success", labeler_out=GPT)
+    e = _lever(rc.status(same + bad, now=2e9), "turn")
+    assert e["arms"][0]["out_gpt"] == 0 and e["arms"][0]["outside"] == 0 and e["agree_n"] == 0
+
+
+def test_outside_success_uses_the_first_source_in_order_git_xval_gpt(rc):
+    rows = (_rc(1, turn_arm="turn-steer", git="reverted", xval_first="GO", outcome_out="success", labeler_out=GPT)   # git: no
+            + _rc(1, turn_arm="turn-steer", git="kept", xval_first="NO-GO", outcome_out="fail", labeler_out=GPT)     # git: yes
+            + _rc(1, turn_arm="turn-steer", git="not_merged", xval_first="NO-GO", outcome_out="success", labeler_out=GPT)  # xval: no
+            + _rc(1, turn_arm="turn-steer", xval_first="GO", outcome_out="fail", labeler_out=GPT)                    # xval: yes
+            + _rc(1, turn_arm="turn-steer", outcome_out="success", labeler_out=GPT)                                  # gpt: yes
+            + _rc(1, turn_arm="turn-steer", outcome_out="partial", labeler_out=GPT)                                  # gpt: no
+            + _rc(1, turn_arm="turn-steer", outcome_out="success", labeler_out="m-x"))                               # none
+    a = _lever(rc.status(rows, now=2e9), "turn")["arms"][0]
+    assert (a["outside"], a["outside_success"], a["outside_success_share"]) == (6, 3, 0.5)
+    assert rc._outside_success({"git": "kept"}) is True and rc._outside_success({}) is None
+
+
+def test_agree_inside_and_judge_gpt(rc):
+    rows = (_rc(3, turn_arm="turn-steer", outcome="success", outcome_out="success", labeler_out=GPT)
+            + _rc(1, turn_arm="turn-keep", outcome="fail", outcome_out="fail", labeler_out=GPT)
+            + _rc(2, turn_arm="turn-keep", outcome="success", outcome_out="partial", labeler_out=GPT)
+            + _rc(4, turn_arm="turn-steer", outcome=None, outcome_out="success", labeler_out=GPT)          # no inside label
+            + _rc(4, turn_arm="turn-steer", outcome="success", outcome_out="success", labeler_out="m-x")   # same family
+            + _rc(4, turn_arm="turn-steer", outcome="success", outcome_out=SECRET, labeler_out=GPT)        # bad label
+            + _rc(4, outcome="success", outcome_out="fail", labeler_out=GPT))                                # no arm
+    e = _lever(rc.status(rows, now=2e9), "turn")
+    assert (e["agree_n"], e["agree"], e["agree_share"]) == (6, 4, 0.667)
+    assert _lever(rc.status([], now=2e9), "turn")["agree_share"] is None
+    out = rc.format_status(rc.status(rows, now=2e9))
+    assert "agree inside/judge:gpt 4 of 6" in out
+
+
+def test_level_gates_do_not_change_with_the_new_sources(rc):
+    lv = lambda rows: (lambda e: (e["level"], e["next"]))(_lever(rc.status(rows, now=2e9), "turn"))   # noqa: E731
+    xv = lambda n, arm: _rc(n, outcome=None, xval_first="GO", turn_arm=arm)                          # noqa: E731
+    gp = lambda n, arm: _rc(n, outcome=None, outcome_out="fail", labeler_out=GPT, turn_arm=arm)      # noqa: E731
+    assert lv(xv(40, "turn-steer") + gp(40, "turn-keep"))[0] == "L1"               # outside only: inside gate first
+    assert lv(_turn(10, 9) + xv(30, "turn-steer") + gp(30, "turn-keep")) == ("L1", "need_labelled:turn-keep:1")
+    assert lv(_turn(10, 10) + xv(30, "turn-steer") + gp(29, "turn-keep")) == ("L2", "need_outside:turn-keep:1")
+    assert lv(_turn(10, 10) + xv(30, "turn-steer") + gp(30, "turn-keep")) == ("L3-ready", "owner_decision")
+    assert rc.MIN_LABELLED == 10 and rc.MIN_OUTSIDE == 30
+
+
+def test_bad_outside_fields_never_raise_and_give_no_text(rc):
+    rows = [{"turn_arm": "turn-steer", "outcome": "success", "model": m, "outcome_out": o, "labeler_out": l, "xval_first": x}
+            for m in (SECRET, None, 5, "m-x") for o in (SECRET, None, ["success"], "success")
+            for l in (SECRET, None, 7, GPT) for x in (SECRET, None, {"a": 1}, "GO")]
+    rep = rc.status(rows, now=2e9)
+    for out in (json.dumps(rep), rc.format_status(rep)):
+        assert "SECRET" not in out and "/srv" not in out
+
+
+# ---- xval n8sb ------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("model,labeler,ok", [
+    ("it-entra-claude-opus-5-5", "it-entra-gpt-6.1-sol/guide-v1", True),
+    ("it-entra-gpt-6.1-sol", "it-entra-claude-haiku-5-5/guide-v1", False),   # haiku is the inside judge: not in OUTSIDE_JUDGES
+    ("it-entra-gpt-6.1-sol", "it-entra-gpt-6/guide-v1", False),              # two ids of one family
+    ("it-entra-claude-opus-5-5", "it-entra-claude-haiku-5-5/guide-v1", False),
+    ("it-entra-claude-opus-5-5", "it-entra-claude-opus-5-5/guide-v1", False),
+    ("ornith-1.5:9b", "it-entra-gpt-6.1-sol/guide-v1", False),               # the family of the job model is not known
+    ("it-entra-claude-opus-5-5", "ornith-1.5:9b/guide-v1", False),           # the family of the judge is not known
+    ("it-entra-claude-opus-5-5", "feature/customer", False),                 # a branch name is not a labeler
+    ("it-entra-claude-opus-5-5", "it-entra-gpt-6.1-sol", False),             # no guide part
+    ("it-entra-claude-opus-5-5", "claude-and-gpt/guide-v1", False),          # two families in one name
+    ("it-entra-claude-opus-5-5", "chatgptx/guide-v1", False),                # gpt is not its own token
+    # xval s8tx: a judge counts only by its exact id in OUTSIDE_JUDGES
+    ("it-entra-claude-opus-5-5", "gpt6customer/guide-v1", False),
+    ("it-entra-claude-opus-5-5", "gpt-6/guide-v1", False),
+    ("it-entra-claude-opus-5-5", "it-entra-gpt-6.1-sol/guide-v1\n", False),
+    ("it-entra-claude-opus-5-5", "it-entra-gpt-6.1-sol/guide-v1/think", False),
+    ("it-entra-claude-opus-5-5", " it-entra-gpt-6.1-sol/guide-v1", False),
+    ("it-entra-claude-opus-5-5", "it-entra-gpt-6.1-sol/guide-v1x", False),
+    ("it-entra-claude-opus-5-5", "IT-ENTRA-GPT-6.1-SOL/guide-v1", False),
+    ("claude6customer", "it-entra-gpt-6.1-sol/guide-v1", False),             # claude is not its own token
+    ("it-entra-claude-opus-5-5\n", "it-entra-gpt-6.1-sol/guide-v1", True),   # the job model family is a token search
+    ("it-entra-claude-opus-5-5", None, False), (None, "it-entra-gpt-6.1-sol/guide-v1", False),
+    ("it-entra-claude-opus-5-5", ["it-entra-gpt-6.1-sol/guide-v1"], False),
+])
+def test_outside_judge_must_be_a_known_other_family(rc, model, labeler, ok):
+    assert rc.outside_judge_ok(model, labeler) is ok
+    rows = []
+    for arm in ("turn-steer", "turn-keep"):
+        rows += _rows(30, model=model or "m-x", turn_arm=arm, outcome_out="success", labeler_out=labeler)
+    e = _lever(rc.status(rows, now=2e9), "turn")
+    assert e["level"] == ("L3-ready" if ok else "L2")
+    assert all(a["out_gpt"] == (30 if ok else 0) for a in e["arms"])

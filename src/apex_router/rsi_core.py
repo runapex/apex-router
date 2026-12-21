@@ -11,8 +11,16 @@ Lever kinds:
 Levels of an arm lever (S1 never applies a change):
   L1        an arm has fewer than MIN_LABELLED jobs with an inside label (``outcome``)
   L2        each arm has MIN_LABELLED or more labelled jobs
-  L3-ready  each arm also has MIN_OUTSIDE or more jobs with an outside label (``git``: kept, reverted, fixed_later)
+  L3-ready  each arm also has MIN_OUTSIDE or more jobs with an outside label
 A shadow lever is L0. ``same_judge`` (route_bandit) is a flag only; the L3 gate counts outside labels only.
+
+Outside sources, in order (design section 4). A job is outside-labelled when it has 1 or more of them:
+  outcome:git   ``git``: kept, reverted, fixed_later
+  outcome:xval  ``xval_first``: GO, NO-GO
+  judge:gpt     ``outcome_out``, only when ``labeler_out`` is not the family of the model of the job
+                (the rule of ``route_bandit._same_judge``)
+An outside success: the first source of the job, in this order, says kept, GO or success.
+``agree`` (each arm lever): of the jobs with an inside label and a judge:gpt label, the count where both are equal.
 
 Next requirement (code): ``need_labelled:<arm>:<k>``, ``need_outside:<arm>:<k>``, ``owner_decision``, ``none``.
 The arm in a need code is the arm with the largest gap (the first arm on a tie).
@@ -26,6 +34,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -36,7 +45,9 @@ from . import route_bandit as rb
 MIN_LABELLED = 10                    # L1 -> L2 gate (inside label, each arm)
 MIN_OUTSIDE = 30                     # L2 -> L3 gate (outside label, each arm)
 OUTSIDE_VALUES = ("kept", "reverted", "fixed_later")
-OUTSIDE_SOURCE = "outcome:git"
+XVAL_VALUES = jr.XVAL_VERDICTS
+OUTSIDE_SOURCES = ("outcome:git", "outcome:xval", "judge:gpt")
+OUTSIDE_SOURCE = ",".join(OUTSIDE_SOURCES)
 LEDGER_NAME = "rsi_ledger.jsonl"
 
 _POINT_SCOPE = {"scout": ("scout",), "worker_test": ("worker",), "heavy": ("worker", "reviewer"), "think": ("worker",)}
@@ -63,8 +74,60 @@ def _levers() -> tuple[dict, ...]:
 LEVERS = _levers()
 
 
+# The family of a job model: the word as its own token (no letter and no digit before or after it).
+_FAMILY_RES = (("claude", re.compile(r"(?<![a-z0-9])claude(?![a-z0-9])")), ("gpt", re.compile(r"(?<![a-z0-9])gpt(?![a-z0-9])")))
+# The outside judges, by exact model id, with their family. A judge that is not in this table never counts.
+# Why a table and not a pattern (xval n8sb, s8tx): two review rounds each found a string that a pattern let pass.
+OUTSIDE_JUDGES = {"it-entra-gpt-6.1-sol": "gpt"}
+_GUIDE_RE = re.compile(r"guide-v[0-9]{1,3}")
+
+
+def family(name) -> str | None:
+    """The model family that a job model name carries as its own token (`claude`, `gpt`), or None. A name with
+    both, or with none, has no known family."""
+    if not isinstance(name, str):
+        return None
+    hit = [f for f, rx in _FAMILY_RES if rx.search(name.lower())]
+    return hit[0] if len(hit) == 1 else None
+
+
+def outside_judge_ok(model, labeler) -> bool:
+    """True only when the label is proved to come from another model family. Fail closed: the labeler must be
+    exactly `<judge id>/guide-vN` with a judge id of OUTSIDE_JUDGES, the family of the job model must be known,
+    and the two families must differ."""
+    if not isinstance(labeler, str):
+        return False
+    parts = labeler.split("/")
+    if len(parts) != 2 or not _GUIDE_RE.fullmatch(parts[1]):
+        return False
+    fj, fm = OUTSIDE_JUDGES.get(parts[0]), family(model)
+    return fj is not None and fm is not None and fj != fm
+
+
+def _gpt(r: dict) -> bool:
+    """A judge:gpt label that counts: a valid outcome and a labeler of another, known family than the job model."""
+    return r.get("outcome_out") in jr.OUTCOME_VALUES and outside_judge_ok(r.get("model"), r.get("labeler_out"))
+
+
+def _sources(r: dict) -> tuple[bool, bool, bool]:
+    """(git, xval, gpt): the outside sources of a row, in the order of the design."""
+    return r.get("git") in OUTSIDE_VALUES, r.get("xval_first") in XVAL_VALUES, _gpt(r)
+
+
 def _outside(r: dict) -> bool:
-    return r.get("git") in OUTSIDE_VALUES
+    return any(_sources(r))
+
+
+def _outside_success(r: dict) -> bool | None:
+    """The first source of the row says kept, GO or success. None when the row has no outside source."""
+    git, xval, gpt = _sources(r)
+    if git:
+        return r["git"] == "kept"
+    if xval:
+        return r["xval_first"] == "GO"
+    if gpt:
+        return r["outcome_out"] == "success"
+    return None
 
 
 def _r(v, d=3):
@@ -78,7 +141,9 @@ def _arm_evidence(arm: str, rs: list[dict]) -> dict:
     cost = [r["cost_usd"] for r in rs if jr._is_num(r.get("cost_usd"))]
     lab_cost = sum(r["cost_usd"] for r in lab if jr._is_num(r.get("cost_usd")))
     ci = jr.wilson(len(ok), len(lab))
-    out = [r for r in rs if _outside(r)]
+    src = [_sources(r) for r in rs]
+    out = [r for r, s in zip(rs, src) if any(s)]
+    out_ok = sum(1 for r in out if _outside_success(r))
     return {
         "arm": arm, "n": len(rs), "labelled": len(lab), "success": len(ok),
         "success_share": _r(len(ok) / len(lab)) if lab else None,
@@ -87,7 +152,9 @@ def _arm_evidence(arm: str, rs: list[dict]) -> dict:
         "cost_per_success": round(lab_cost / len(ok), 2) if ok else None,
         "cost_not_success": round(sum(r["cost_usd"] for r in bad if jr._is_num(r.get("cost_usd"))), 2),
         "outside": len(out),
-        "outside_kept": sum(1 for r in out if r["git"] == "kept"),
+        "outside_kept": sum(1 for r in out if r.get("git") == "kept"),
+        "out_git": sum(1 for s in src if s[0]), "out_xval": sum(1 for s in src if s[1]), "out_gpt": sum(1 for s in src if s[2]),
+        "outside_success": out_ok, "outside_success_share": _r(out_ok / len(out)) if out else None,
     }
 
 
@@ -104,7 +171,10 @@ def evidence(lever: dict, rows: list[dict]) -> dict:
         rs = [r for r in rows if test(r)]
         lab_rows += [r for r in rs if r.get("outcome") in jr.OUTCOME_VALUES]
         arms.append(_arm_evidence(arm, rs))
-    return {"arms": arms, "same_judge": any(rb._same_judge(r) for r in lab_rows)}
+    both = [r for r in lab_rows if _gpt(r)]
+    agree = sum(1 for r in both if r["outcome"] == r["outcome_out"])
+    return {"arms": arms, "same_judge": any(rb._same_judge(r) for r in lab_rows),
+            "agree_n": len(both), "agree": agree, "agree_share": _r(agree / len(both)) if both else None}
 
 
 def level(lever: dict, ev: dict) -> tuple[str, str]:
@@ -161,7 +231,7 @@ def status(rows, since_days: float | None = None, now: float | None = None) -> d
             for a in e["arms"]:
                 a["proposed_share"] = shares.get(a["arm"])
         levers.append(e)
-    return {"since_days": since_days, "jobs": len(rows), "outside_source": OUTSIDE_SOURCE,
+    return {"since_days": since_days, "jobs": len(rows), "outside_source": OUTSIDE_SOURCE, "outside_sources": list(OUTSIDE_SOURCES),
             "min_labelled": MIN_LABELLED, "min_outside": MIN_OUTSIDE, "levers": levers}
 
 
@@ -177,14 +247,17 @@ def format_status(rep: dict) -> str:
             lines.append(f"  pred {e['n_pred']}  pred+label {e['n']}  agree {e['agree']}  share {f(e['agree_share'])}")
             continue
         lines.append(f"  {'arm':<22}{'n':>6}{'lab':>6}{'succ':>6}{'share':>7}{'ci95':>12}{'$med':>8}{'$/succ':>8}"
-                     f"{'$notsucc':>10}{'out':>5}{'kept':>5}{'prop':>8}")
+                     f"{'$notsucc':>10}{'out':>5}{'kept':>5}{'git':>5}{'xval':>5}{'gpt':>5}{'osucc':>7}{'prop':>8}")
         for a in e["arms"]:
             ci = f"{a['ci'][0]:.2f}-{a['ci'][1]:.2f}" if a["ci"] else "-"
             lines.append(f"  {a['arm']:<22}{a['n']:>6}{a['labelled']:>6}{a['success']:>6}{f(a['success_share']):>7}{ci:>12}"
                          f"{f(a['cost_median'], '%.2f'):>8}{f(a['cost_per_success'], '%.2f'):>8}{f(a['cost_not_success'], '%.2f'):>10}"
-                         f"{a['outside']:>5}{a['outside_kept']:>5}{f(a['proposed_share'], '%.4f'):>8}")
+                         f"{a['outside']:>5}{a['outside_kept']:>5}{a['out_git']:>5}{a['out_xval']:>5}{a['out_gpt']:>5}"
+                         f"{f(a['outside_success_share']):>7}{f(a['proposed_share'], '%.4f'):>8}")
+        lines.append(f"  agree inside/judge:gpt {e['agree']} of {e['agree_n']}  share {f(e['agree_share'])}")
     lines.append("report only: no route table changed. L1 < 10 labelled, L2 >= 10 labelled, L3-ready >= 30 outside for each arm. "
-                 "same_judge is a flag only.")
+                 "out = jobs with 1 or more outside sources; osucc = share where the first source (git, xval, gpt) says kept, GO "
+                 "or success. same_judge is a flag only.")
     return "\n".join(lines)
 
 

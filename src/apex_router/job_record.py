@@ -15,6 +15,13 @@ Git outcome (no model call): for a job that recorded ``git_head_start`` and ``gi
   kept         merged, not reverted, no fix after it
 A class is final when the job ended more than FOLLOW_DAYS ago; before that, each build computes it again.
 
+Outside sources (design section 10):
+  judge:gpt     ``labels/job_outcomes_outside.jsonl`` (same row format as the inside labels) -> ``outcome_out``,
+                ``labeler_out``
+  outcome:xval  the xval jobs (``kind`` xval) with the ``branch`` of the job, created after the job started ->
+                ``xval_first`` (GO or NO-GO of the earliest one with a verdict), ``xval_rounds`` (count). The job
+                has a branch only in a worktree: ``git_branch``, else ``apexjob/<last folder of cwd>``.
+
 Privacy: a row holds ids, enums, counts and numbers. No brief, answer, path, commit subject or file name.
 The folder of a job is stored as a short hash (``cwd_key``), for grouping only.
 
@@ -28,6 +35,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -41,6 +49,7 @@ JOB_DIRS = (HOME / "pi-jobs", HOME / "pi-jobs-archive")
 LABELS = HOME / "labels"
 RUNS = LABELS / "agent_runs.jsonl"
 OUTCOMES = LABELS / "job_outcomes.jsonl"
+OUTSIDE = LABELS / "job_outcomes_outside.jsonl"   # judge:gpt (a judge of another model family), same row format
 OUT = LABELS / "job_record.jsonl"
 
 SCHEMA = 1
@@ -60,6 +69,7 @@ BY = ("route_arm", "think_arm", "turn_arm", "model", "agent", "xclass", "end", "
 TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:()\-]{0,63}$")
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:\-]{0,63}(?:/[A-Za-z0-9][A-Za-z0-9_.:\-]{0,31})?$")
 OUTCOME_VALUES = ("success", "partial", "fail")
+XVAL_VERDICTS = ("GO", "NO-GO")    # outcome:xval; another verdict (GO-WITH-CHANGES, BLOCKED, none) is no verdict
 
 
 FILE_NAME_RE = re.compile(r"\.[A-Za-z]{1,5}\Z")      # customer.txt, notes.md: a file name, not an id (gpt-6.1-sol passes)
@@ -100,15 +110,19 @@ def _read_jsonl(path: Path) -> list[dict]:
 
 
 def _num(v):
-    """meta.json holds numbers as numbers or as strings."""
+    """meta.json holds numbers as numbers or as strings. None for a value that is not a finite number that float
+    arithmetic can use (inf, nan, a JSON integer such as 10**400): such a value cannot be compared or summed."""
     if isinstance(v, bool):
         return None
-    if isinstance(v, (int, float)):
-        return v
     try:
-        return float(v) if v is not None else None
-    except (TypeError, ValueError):
+        n = v if isinstance(v, (int, float)) else (float(v) if v is not None else None)
+        return n if n is not None and math.isfinite(n) and abs(n) < 1e300 else None
+    except (TypeError, ValueError, OverflowError):
         return None
+
+
+# `<judge model>/guide-vN[/variant]`: the only form of a labeler that the outside label join keeps
+LABELER_OUT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,79}/guide-v[0-9]{1,3}(?:/[a-z]{1,12})?")   # use fullmatch: `$` lets a line end pass
 
 
 def end_class(meta: dict) -> str:
@@ -215,7 +229,12 @@ def git_outcome(meta: dict, now: float | None = None) -> dict | None:
 # ---- build ---------------------------------------------------------------------------------------------
 
 def _metas() -> dict[str, dict]:
-    out: dict[str, dict] = {}
+    return {k: m for k, (m, _d) in _scan().items()}
+
+
+def _scan() -> dict[str, tuple[dict, Path]]:
+    """id -> (meta, job folder)."""
+    out: dict[str, tuple[dict, Path]] = {}
     for base in JOB_DIRS:
         try:
             dirs = [d for d in base.iterdir() if d.is_dir()]
@@ -227,11 +246,67 @@ def _metas() -> dict[str, dict]:
             except (OSError, ValueError):
                 continue
             if isinstance(m, dict):
-                out.setdefault(str(m.get("id") or d.name), m)
+                out.setdefault(str(m.get("id") or d.name), (m, d))
     return out
 
 
-def record(meta: dict, run: dict | None, label: dict | None, git: dict | None) -> dict:
+# ---- outcome:xval ---------------------------------------------------------------------------------------
+
+def job_branch(meta: dict) -> str | None:
+    """The branch of a worker job that ran in a worktree: ``git_branch``, else ``apexjob/<last folder of cwd>``.
+    None for a job outside a worktree (a shared branch such as main must not join)."""
+    cwd = meta.get("cwd")
+    if not isinstance(cwd, str) or "/pi-jobs-wt/" not in cwd:
+        return None
+    b = meta.get("git_branch")
+    if isinstance(b, str) and b.strip():
+        return b.strip()
+    name = os.path.basename(cwd.rstrip("/"))
+    return f"apexjob/{name}" if name else None
+
+
+class XvalIndex:
+    """The xval jobs by branch. Reads a result.md only when a worker job joins it, and one time only."""
+
+    def __init__(self, scan: dict[str, tuple[dict, Path]]):
+        self.by_branch: dict[str, list[tuple[float, str, Path]]] = {}
+        self._verdicts: dict[str, str | None] = {}
+        self.reads = 0
+        for xid, (m, d) in scan.items():
+            b, created = m.get("branch"), _num(m.get("created"))   # a time that is not finite cannot be compared (xval n8sb)
+            if m.get("kind") != "xval" or not isinstance(b, str) or not b.strip() or created is None:
+                continue
+            self.by_branch.setdefault(b.strip(), []).append((created, xid, d))
+        for xs in self.by_branch.values():
+            xs.sort(key=lambda x: (x[0], x[1]))
+
+    def verdict(self, xid: str, d: Path) -> str | None:
+        if xid not in self._verdicts:
+            v = None
+            try:
+                from .agent_runs import _verdict
+                self.reads += 1
+                v = _verdict((d / "result.md").read_text(errors="replace"))
+            except Exception:  # noqa: BLE001 — a missing or bad result.md is no verdict
+                v = None
+            self._verdicts[xid] = v if v in XVAL_VERDICTS else None
+        return self._verdicts[xid]
+
+    def join(self, meta: dict) -> dict | None:
+        """{"first": verdict or None, "rounds": n} for the xval jobs of the branch of the job that were created after
+        the job started. None when the job has no branch, no start time or no such xval job."""
+        b, started = job_branch(meta), _num(meta.get("started"))
+        if b is None or started is None:
+            return None
+        xs = [x for x in self.by_branch.get(b, ()) if x[0] > started]
+        if not xs:
+            return None
+        first = next((v for v in (self.verdict(xid, d) for _c, xid, d in xs) if v), None)
+        return {"first": first, "rounds": len(xs)}
+
+
+def record(meta: dict, run: dict | None, label: dict | None, git: dict | None,
+           out: dict | None = None, xval: dict | None = None) -> dict:
     argv = [str(a) for a in meta.get("argv") or []]
     usage = meta.get("usage") if isinstance(meta.get("usage"), dict) else {}
     started, ended = _num(meta.get("started")), _num(meta.get("ended"))
@@ -267,6 +342,16 @@ def record(meta: dict, run: dict | None, label: dict | None, git: dict | None) -
             row[k] = _token(label.get(k))
         row["conf"] = _num(label.get("conf"))
         row["labeler"] = _token(label.get("labeler"), ID_RE)
+    if out:
+        # a labeler that is not `<judge model>/guide-vN[/variant]` is not kept, and its label is not kept (xval n8sb:
+        # a token-shaped string such as a branch name passed the token check)
+        lab_out = out.get("labeler") if isinstance(out.get("labeler"), str) and LABELER_OUT_RE.fullmatch(out["labeler"]) else None
+        row["labeler_out"] = lab_out
+        row["outcome_out"] = out.get("outcome") if lab_out and out.get("outcome") in OUTCOME_VALUES else None
+    if xval:
+        row["xval_first"] = xval.get("first") if xval.get("first") in XVAL_VERDICTS else None
+        n = xval.get("rounds")
+        row["xval_rounds"] = n if isinstance(n, int) and not isinstance(n, bool) and n >= 0 else None
     if git:
         row["git"] = git["class"]
         row["git_commits"] = git["commits"]
@@ -280,8 +365,11 @@ def build(now: float | None = None) -> dict:
     now = time.time() if now is None else now
     runs = {str(r.get("id")): r for r in _read_jsonl(RUNS)}
     labels = {str(r.get("job")): r for r in _read_jsonl(OUTCOMES)}
+    outside = {str(r.get("job")): r for r in _read_jsonl(OUTSIDE)}
     old = {str(r.get("id")): r for r in _read_jsonl(OUT)}
-    metas = _metas()
+    scan = _scan()
+    metas = {k: m for k, (m, _d) in scan.items()}
+    xvals = XvalIndex(scan)
     rows: list[dict] = []
     examined = 0
     for jid, meta in sorted(metas.items(), key=lambda kv: -(_num(kv[1].get("created")) or 0)):
@@ -297,7 +385,11 @@ def build(now: float | None = None) -> dict:
                 git = git_outcome(meta, now)
             except Exception:  # noqa: BLE001 — one repo in a bad state must not stop the build
                 git = None
-        rows.append(record(meta, runs.get(jid), labels.get(jid), git))
+        try:
+            xv = xvals.join(meta)
+        except Exception:  # noqa: BLE001 — a bad xval meta must not stop the build
+            xv = None
+        rows.append(record(meta, runs.get(jid), labels.get(jid), git, outside.get(jid), xv))
     rows.sort(key=lambda r: (r.get("ts") or 0, r["id"]))
     LABELS.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".job_record.", dir=str(LABELS))
@@ -314,7 +406,8 @@ def build(now: float | None = None) -> dict:
             pass
         raise
     return {"jobs": len(rows), "with_label": sum(1 for r in rows if r.get("outcome")), "with_git": sum(1 for r in rows if r.get("git")),
-            "git_examined": examined, "path": str(OUT)}
+            "git_examined": examined, "with_outside_label": sum(1 for r in rows if r.get("outcome_out")),
+            "with_xval": sum(1 for r in rows if r.get("xval_rounds")), "xval_reads": xvals.reads, "path": str(OUT)}
 
 
 # ---- report --------------------------------------------------------------------------------------------

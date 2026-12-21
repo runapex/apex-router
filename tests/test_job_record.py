@@ -359,3 +359,153 @@ def test_turn_arm_and_turn_steer_at_reach_the_row_and_the_report(jr):
     assert "turn_arm" in jr.BY and {"turn_arm", "turn_steer_at"} <= set(jr.META_FIELDS)
     rep = jr.report(by="turn_arm")
     assert {g["turn_arm"] for g in rep["groups"]} == {"turn-steer", "turn-keep", "-"}
+
+
+# ---- outside sources: judge:gpt and outcome:xval (design section 10) -------------------------------------
+
+WT = "/x/.apex-router/pi-jobs-wt/"
+
+
+def _xval(jr, jid, branch, created, result=None, **meta):
+    m = _job(jr, jid, kind="xval", agent="xval", branch=branch, created=created, started=created, **meta)
+    if result is not None:
+        (jr.JOB_DIRS[0] / jid / "result.md").write_text(result)
+    return m
+
+
+def test_outside_label_join_and_a_bad_outside_row(jr):
+    _job(jr, "j1")
+    _job(jr, "j2")
+    _job(jr, "j3")
+    jr.LABELS.mkdir(parents=True, exist_ok=True)
+    jr.OUTSIDE.write_text("\n".join([
+        json.dumps({"job": "j1", "outcome": "partial", "evidence": "x", "conf": 0.8, "labeler": "gpt-6/guide-v1", "ts": 1}),
+        json.dumps({"job": "j2", "outcome": SECRET, "labeler": SECRET}),           # bad row: no text, no throw
+        "not json", "[1, 2]", json.dumps({"job": ["j3"], "outcome": "success"}), ""]))
+    res = jr.build()
+    rows = _rows(jr)
+    assert (rows["j1"]["outcome_out"], rows["j1"]["labeler_out"]) == ("partial", "gpt-6/guide-v1")
+    assert (rows["j2"]["outcome_out"], rows["j2"]["labeler_out"]) == (None, None)
+    assert "outcome_out" not in rows["j3"] and res["with_outside_label"] == 1
+    assert "SECRET" not in jr.OUT.read_text()
+
+
+def test_build_with_no_outside_file_and_no_xval(jr):
+    _job(jr, "j1", cwd=WT + "w1")
+    res = jr.build()
+    r = _rows(jr)["j1"]
+    assert "outcome_out" not in r and "xval_first" not in r and res["with_xval"] == 0
+
+
+def test_job_branch(jr):
+    assert jr.job_branch({"cwd": WT + "mxab12", "git_branch": "feat/x"}) == "feat/x"
+    assert jr.job_branch({"cwd": WT + "mxab12/", "git_branch": ""}) == "apexjob/mxab12"
+    assert jr.job_branch({"cwd": "/srv/repo", "git_branch": "main"}) is None        # no worktree: no branch
+    assert jr.job_branch({"cwd": None}) is None
+
+
+def test_xval_join_rules(jr):
+    t0 = 1_000_000_000
+    _job(jr, "w1", cwd=WT + "w1", started=str(t0))                           # 2 rounds, the first has no verdict
+    _xval(jr, "x0", "apexjob/w1", t0 - 5, "# job x0 — done\nVERDICT: NO-GO\n")  # before the start: no join
+    _xval(jr, "x1", "apexjob/w1", t0 + 10, "# job x1 — done\nI could not read the code.\nBLOCKED\n")
+    _xval(jr, "x2", "apexjob/w1", t0 + 20, "# job x2 — done\nGO\nchecked: a, b\n")
+    _xval(jr, "x3", "apexjob/w1", t0 + 30, "VERDICT: NO-GO\n")
+    _job(jr, "w2", cwd=WT + "w2", git_branch="feat/two", started=str(t0))     # git_branch wins over the folder
+    _xval(jr, "x4", "feat/two", t0 + 1, "NO-GO\n")
+    _xval(jr, "x5", "apexjob/w2", t0 + 1, "GO\n")
+    _job(jr, "w3", cwd="/srv/repo", git_branch="main", started=str(t0))        # no worktree: no join
+    _xval(jr, "x6", "main", t0 + 1, "GO\n")
+    _job(jr, "w4", cwd=WT + "w4", started=str(t0))                            # only xval jobs with no verdict
+    _xval(jr, "x7", "apexjob/w4", t0 + 1)                                    # no result.md
+    _xval(jr, "x8", "apexjob/w4", t0 + 2, f"{SECRET}\nthe verdict is GO in prose\n")
+    _job(jr, "w5", cwd=WT + "w5", started=str(t0))                            # an xval before the start only
+    _xval(jr, "x9", "apexjob/w5", t0 - 1, "GO\n")
+    res = jr.build()
+    rows = _rows(jr)
+    assert (rows["w1"]["xval_first"], rows["w1"]["xval_rounds"]) == ("GO", 3)
+    assert (rows["w2"]["xval_first"], rows["w2"]["xval_rounds"]) == ("NO-GO", 1)
+    assert "xval_first" not in rows["w3"] and "xval_first" not in rows["w5"]
+    assert (rows["w4"]["xval_first"], rows["w4"]["xval_rounds"]) == (None, 2)
+    assert not any(k.startswith("x") for k in rows)                          # xval jobs get no row
+    assert res["with_xval"] == 3
+    assert res["xval_reads"] == 5          # x1, x2 (w1 stops at its first verdict), x4, x7, x8; x0, x3, x5, x6, x9 never
+    assert "SECRET" not in jr.OUT.read_text()
+
+
+def test_xval_result_is_read_one_time(jr, monkeypatch):
+    t0 = 1_000_000_000
+    _job(jr, "w1", cwd=WT + "w1", started=str(t0))
+    _job(jr, "w2", cwd=WT + "w1", started=str(t0 + 1))                       # a second job in the same worktree
+    _xval(jr, "x1", "apexjob/w1", t0 + 10, "GO\n")
+    import apex_router.agent_runs as ar
+    calls = []
+    real = ar._verdict
+    monkeypatch.setattr(ar, "_verdict", lambda text: calls.append(1) or real(text))
+    jr.build()
+    rows = _rows(jr)
+    assert rows["w1"]["xval_first"] == rows["w2"]["xval_first"] == "GO" and len(calls) == 1
+
+
+def test_record_enum_checks_the_outside_fields(jr):
+    m = {"id": "j", "kind": "pi"}
+    r = jr.record(m, None, None, None, {"outcome": "success", "labeler": f"a/{SECRET}"}, {"first": SECRET, "rounds": True})
+    # a label with no valid labeler is not kept (xval n8sb)
+    assert (r["outcome_out"], r["labeler_out"], r["xval_first"], r["xval_rounds"]) == (None, None, None, None)
+    r = jr.record(m, None, None, None, {"outcome": "fail", "labeler": ["x"]}, {"first": "NO-GO", "rounds": 2})
+    assert (r["outcome_out"], r["labeler_out"], r["xval_first"], r["xval_rounds"]) == (None, None, "NO-GO", 2)
+    r = jr.record(m, None, None, None, {"outcome": "fail", "labeler": "it-entra-gpt-6.1-sol/guide-v1"}, None)
+    assert (r["outcome_out"], r["labeler_out"]) == ("fail", "it-entra-gpt-6.1-sol/guide-v1")
+
+
+# ---- xval n8sb ------------------------------------------------------------------------------------------
+
+def test_outside_label_with_a_labeler_that_is_not_a_judge_is_not_kept(jr):
+    bad = ["feature/customer", "it-entra-gpt-6.1-sol", "gpt-6/guide", "gpt-6/guide-v1/../../x", "/guide-v1", "a b/guide-v1", "",
+           "it-entra-gpt-6.1-sol/guide-v1\n", "\nit-entra-gpt-6.1-sol/guide-v1", "it-entra-gpt-6.1-sol/guide-v1 "]
+    for k, _ in enumerate(bad):
+        _job(jr, f"b{k}")
+    _job(jr, "ok1")
+    _job(jr, "ok2")
+    jr.LABELS.mkdir(parents=True, exist_ok=True)
+    jr.OUTSIDE.write_text("\n".join(
+        [json.dumps({"job": f"b{k}", "outcome": "success", "labeler": lab}) for k, lab in enumerate(bad)]
+        + [json.dumps({"job": "ok1", "outcome": "success", "labeler": "it-entra-gpt-6.1-sol/guide-v1"}),
+           json.dumps({"job": "ok2", "outcome": "fail", "labeler": "it-entra-gpt-6.1-sol/guide-v1/think"})]))
+    res = jr.build()
+    rows = _rows(jr)
+    for k, _ in enumerate(bad):
+        assert (rows[f"b{k}"]["outcome_out"], rows[f"b{k}"]["labeler_out"]) == (None, None), bad[k]
+    assert (rows["ok1"]["outcome_out"], rows["ok1"]["labeler_out"]) == ("success", "it-entra-gpt-6.1-sol/guide-v1")
+    assert rows["ok2"]["outcome_out"] == "fail" and res["with_outside_label"] == 2
+    assert "customer" not in jr.OUT.read_text()
+
+
+@pytest.mark.parametrize("created", ["Infinity", "-Infinity", "NaN", 10 ** 400, "1e999", None, True, "x"])
+def test_xval_job_with_a_time_that_is_not_finite_does_not_join(jr, created):
+    _job(jr, "w1", cwd=WT + "w1", started="100")
+    _xval(jr, "x1", "apexjob/w1", created, "VERDICT: GO\n")
+    jr.build()
+    assert _rows(jr)["w1"].get("xval_first") is None and not _rows(jr)["w1"].get("xval_rounds")
+
+
+@pytest.mark.parametrize("started", ["Infinity", "NaN", 10 ** 400, None])
+def test_worker_job_with_a_start_time_that_is_not_finite_does_not_join(jr, started):
+    _job(jr, "w1", cwd=WT + "w1", started=started)
+    _xval(jr, "x1", "apexjob/w1", 200, "VERDICT: GO\n")
+    jr.build()
+    assert _rows(jr)["w1"].get("xval_first") is None
+
+
+def test_build_writes_only_the_record(jr):
+    _job(jr, "w1", cwd=WT + "w1", started="100")
+    _xval(jr, "x1", "apexjob/w1", 200, "VERDICT: GO\n")
+    jr.LABELS.mkdir(parents=True, exist_ok=True)
+    jr.OUTSIDE.write_text(json.dumps({"job": "w1", "outcome": "success", "labeler": "it-entra-gpt-6.1-sol/guide-v1"}) + "\n")
+    home = jr.LABELS.parent
+    seen = lambda: {str(q.relative_to(home)): q.stat().st_mtime_ns for q in home.rglob("*") if q.is_file()}   # noqa: E731
+    before = seen()
+    jr.build()
+    after = seen()
+    assert [f for f in after if f not in before] == [str(jr.OUT.relative_to(home))]
+    assert all(after[f] == before[f] for f in before)
