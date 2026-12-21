@@ -150,6 +150,10 @@ def main(argv=None) -> int:
         # Proposed route arm probabilities from the job record (Thompson sampling). Report only, no file.
         from .route_bandit import main as _route_bandit
         return _route_bandit(raw[1:])
+    if raw[:1] == ["rsi"]:
+        # RSI core: level, next requirement and evidence for each lever (report only; ledger of level changes).
+        from .rsi_core import main as _rsi
+        return _rsi(raw[1:])
     if raw[:1] == ["preflight"]:
         # Pre-analysis before a build: earlier fault types, jobs and review rounds for the files. Read only.
         from .preflight import main as _preflight
@@ -369,6 +373,8 @@ def main(argv=None) -> int:
     sub.add_parser("route-bandit", help="proposed route arm probabilities from the job record (Thompson sampling), "
                                         "report only; `route-bandit [--since DAYS] [--min-n N] [--margin M] [--floor F] [--json]`",
                    add_help=False)
+    sub.add_parser("rsi", help="RSI core: level, next requirement and evidence for each lever, report only; "
+                               "`rsi status [--since DAYS] [--json] [--no-ledger]`", add_help=False)
     sub.add_parser("review-gate", help="advisory review gate (ACCEPT/HOLD) + review-loop records, no text; "
                                        "`review-gate record|tests|regress|post-go|check|report`", add_help=False)
     sub.add_parser("telemetry-reservoir", help="stratified sample of proxy telemetry kept before "

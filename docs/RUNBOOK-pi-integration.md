@@ -691,6 +691,40 @@ For `thin` and `same_judge`, `proposed` is the current value. Why: the nightly j
 3. Apply a `proposed` value only when the state of its point is `ok`.
 4. Set the value by hand in `~/.apex-router/models.json` (`route_arms`).
 
+### Job record: RSI core status
+
+`apex-router rsi status [--since DAYS] [--json] [--no-ledger]` reads `labels/job_record.jsonl`.
+It shows the level, the next requirement and the evidence of each lever. It changes no route table.
+Design: `docs/research/2026-12-21-rsi-core.md`. The output holds codes and numbers only.
+
+| Lever | Kind | Field | Arms |
+|---|---|---|---|
+| `scout`, `worker_test`, `heavy`, `think` | `arm` | `route_arm`, `think_arm` | the arms of the route bandit points |
+| `turn` | `arm` | `turn_arm` | `turn-steer`, `turn-keep` |
+| `brief_xclass` | `shadow` | `pred_xclass` | none; label `xclass` |
+
+| Level | Gate |
+|---|---|
+| `L0` | shadow lever. Evidence: jobs with a prediction and a label, share that agrees. |
+| `L1` | an arm has fewer than 10 jobs with an `outcome` label |
+| `L2` | each arm has 10 or more labelled jobs |
+| `L3-ready` | each arm also has 30 or more outside labels (`git`: `kept`, `reverted`, `fixed_later`) |
+
+| Next code | Meaning |
+|---|---|
+| `need_labelled:<arm>:<k>` | the arm needs k more labelled jobs |
+| `need_outside:<arm>:<k>` | the arm needs k more outside labels |
+| `owner_decision` | the lever is `L3-ready`; the owner decides |
+| `none` | no requirement (shadow lever) |
+
+`same_judge` is a flag only. It does not change the level. S1 never applies a change.
+The ledger `labels/rsi_ledger.jsonl` (mode 0600) gets one row for each lever whose level or next code changed.
+The nightly step writes the ledger. `--no-ledger` and `--since` write no row.
+
+1. Run `apex-router job-record build`.
+2. Run `apex-router rsi status --no-ledger`.
+3. Use a level as information only. Do not move a lever to L3 with no owner decision row.
+
 ## 4. Test
 
 ```bash
