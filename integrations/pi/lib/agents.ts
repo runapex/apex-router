@@ -257,9 +257,11 @@ export function readTurnSteer(dir: string | undefined): { at: number; turn: numb
 }
 
 /** Child side: at turn >= steerAt, write turn_steer.json once (only when none exists). Returns true when it wrote
- *  the file: the caller then sends the one steer. A job after the cost soft cap (steer.json) gets no turn check. */
+ *  the file: the caller then sends the one steer. A job after the cost soft cap (steer.json) gets the turn check
+ *  too (owner decision 2026-12-22): each job of arm turn-steer that goes on at the steer turn gets the check, so
+ *  the arm measures the full effect. */
 export function childTurnSteer(dir: string | undefined, turn: number, steerAt: number | undefined, at: number): boolean {
-	if (!dir || steerAt === undefined || turn < steerAt || readTurnSteer(dir) || readSteer(dir)) return false;
+	if (!dir || steerAt === undefined || turn < steerAt || readTurnSteer(dir)) return false;
 	const p = join(dir, TURN_STEER_FILE);
 	const tmp = `${p}.child-${process.pid}.tmp`;
 	writeFileSync(tmp, JSON.stringify({ at, turn }));

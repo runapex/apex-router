@@ -51,6 +51,11 @@ RUNS = LABELS / "agent_runs.jsonl"
 OUTCOMES = LABELS / "job_outcomes.jsonl"
 OUTSIDE = LABELS / "job_outcomes_outside.jsonl"   # judge:gpt (a judge of another model family), same row format
 OUT = LABELS / "job_record.jsonl"
+# A replay job runs a finished brief again under another arm (RSI core, design sections 12 and 14). It is a copy of a
+# task, so it is no evidence for a lever of the live traffic: its row goes to this second file, not to OUT. Each reader
+# of OUT (rsi status, route-bandit, brief-value, the reports) is then free of replay rows with no filter of its own.
+REPLAY_OUT = LABELS / "job_record_replay.jsonl"
+REPLAY_CWD_RE = re.compile(r"/pi-jobs-wt/(?:replay-[A-Za-z0-9._-]+|pair-[0-9]+-[ab])(?:/|\Z)")
 
 SCHEMA = 1
 FOLLOW_DAYS = 14
@@ -246,6 +251,29 @@ def git_outcome(meta: dict, now: float | None = None) -> dict | None:
 
 # ---- build ---------------------------------------------------------------------------------------------
 
+def is_replay(meta: dict) -> bool:
+    """True for a job that ran in a replay clone: a folder `replay-<name>` (or `pair-<n>-<a|b>`, the pilot of
+    2026-12-22) below `pi-jobs-wt`. A bad value is not a replay."""
+    cwd = meta.get("cwd") if isinstance(meta, dict) else None
+    return isinstance(cwd, str) and REPLAY_CWD_RE.search(cwd) is not None
+
+
+def _write_rows(rows: list[dict], path: Path) -> None:
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w") as f:
+            for r in rows:
+                f.write(json.dumps(r, sort_keys=True) + "\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def _metas() -> dict[str, dict]:
     return {k: m for k, (m, _d) in _scan().items()}
 
@@ -399,16 +427,17 @@ def record(meta: dict, run: dict | None, label: dict | None, git: dict | None,
 
 
 def build(now: float | None = None) -> dict:
-    """Join the sources and write the view. Returns the counts."""
+    """Join the sources and write the view. Returns the counts. The rows of replay jobs go to REPLAY_OUT."""
     now = time.time() if now is None else now
     runs = {str(r.get("id")): r for r in _read_jsonl(RUNS)}
     labels = {str(r.get("job")): r for r in _read_jsonl(OUTCOMES)}
     outside = {str(r.get("job")): r for r in _read_jsonl(OUTSIDE)}
-    old = {str(r.get("id")): r for r in _read_jsonl(OUT)}
+    old = {str(r.get("id")): r for r in _read_jsonl(OUT) + _read_jsonl(REPLAY_OUT)}
     scan = _scan()
     metas = {k: m for k, (m, _d) in scan.items()}
     xvals = XvalIndex(scan)
     rows: list[dict] = []
+    replay: list[dict] = []
     examined = 0
     for jid, meta in sorted(metas.items(), key=lambda kv: -(_num(kv[1].get("created")) or 0)):
         if meta.get("kind") != "pi":
@@ -427,23 +456,13 @@ def build(now: float | None = None) -> dict:
             xv = xvals.join(meta)
         except Exception:  # noqa: BLE001 — a bad xval meta must not stop the build
             xv = None
-        rows.append(record(meta, runs.get(jid), labels.get(jid), git, outside.get(jid), xv))
-    rows.sort(key=lambda r: (r.get("ts") or 0, r["id"]))
+        (replay if is_replay(meta) else rows).append(record(meta, runs.get(jid), labels.get(jid), git, outside.get(jid), xv))
     LABELS.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=".job_record.", dir=str(LABELS))
-    try:
-        with os.fdopen(fd, "w") as f:
-            for r in rows:
-                f.write(json.dumps(r, sort_keys=True) + "\n")
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, OUT)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-    return {"jobs": len(rows), "with_label": sum(1 for r in rows if r.get("outcome")), "with_git": sum(1 for r in rows if r.get("git")),
+    for part, path in ((rows, OUT), (replay, REPLAY_OUT)):
+        part.sort(key=lambda r: (r.get("ts") or 0, r["id"]))
+        if part or path == OUT or path.exists():       # no empty replay file on a home that never had a replay job
+            _write_rows(part, path)
+    return {"replay_jobs": len(replay), "jobs": len(rows), "with_label": sum(1 for r in rows if r.get("outcome")), "with_git": sum(1 for r in rows if r.get("git")),
             "git_examined": examined, "with_outside_label": sum(1 for r in rows if r.get("outcome_out")),
             "with_xval": sum(1 for r in rows if r.get("xval_rounds")), "xval_reads": xvals.reads, "path": str(OUT)}
 
@@ -652,6 +671,8 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "build":
         res = build()
         print(json.dumps(res) if a.json else f"job record: {res['jobs']} jobs ({res['with_label']} with an outcome label, {res['with_git']} with a git outcome) -> {res['path']}")
+        if not a.json and res.get("replay_jobs"):
+            print(f"replay jobs: {res['replay_jobs']} -> {REPLAY_OUT} (not in the job record)")
         return 0
     rep = report(a.by, a.since)
     print(json.dumps(rep) if a.json else format_report(rep))

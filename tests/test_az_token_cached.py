@@ -257,18 +257,32 @@ def fake_pmset(tmp_path, lines, name="fake-pmset", mark=None):
     return fake
 
 
+def fake_sleep(e, tmp_path):
+    """A `sleep` first on PATH that records its argument and does not wait (owner order 2026-12-22: the keep-warm
+    tests took 96 s, most of it real pauses). Returns (env, file of the recorded pauses)."""
+    bindir, mark = tmp_path / "fakebin", tmp_path / "sleeps"
+    bindir.mkdir(exist_ok=True)
+    (bindir / "sleep").write_text(f"#!/bin/sh\necho \"$1\" >> '{mark}'\n")
+    (bindir / "sleep").chmod(0o755)
+    return {**e, "PATH": f"{bindir}:{e.get('PATH', os.environ['PATH'])}"}, mark
+
+
+def pauses(mark):
+    """The pauses of the script: "0" is the sleep of the fake token command (FAKE_SLEEP=0)."""
+    return [x for x in mark.read_text().split() if x != "0"] if mark.exists() else []
+
+
 def test_keepwarm_run_retries_a_failed_refresh_at_once(env, tmp_path):
-    e = keepwarm_env(env, tmp_path)
-    t = time.monotonic()
+    e, mark = fake_sleep(keepwarm_env(env, tmp_path), tmp_path)
     p = subprocess.run(["bash", str(KEEPWARM), "run"], env={**e, "FAKE_SLEEP": "0", "FAKE_FAIL_FIRST": "1"},
                        capture_output=True, text=True, timeout=60)
     assert (p.returncode, p.stdout, p.stderr) == (0, "", "") and calls(env) == 2
-    assert 4 < time.monotonic() - t < 15                       # one 5 s pause, not a 60 s tick
+    assert pauses(mark) == ["5"]                                # one 5 s pause, not a 60 s tick
     assert cache(env)[0].read_text().startswith("TOK")
 
 
 def test_keepwarm_run_logs_one_line_without_token_after_last_try(env, tmp_path):
-    e = keepwarm_env(env, tmp_path)
+    e, _mark = fake_sleep(keepwarm_env(env, tmp_path), tmp_path)
     p = subprocess.run(["bash", str(KEEPWARM), "run"], env={**e, "FAKE_SLEEP": "0", "FAKE_FAIL": "1",
                        "AZ_KEEPWARM_TRIES": "2"}, capture_output=True, text=True, timeout=60)
     assert p.returncode == 1 and p.stdout == "" and calls(env) == 2
@@ -344,7 +358,7 @@ def test_keepwarm_dark_wake_failure_is_silent_after_one_try(env, tmp_path):
     ([], "unknown"),
 ])
 def test_keepwarm_awake_or_unknown_failure_keeps_all_tries_and_the_line(env, tmp_path, lines, word):
-    e = keepwarm_env(env, tmp_path)
+    e, _mark = fake_sleep(keepwarm_env(env, tmp_path), tmp_path)
     mark = tmp_path / "pmset-calls"
     p = subprocess.run(["bash", str(KEEPWARM), "run"], env={**e, "FAKE_SLEEP": "0", "FAKE_FAIL": "1",
                        "AZ_KEEPWARM_TRIES": "2",
@@ -355,7 +369,9 @@ def test_keepwarm_awake_or_unknown_failure_keeps_all_tries_and_the_line(env, tmp
     assert mark.read_text().count("call") == 2                 # read after try 1 and again for the line
 
 
-@pytest.mark.parametrize("tail", ["exit 1", "kill -9 $$", "sleep 20"])
+# "exec sleep 20": the pmset process itself stalls, and the 5 s limit of the script stops it. A plain "sleep 20" made
+# a child that kept the pipe open for 20 s after the limit (2 reads: 40 s of test time for no more cover).
+@pytest.mark.parametrize("tail", ["exit 1", "kill -9 $$", "exec sleep 20"])
 def test_keepwarm_partial_pmset_output_is_unknown_not_dark_wake(env, tmp_path, tail):
     # xval q0um: a pmset that prints a DarkWake line and then fails or stalls gave "dark-wake" and hid the failure
     e = keepwarm_env(env, tmp_path)
@@ -381,18 +397,13 @@ def test_keepwarm_log_with_no_valid_line_is_unknown(env, tmp_path):
 
 def test_keepwarm_default_is_three_tries_with_pauses_of_5_and_10_s(env, tmp_path):
     # xval q0um/c0so: the default path (no AZ_KEEPWARM_TRIES). A fake `sleep` on PATH records the pauses, so no wait.
-    e = keepwarm_env(env, tmp_path)
+    e, mark = fake_sleep(keepwarm_env(env, tmp_path), tmp_path)
     e.pop("AZ_KEEPWARM_TRIES", None)
-    bindir, mark = tmp_path / "fakebin", tmp_path / "sleeps"
-    bindir.mkdir()
-    (bindir / "sleep").write_text(f"#!/bin/sh\necho \"$1\" >> '{mark}'\n")
-    (bindir / "sleep").chmod(0o755)
     t = time.monotonic()
-    p = subprocess.run(["bash", str(KEEPWARM), "run"],
-                       env={**e, "FAKE_SLEEP": "0", "FAKE_FAIL": "1", "PATH": f"{bindir}:{e.get('PATH', os.environ['PATH'])}"},
+    p = subprocess.run(["bash", str(KEEPWARM), "run"], env={**e, "FAKE_SLEEP": "0", "FAKE_FAIL": "1"},
                        capture_output=True, text=True, timeout=60)
     assert p.returncode == 1 and p.stdout == "" and calls(env) == 3
-    assert [x for x in mark.read_text().split() if x != "0"] == ["5", "10"]     # "0" is the sleep of the fake token command
+    assert pauses(mark) == ["5", "10"]
     assert p.stderr.count("\n") == 1 and p.stderr.strip().endswith("after 3 tries (power: awake)"), p.stderr
     assert time.monotonic() - t < 10
 
