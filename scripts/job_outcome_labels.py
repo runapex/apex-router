@@ -24,7 +24,7 @@ change needs an outside label. After the inside pass, in the same run and lock, 
 --max-seconds, a judge of a second model family (APEX_OUTCOME_JUDGE_OUTSIDE, default it-entra-gpt-6.1-sol, pi provider
 `foundry-gpt`, Responses API) labels the ended jobs of a test arm a second time, into labels/job_outcomes_outside.jsonl.
 Opt-in: the pass runs only when labels/job_outcomes_outside.on exists (the text goes to a second upstream). A test arm
-job has route_eligible true, think_arm think-medium|think-keep, or turn_arm turn-steer|turn-keep. --outside-limit
+job is a job in an arm of a lever (TEST_ARMS: route arm, think arm, turn arm; see is_test_arm). --outside-limit
 (default 60). A judge of the same family as the inside judge is refused. A failure of the outside pass never changes
 the exit code and never touches the inside labels.
 
@@ -61,7 +61,14 @@ JUDGE_OUTSIDE = os.environ.get("APEX_OUTCOME_JUDGE_OUTSIDE", "it-entra-gpt-6.1-s
 OUTSIDE_PROVIDER = "foundry-gpt"
 OUTSIDE_API_VERSION = "2025-04-01-preview"   # default when auth.json has no foundry-gpt.env.AZURE_OPENAI_API_VERSION
 OUTSIDE_LIMIT = 60                            # jobs in one run (--outside-limit)
-TEST_ARMS = {"think_arm": {"think-medium", "think-keep"}, "turn_arm": {"turn-steer", "turn-keep"}}
+# The arm values of the levers (route_bandit.POINTS, rsi_core.LEVERS; tests/test_job_outcome_labels.py checks that the
+# two agree). `route_eligible` is not an arm: it says only that the task of a worker names a test command.
+TEST_ARMS = {
+    "route_arm": {"scout-haiku", "scout-sonnet", "scout-inherit", "worker-sonnet-test", "worker-opus", "worker-inherit",
+                  "reviewer-opus", "reviewer-inherit"},
+    "think_arm": {"think-medium", "think-keep"},
+    "turn_arm": {"turn-steer", "turn-keep"},
+}
 BRIEF_MAX, REPORT_MAX = 2500, 3000
 RETRY_WAIT = 45.0  # seconds before the second try of a failed judge call (--retry-wait, 0 = no retry)
 MAX_SECONDS = 1200.0  # time budget of one run (--max-seconds, 0 = no limit); the nightly step stops the script at 1500 s
@@ -448,8 +455,13 @@ def outside_on() -> bool:
 
 
 def is_test_arm(m: dict) -> bool:
+    """True when the job is in an arm of a lever. Why (2026-12-21): the first rule took `route_eligible`; 18 of the first
+    32 outside labels went to jobs with route arm `explicit` (in no lever arm), and 13 arm jobs got none."""
     # a value that is not a string (a list in a bad meta.json) is not an arm: `in` on a set would raise
-    return m.get("route_eligible") is True or any(isinstance(m.get(k), str) and m.get(k) in v for k, v in TEST_ARMS.items())
+    if any(isinstance(m.get(k), str) and m.get(k) in v for k, v in TEST_ARMS.items()):
+        return True
+    # the arm worker-eligible-rest of the lever worker_test: a worker with a test command that kept the parent model
+    return m.get("agent") == "worker" and m.get("route_eligible") is True and m.get("route_arm") == "inherit"
 
 
 def _outside_safe(a, start: float) -> None:

@@ -480,13 +480,13 @@ def _resp(text, usage=None):
 
 
 def _outside_setup(mod, tmp_path, monkeypatch, opens, marker=True, inside=None):
-    """Jobs: j1 test arm (route_eligible), j2 not a test arm, j3 think-keep, j4 turn-steer. ``opens`` answers the
+    """Jobs: j1 test arm (route arm worker-sonnet-test), j2 not a test arm (explicit), j3 think-keep, j4 turn-steer. ``opens`` answers the
     outside calls in order; an inside call gets ``inside`` (default: rows for all jobs)."""
     monkeypatch.setattr(mod.time, "time", lambda: 2_000_000_100.0)
     _job(tmp_path, "j1", created=2_000_000_000_001)
-    _job(tmp_path, "j2", route_eligible=False, think_arm="none", created=2_000_000_000_002)
-    _job(tmp_path, "j3", route_eligible=False, think_arm="think-keep", created=2_000_000_000_003)
-    _job(tmp_path, "j4", route_eligible=None, turn_arm="turn-steer", created=2_000_000_000_004)
+    _job(tmp_path, "j2", route_arm="explicit", route_eligible=True, think_arm="none", created=2_000_000_000_002)
+    _job(tmp_path, "j3", route_arm="explicit", route_eligible=False, think_arm="think-keep", created=2_000_000_000_003)
+    _job(tmp_path, "j4", route_arm="none", route_eligible=None, turn_arm="turn-steer", created=2_000_000_000_004)
     (tmp_path / "labels").mkdir(exist_ok=True)
     if marker:
         (tmp_path / "labels" / "job_outcomes_outside.on").write_text("")
@@ -719,11 +719,18 @@ def test_dry_run_with_the_marker_on_calls_nothing(mod, tmp_path, monkeypatch, ca
 
 
 @pytest.mark.parametrize("meta,want", [
-    ({"route_eligible": True}, True), ({"think_arm": "think-medium"}, True), ({"think_arm": "think-keep"}, True),
+    ({"think_arm": "think-medium"}, True), ({"think_arm": "think-keep"}, True),
     ({"turn_arm": "turn-steer"}, True), ({"turn_arm": "turn-keep"}, True),
+    ({"route_arm": "worker-opus"}, True), ({"route_arm": "reviewer-inherit", "route_eligible": False}, True),
+    ({"route_arm": "scout-haiku"}, True), ({"route_arm": "worker-sonnet-test", "route_eligible": True}, True),
+    ({"agent": "worker", "route_arm": "inherit", "route_eligible": True}, True),      # worker-eligible-rest
+    ({"agent": "worker", "route_arm": "inherit", "route_eligible": False}, False),
+    ({"agent": "scout", "route_arm": "inherit", "route_eligible": True}, False),
+    # route_eligible is not an arm (2026-12-21: 18 labels went to jobs with route arm explicit)
+    ({"route_eligible": True}, False), ({"agent": "worker", "route_arm": "explicit", "route_eligible": True}, False),
+    ({"route_arm": "off", "route_eligible": True}, False), ({"route_arm": "inherit-other"}, False), ({"route_arm": "error"}, False),
     ({"route_eligible": False, "think_arm": "none", "turn_arm": "none"}, False), ({}, False),
-    ({"route_eligible": "true"}, False), ({"route_eligible": 1}, False), ({"think_arm": "error"}, False),
-    ({"turn_arm": ["turn-steer"]}, False), ({"route_arm": "worker-opus"}, False),
+    ({"think_arm": "error"}, False), ({"turn_arm": ["turn-steer"]}, False), ({"route_arm": ["worker-opus"]}, False),
 ])
 def test_is_test_arm(mod, meta, want):
     assert mod.is_test_arm(meta) is want
@@ -754,3 +761,32 @@ def test_the_outside_call_uses_the_opener_that_refuses_a_redirect(mod):
     h = mod._NoRedirect()
     assert h.redirect_request(None, None, 302, "Found", {}, "http://example.com/") is None
     assert "_NoRedirect" in inspect.getsource(mod._open)
+
+
+def test_is_test_arm_agrees_with_the_lever_arms_of_the_rsi_core(mod):
+    """The script has no import of the package, so its arm table is a copy. This test keeps the copy equal: a job is
+    a test arm job when, and only when, 1 or more arm tests of rsi_core.LEVERS take its record row."""
+    import itertools
+    from apex_router import rsi_core as rc
+    from apex_router import route_bandit as rb
+
+    def consts(fn):                                   # each string constant of an arm test (also in a tuple)
+        out = set()
+        for c in fn.__code__.co_consts:
+            out |= {x for x in (c if isinstance(c, (tuple, frozenset)) else (c,)) if isinstance(x, str)}
+        return out
+    # The values come from the lever code, not only from the copy under test (xval 0mrh): a new arm in POINTS, or an
+    # arm removed from TEST_ARMS, is in this set and the assert below fails.
+    lever = set().union(*(consts(t) for lv in rc.LEVERS if lv["kind"] == "arm" for t in lv["_tests"])) | consts(rb._is_worker_rest)
+    lever |= {a for lv in rc.LEVERS if lv["kind"] == "arm" for a in lv["arms"]}
+    assert {"scout-haiku", "scout-sonnet", "worker-opus", "reviewer-inherit", "worker-sonnet-test", "inherit"} <= lever
+    copy = set().union(*mod.TEST_ARMS.values())
+    every = sorted(lever | copy) + ["explicit", "off", "none", "error", "inherit-other", None]
+    routes = thinks = turns = every                   # each value in each field: a value in the wrong field is no arm
+    n = 0
+    for agent, ra, el, th, tu in itertools.product(("worker", "reviewer", "scout"), routes, (True, False, None), thinks, turns):
+        m = {k: v for k, v in {"agent": agent, "route_arm": ra, "route_eligible": el, "think_arm": th, "turn_arm": tu}.items() if v is not None}
+        in_lever = any(t(m) for lv in rc.LEVERS if lv["kind"] == "arm" for t in lv["_tests"])
+        assert mod.is_test_arm(m) is in_lever, m
+        n += 1
+    assert n > 50000
