@@ -20,6 +20,12 @@ baseline B (success share of the train part for each agent; an agent not in the 
 Verdict: ``better`` when the mean Brier of the model is lower than that of B and the model is lower in
 BOOT_SHARE or more of BOOT_N paired bootstrap samples of the test rows. Else ``not better``.
 
+Second verdict, ``brief_adds`` (why: on the first live fit the model was better than B, but most of the gain came
+from the unit, not from the brief). Two more models of the same kind, on the same split: ``unit`` (agent, tier,
+thinking) and ``unit_brief`` (the unit groups and steps, chars). ``brief_adds`` is ``yes`` only when ``unit_brief``
+has a lower Brier than ``unit`` with the same bootstrap rule. The part ``worker`` gives the same test for the rows
+of agent worker only (their own time split): the brief advice is for worker briefs.
+
 ``fit`` writes ``labels/brief_value.json`` (mode 0600; codes and numbers only). ``report`` reads it.
 The same input gives the same file, except ``fit_time``.
 
@@ -59,6 +65,8 @@ ROUND = 6
 # Fields that the model reads. A run fact or a label field must never be in this list (test_brief_value).
 SPAWN_FIELDS = ("agent", "model", "thinking", "brief_steps", "brief_chars", "worktree", "route_eligible", "max_cost")
 FEATURE_GROUPS = ("agent", "tier", "thinking", "steps", "chars", "worktree", "route_eligible", "max_cost")
+UNIT_GROUPS = ("agent", "tier", "thinking")       # the unit of the game model
+BRIEF_GROUPS = ("steps", "chars")                 # the order (the brief)
 TIERS = ("opus", "sonnet", "haiku", "fable", "gpt")
 STEP_EDGES = (0, 3, 6, 10)            # 0 | 1-3 | 4-6 | 7-10 | 11+ (briefsize.ts: 11 or more is large)
 CHAR_EDGES = (1500, 3000, 5000)       # <=1500 | 1501-3000 | 3001-5000 | 5001+
@@ -91,8 +99,14 @@ def _flag(v) -> str:
     return "true" if v is True else ("false" if v is False else "none")
 
 
-def features(row: dict) -> list[str]:
-    """The indicator names of one row (one for each group). Reads SPAWN_FIELDS only. Codes only."""
+def features(row: dict, groups: tuple | None = None) -> list[str]:
+    """The indicator names of one row (one for each group). Reads SPAWN_FIELDS only. Codes only.
+    ``groups`` keeps only the indicators of these feature groups (None: all)."""
+    out = _features(row)
+    return out if groups is None else [f for f in out if f.split("=", 1)[0] in groups]
+
+
+def _features(row: dict) -> list[str]:
     g = row.get
     return [
         f"agent={jr._key(g('agent'))}",
@@ -236,6 +250,37 @@ def predict(model: dict, row: dict) -> float | None:
         return None
 
 
+def _fit_part(train: list[dict], test: list[dict], y_tr: list[int], groups: tuple | None):
+    """One model on the train part with the indicators of ``groups``: (names, weights, test predictions)."""
+    names = sorted({f for r in train for f in features(r, groups)})
+    index = {f: i + 1 for i, f in enumerate(names)}
+    enc = lambda r: sorted(index[f] for f in features(r, groups) if f in index)   # noqa: E731
+    w = fit_logreg([enc(r) for r in train], y_tr, len(names) + 1)
+    return names, w, [_sigmoid(w[0] + sum(w[j] for j in enc(r))) for r in test]
+
+
+def brief_adds(lab: list[dict]) -> dict:
+    """Does the brief size add information to the unit? ``lab``: usable rows in time order. Two models on the same
+    time split: unit, and unit with the brief groups. ``brief_adds`` is "yes" only with the bootstrap rule."""
+    n = len(lab)
+    n_train = int(n * TRAIN_SHARE)
+    res: dict = {"n": n, "n_train": n_train, "n_test": n - n_train}
+    if n_train < MIN_TRAIN or n - n_train < MIN_TEST:
+        res.update(status="too_few", brief_adds="no", unit={}, unit_brief={}, delta_brier=None, boot_better=None)
+        return res
+    train, test = lab[:n_train], lab[n_train:]
+    y_tr = [1 if r["outcome"] == "success" else 0 for r in train]
+    y_te = [1 if r["outcome"] == "success" else 0 for r in test]
+    p_u = _fit_part(train, test, y_tr, UNIT_GROUPS)[2]
+    p_ub = _fit_part(train, test, y_tr, UNIT_GROUPS + BRIEF_GROUPS)[2]
+    bu = sum((p - y) ** 2 for p, y in zip(p_u, y_te)) / len(y_te)
+    bub = sum((p - y) ** 2 for p, y in zip(p_ub, y_te)) / len(y_te)
+    boot = _boot_share(p_ub, p_u, y_te)
+    res.update(status="ok", unit=_scores(p_u, y_te), unit_brief=_scores(p_ub, y_te), delta_brier=round(bub - bu, ROUND),
+               boot_better=round(boot, 4), brief_adds="yes" if bub < bu and boot >= BOOT_SHARE else "no")
+    return res
+
+
 def fit(rows) -> dict:
     """The time split test and the model. Pure: no file, no clock."""
     lab = usable(rows)
@@ -243,19 +288,18 @@ def fit(rows) -> dict:
     n_train = int(n * TRAIN_SHARE)
     res: dict = {"schema": SCHEMA, "n_rows": len(rows) if isinstance(rows, list) else 0, "n": n, "n_train": n_train,
                  "n_test": n - n_train, "train_share": TRAIN_SHARE, "l2": L2, "newton_steps": NEWTON_STEPS, "seed": SEED,
-                 "boot_n": BOOT_N, "boot_share_min": BOOT_SHARE, "feature_groups": list(FEATURE_GROUPS)}
+                 "boot_n": BOOT_N, "boot_share_min": BOOT_SHARE, "feature_groups": list(FEATURE_GROUPS),
+                 "unit_groups": list(UNIT_GROUPS), "brief_groups": list(BRIEF_GROUPS),
+                 "ablation": brief_adds(lab),
+                 "ablation_worker": brief_adds([r for r in lab if jr._key(r.get("agent")) == "worker"])}
     if n_train < MIN_TRAIN or n - n_train < MIN_TEST:
         res.update(status="too_few", verdict="not better", features=[], weights={}, intercept=None,
                    train_ts_max=None, test={}, bins=[], delta_brier=None, delta_brier_pct=None, boot_better=None)
         return res
     train, test = lab[:n_train], lab[n_train:]
-    names = sorted({f for r in train for f in features(r)})
-    index = {f: i + 1 for i, f in enumerate(names)}
-    enc = lambda r: sorted(index[f] for f in features(r) if f in index)   # noqa: E731
     y_tr = [1 if r["outcome"] == "success" else 0 for r in train]
     y_te = [1 if r["outcome"] == "success" else 0 for r in test]
-    w = fit_logreg([enc(r) for r in train], y_tr, len(names) + 1)
-    p_m = [_sigmoid(w[0] + sum(w[j] for j in enc(r))) for r in test]
+    names, w, p_m = _fit_part(train, test, y_tr, None)
     a = sum(y_tr) / len(y_tr)
     by_agent: dict[str, list[int]] = {}
     for r, y in zip(train, y_tr):
@@ -318,6 +362,16 @@ def verdict_line(m: dict) -> str:
             f"(need {m.get('boot_share_min')})")
 
 
+def brief_line(name: str, a) -> str:
+    """One line: unit with the brief groups against the unit only, for one part of the rows."""
+    if not isinstance(a, dict) or a.get("status") != "ok":
+        a = a if isinstance(a, dict) else {}
+        return f"brief adds ({name}): no (status {a.get('status')}: n_train {a.get('n_train')}, n_test {a.get('n_test')})"
+    return (f"brief adds ({name}): {a.get('brief_adds')}. Unit with brief size: Brier {a['unit_brief']['brier']:.4f}; unit only "
+            f"{a['unit']['brier']:.4f} (delta {a.get('delta_brier'):+.4f}), bootstrap share lower {a.get('boot_better'):.3f} "
+            f"(need {BOOT_SHARE}), n_test {a.get('n_test')}")
+
+
 def format_report(m: dict) -> str:
     f = lambda v, s="%.4f": "-" if v is None else s % v   # noqa: E731
     lines = [f"brief value model (shadow, L0): n {m.get('n')} labelled, train {m.get('n_train')}, test {m.get('n_test')}, "
@@ -332,6 +386,10 @@ def format_report(m: dict) -> str:
         for b in m.get("bins") or []:
             lines.append(f"{b['bin']:<5}{b['n']:>5}{f(b['pred']):>8}{f(b['real']):>8}{f(b['lo']):>8}{f(b['hi']):>8}")
     lines.append(verdict_line(m))
+    lines.append(brief_line("all agents", m.get("ablation")))
+    lines.append(brief_line("workers only", m.get("ablation_worker")))
+    lines.append("Unit = agent, model tier, thinking. A verdict 'better' with 'brief adds: no' means: the gain comes "
+                 "from the unit and the spawn options, not from the brief size.")
     lines.append("Shadow mode: no decision uses this model. Bins: equal count by predicted value.")
     return "\n".join(lines)
 

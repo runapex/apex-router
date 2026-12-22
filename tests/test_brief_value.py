@@ -54,11 +54,45 @@ def test_the_model_finds_a_signal_that_baseline_b_cannot_see(bv):
     assert bins[0]["real"] < bins[-1]["real"]
 
 
+def test_brief_adds_yes_for_a_brief_signal_and_no_for_a_unit_signal(bv):
+    """Why (first live fit, 2026-12-22): the model was better than baseline B, but the gain came from the unit. The
+    second verdict says if the brief size adds information to a model that knows the unit."""
+    res = bv.fit(_rows(600, _signal))                                       # the signal is in the brief steps
+    a = res["ablation"]
+    assert a["status"] == "ok" and a["brief_adds"] == "yes" and a["boot_better"] >= 0.95
+    assert a["unit_brief"]["brier"] < a["unit"]["brier"] - 0.05 and a["delta_brier"] < 0
+    assert (a["n_train"], a["n_test"]) == (420, 180)
+    w = res["ablation_worker"]                                              # the worker rows only, their own split
+    assert w["status"] == "ok" and w["n"] == sum(r["agent"] == "worker" for r in _rows(600, _signal))
+    assert w["brief_adds"] == "yes"
+    # the signal is in the unit (the model tier) only: the full model is better than B, the brief adds nothing
+    unit = bv.fit(_rows(600, lambda r: 0.85 if "opus" in r["model"] else 0.2, seed=3))
+    assert unit["verdict"] == "better"
+    assert unit["ablation"]["brief_adds"] == "no" and unit["ablation_worker"]["brief_adds"] == "no"
+    text = bv.format_report(unit)
+    assert "brief adds (all agents): no." in text and "brief adds (workers only): no." in text
+    assert "the gain comes from the unit" in text
+    assert "brief adds (all agents): yes." in bv.format_report(res)
+
+
+def test_brief_adds_with_too_few_rows_and_groups_filter(bv):
+    few = bv.brief_adds(bv.usable(_rows(12, _signal)))
+    assert few["status"] == "too_few" and few["brief_adds"] == "no"
+    assert "brief adds (workers only): no (status too_few" in bv.brief_line("workers only", few)
+    assert "brief adds (x): no (status None" in bv.brief_line("x", None)      # an old model file has no ablation
+    r = _rows(1, _signal)[0]
+    assert [f.split("=")[0] for f in bv.features(r, bv.UNIT_GROUPS)] == ["agent", "tier", "thinking"]
+    assert [f.split("=")[0] for f in bv.features(r, bv.UNIT_GROUPS + bv.BRIEF_GROUPS)] == ["agent", "tier", "thinking", "steps", "chars"]
+    assert bv.features(r, None) == bv.features(r) and len(bv.features(r)) == len(bv.FEATURE_GROUPS)
+    assert set(bv.UNIT_GROUPS + bv.BRIEF_GROUPS) <= set(bv.FEATURE_GROUPS)
+
+
 def test_noise_gives_not_better(bv):
     res = bv.fit(_rows(600, lambda r: 0.55, seed=7))
     assert res["status"] == "ok"
     assert res["verdict"] == "not better"
     assert "verdict: not better than baseline B" in bv.verdict_line(res)
+    assert res["ablation"]["brief_adds"] == "no"
 
 
 def test_baselines(bv):
