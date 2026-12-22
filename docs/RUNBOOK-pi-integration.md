@@ -788,7 +788,7 @@ Each late notice started one more turn that read the full context (estimated USD
 | Condition | Effect |
 |---|---|
 | The session is idle when the job ends | The notice goes out at once and starts a turn (as before). |
-| The session is in a run when the job ends | The notice waits for the end of the run (`agent_settled`). |
+| The session is in a run when the job ends | The notice waits for the end of the run (`agent_settled`). The notices of 2 or more jobs go out as one message. |
 | `agent_wait` or `agent_result` gave the final result to the model | No notice for that job. |
 | The user stopped the run | The held notices show, and start no turn. |
 

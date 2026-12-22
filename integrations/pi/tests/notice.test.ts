@@ -3,8 +3,8 @@ import { test } from "node:test";
 import { NoticeGate } from "../lib/notice.ts";
 
 const gate = () => {
-	const sent: [string, boolean][] = [];
-	return { sent, g: new NoticeGate<{ id: string }>((m, trigger) => sent.push([m.id, trigger])) };
+	const sent: [string, boolean][] = []; // one item = one message: the job ids (joined with "+"), the trigger
+	return { sent, g: new NoticeGate<{ id: string }>((ms, trigger) => sent.push([ms.map(m => m.id).join("+"), trigger])) };
 };
 
 test("NoticeGate: out of a run, the notice goes out at once and starts a turn", () => {
@@ -57,4 +57,20 @@ test("NoticeGate: a second run holds again; one job gives one notice", () => {
 	assert.deepEqual(sent, [["a", true]]);
 	g.settled();
 	assert.deepEqual(sent, [["a", true], ["c", true]]);
+});
+
+test("NoticeGate: 2 or more held notices go out as one message (one run, not one run for each job)", () => {
+	const { g, sent } = gate();
+	g.runStart();
+	g.notify({ id: "a" });
+	g.notify({ id: "b" });
+	g.notify({ id: "c" });
+	g.markDelivered("b");
+	assert.equal(g.settled(), 2);
+	assert.deepEqual(sent, [["a+c", true]]);
+	g.runStart();
+	g.notify({ id: "d" });
+	g.notify({ id: "e" });
+	assert.equal(g.settled(true), 2);
+	assert.deepEqual(sent[1], ["d+e", false]);
 });

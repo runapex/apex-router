@@ -139,10 +139,11 @@ export default function (pi: ExtensionAPI) {
 
 	// In a run, the notice waits for the settle of the run; a result that agent_wait or agent_result gave to the model
 	// gets no notice (lib/notice.ts: 157 of 357 notices in 14 days were late and each started one more turn).
-	const gate = new NoticeGate<Meta>((m, trigger) => {
-		const r = jobs?.result(m.id);
+	const gate = new NoticeGate<Meta>((ms, trigger) => {
+		const part = (m: Meta) => `Sub-agent job ${line(m)}\n\n${(jobs?.result(m.id)?.text ?? "").slice(0, 4000)}\n\nFull result: agent_result ${m.id}`;
 		pi.sendMessage(
-			{ customType: "apex-agent-done", content: `Sub-agent job ${line(m)}\n\n${(r?.text ?? "").slice(0, 4000)}\n\nFull result: agent_result ${m.id}`, display: true, details: { id: m.id, state: m.state } },
+			// one message for all jobs of the call: 2 messages ask for 2 runs (xval stgi P1). details.id = the first job (as before for one job)
+			{ customType: "apex-agent-done", content: ms.map(part).join("\n\n---\n\n"), display: true, details: { id: ms[0].id, state: ms[0].state, ids: ms.map(m => m.id) } },
 			{ deliverAs: "followUp", triggerTurn: trigger },
 		);
 	});

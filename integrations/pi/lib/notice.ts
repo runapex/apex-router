@@ -8,14 +8,17 @@
  *
  * Rule: while the session is in a run, hold the notice. At the settle of the run, send each held notice whose result
  * did not go to the model through a tool. Out of a run, send at once (as before).
+ * The held notices go out as ONE message (xval stgi P1: 2 messages asked for 2 runs, and a stop of the first run by
+ * the user did not stop the second).
  */
 export class NoticeGate<M extends { id: string }> {
 	private busy = false;
 	private held = new Map<string, M>();
 	private delivered = new Set<string>();
-	/** send(m, trigger): trigger false = show the notice, start no turn (after an abort by the user). */
-	private send: (m: M, trigger: boolean) => void;
-	constructor(send: (m: M, trigger: boolean) => void) {
+	/** send(ms, trigger): one message for the jobs ms (1 or more). trigger false = show the notice, start no turn
+	 *  (after an abort by the user). */
+	private send: (ms: M[], trigger: boolean) => void;
+	constructor(send: (ms: M[], trigger: boolean) => void) {
 		this.send = send;
 	}
 
@@ -37,17 +40,17 @@ export class NoticeGate<M extends { id: string }> {
 			this.held.set(m.id, m);
 			return "held";
 		}
-		this.send(m, true);
+		this.send([m], true);
 		return "sent";
 	}
 
-	/** The run is settled (agent_settled): pi starts no more work by itself. Sends the held notices. After an abort
-	 *  the notices start no turn: the user stopped the run. Returns the count of sent notices. */
+	/** The run is settled (agent_settled): pi starts no more work by itself. Sends the held notices as one message.
+	 *  After an abort the message starts no turn: the user stopped the run. Returns the count of jobs in it. */
 	settled(aborted = false): number {
 		this.busy = false;
 		const ms = [...this.held.values()];
 		this.held.clear();
-		for (const m of ms) this.send(m, !aborted);
+		if (ms.length) this.send(ms, !aborted);
 		return ms.length;
 	}
 
