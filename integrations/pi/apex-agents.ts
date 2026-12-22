@@ -138,7 +138,7 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	// In a run, the notice waits for the settle of the run; a result that agent_wait or agent_result gave to the model
-	// gets no notice (lib/notice.ts: 157 of 357 notices in 14 days were late and each started one more turn).
+	// gets no notice (lib/notice.ts: 100 of 257 notices in 14 days were late and each started one more turn).
 	const gate = new NoticeGate<Meta>((ms, trigger) => {
 		const part = (m: Meta) => `Sub-agent job ${line(m)}\n\n${(jobs?.result(m.id)?.text ?? "").slice(0, 4000)}\n\nFull result: agent_result ${m.id}`;
 		pi.sendMessage(

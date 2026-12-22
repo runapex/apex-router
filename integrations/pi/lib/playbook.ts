@@ -3,7 +3,7 @@
  *
  * The store (`apex-router playbook`, src/apex_router/playbook.py) holds scripts and notes of earlier work. This file
  * reads the entry.json files and makes one short prompt section, so that an agent knows which scripts exist before it
- * writes one again. Measured 2026-12-22 (14 days): 4,726 bash calls held an inline script, 58 % of all bash characters.
+ * writes one again. Measured 2026-12-22 (session files that changed in 14 days): 4,726 bash calls held an inline script, 58 % of all bash characters.
  *
  * Text rules: one line for each entry, name order (the text changes only when an entry changes), a line limit, and no
  * control character or angle bracket from a description (an agent can write a description).

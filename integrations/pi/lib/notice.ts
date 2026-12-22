@@ -1,10 +1,10 @@
 /**
  * Job-done notice gate. Pure Node: no pi imports.
  *
- * Fault (measured 2026-12-22, 14 days, all pi sessions): 157 of 357 job-done notices were late. The job ended while
+ * Fault (measured 2026-12-22, 14 days by message time, all pi sessions): 100 of 257 job-done notices were late. The job ended while
  * the session was in a run, so the notice went into the follow-up queue. The model then got the result from
  * agent_wait or agent_result. The queued notice came after that, started one more turn that read the full context,
- * and gave no new data (estimated USD 89.57 in 14 days).
+ * and gave no new data (estimated USD 53.14 in 14 days).
  *
  * Rule: while the session is in a run, hold the notice. At the settle of the run, send each held notice whose result
  * did not go to the model through a tool. Out of a run, send at once (as before).

@@ -783,8 +783,8 @@ The nightly step writes the ledger. `--no-ledger` and `--since` write no row.
 
 ### Job-done notice: no late notice
 
-Measured on 2026-12-22 (14 days, all pi sessions): 157 of 357 job-done notices came after `agent_wait` gave the same result to the model.
-Each late notice started one more turn that read the full context (estimated USD 89.57 in 14 days).
+Measured on 2026-12-22 (14 days by message time, all pi sessions): 100 of 257 job-done notices came after `agent_wait` gave the same result to the model.
+Each late notice started one more turn that read the full context (estimated USD 53.14 in 14 days).
 
 | Condition | Effect |
 |---|---|
@@ -1030,7 +1030,8 @@ Sub-agents get the section too. An empty store gives no section.
 
 ### Playbook store: candidates from the sessions (`mine`)
 
-`apex-router playbook mine` reads the pi session files of the last 14 days (`~/.pi/agent/sessions`; `APEX_PI_SESSIONS` replaces the folder).
+`apex-router playbook mine` reads the pi session files that changed in the last 14 days (`~/.pi/agent/sessions`; `APEX_PI_SESSIONS` replaces the folder).
+It reads each such file in full: a long session can hold older calls.
 It masks strings, comments and numbers, and counts each inline script and each helper function.
 A candidate needs 3 or more calls (`--min`) in 2 or more sessions. The order is by characters.
 

@@ -7,22 +7,23 @@ Date: 2026-12-22. State: slice 1 is built. Slices 2 to 4 wait for owner decision
 1. "apex-router needs to start accumulation of work that's been done before: notes, script, adjust over time, branching for different cases. that must help to reduce cost"
 2. "we need introduce some rewards learning for agents as well"
 
-## 2. Measured (14 days, all pi sessions of this machine)
+## 2. Measured (all pi sessions of this machine)
 
 USD values are price-table estimates.
+Scope "14 days": messages with a time stamp in the last 14 days.
+Scope "files": all calls of the 471 session files that changed in the last 14 days (a long session holds older calls).
 
-| Item | Value |
-|---|---|
-| Session files | 471 |
-| Assistant turns | 26,003 |
-| Cost | USD 4,442 (USD 0.171 for each turn) |
-| Bash calls | 22,727; 4,889 hold an inline script (11.6 M characters) |
-| Inline scripts written again in the same masked form (3 or more calls, 2 or more sessions) | 33 forms, 217 calls, 0.15 M characters |
-| Helper functions written again by name (`rep` 322 calls in 49 sessions, `walk`, `show`, `get`) | 86 names, 1,152 calls, 0.31 M characters |
-| Job-done notices | 357; 157 came after `agent_wait` gave the same result (USD 89.57 for the turns they started) |
-| Brief lines used 10 or more times | 102 lines, 5.1 % of the brief characters |
-| Worker jobs with an event log | 146 jobs, 4,450 turns, USD 490 |
-| Worker turns before the first file change | 1,700 of 4,450 (0.38); the median job makes its first change at turn 8 of 23.5 |
+| Item | Scope | Value |
+|---|---|---|
+| Assistant turns | 14 days | 21,935 |
+| Cost | 14 days | USD 3,751 (USD 0.171 for each turn) |
+| Job-done notices | 14 days | 257; 100 came after `agent_wait` gave the same result (USD 53.14 for the turns they started) |
+| Bash calls | files | 22,727; 4,889 hold an inline script (11.6 M characters) |
+| Inline scripts written again in the same masked form (3 or more calls, 2 or more sessions) | files | 33 forms, 217 calls, 0.15 M characters |
+| Helper functions written again by name (`rep` 322 calls in 49 sessions, `walk`, `show`, `get`) | files | 86 names, 1,152 calls, 0.31 M characters |
+| Brief lines used 10 or more times | files | 102 lines, 5.1 % of the brief characters |
+| Worker jobs with an event log | 14 days (job folder time) | 146 jobs, 4,450 turns, USD 490 |
+| Worker turns before the first file change | same jobs | 1,700 of 4,450 (0.38); the median job makes its first change at turn 8 of 23.5 |
 
 ## 3. What the numbers say
 

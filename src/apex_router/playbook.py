@@ -1,6 +1,6 @@
 """Playbook store: a local store of scripts and notes that agents use again (owner order: keep earlier work).
 
-Why: in 14 days, 4,726 bash calls held an inline script (58 % of all bash characters). One helper was written
+Why: in the pi session files that changed in 14 days, 4,726 bash calls held an inline script (58 % of all bash characters). One helper was written
 again 314 times. A stored script runs again with one short command.
 
 Store root: ``~/.apex-router/playbooks``. The environment variable ``APEX_PLAYBOOK_DIR`` replaces it.
