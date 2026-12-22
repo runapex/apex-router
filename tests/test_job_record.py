@@ -616,3 +616,48 @@ def test_two_branches_in_one_worktree_folder_are_two_chains(jr):
     c = rsi_core.reward_check(list(rows.values()))["chains"]
     assert (c["n"], c["last_go"], c["last_no_go"]) == (2, 1, 1)
     assert c["usd"] == 5.0 and c["usd_per_go"] == 5.0
+
+
+def test_replay_jobs_go_to_a_second_file_and_not_to_the_record(jr):
+    """Owner order 2026-12-22 (larger replay): a replay job is a copy of a task. The 5 replay jobs of the pilot were
+    in the turn arms of the live record. Each reader of the record must be free of them with no filter of its own."""
+    from apex_router import rsi_core
+    _job(jr, "live1", turn_arm="turn-keep")
+    _job(jr, "wt1", cwd=WT + "mxabc123", turn_arm="turn-keep")                      # a job worktree: live
+    _job(jr, "rp1", cwd="/Users/x/.apex-router/pi-jobs-wt/replay-07-a", turn_arm="turn-keep")
+    _job(jr, "rp2", cwd="/Users/x/.apex-router/pi-jobs-wt/pair-3-b/", turn_arm="turn-steer")
+    _job(jr, "rp3", cwd="/Users/x/.apex-router/pi-jobs-wt/replay-07-a/sub", turn_arm="turn-keep")
+    res = jr.build()
+    assert (res["jobs"], res["replay_jobs"]) == (2, 3)
+    live = _rows(jr)
+    replay = {r["id"]: r for r in jr._read_jsonl(jr.REPLAY_OUT)}
+    assert set(live) == {"live1", "wt1"} and set(replay) == {"rp1", "rp2", "rp3"}
+    assert replay["rp1"]["turn_arm"] == "turn-keep" and (jr.REPLAY_OUT.stat().st_mode & 0o777) == 0o600
+    assert SECRET not in jr.REPLAY_OUT.read_text()
+    turn = next(lv for lv in rsi_core.status(list(live.values()))["levers"] if lv["lever"] == "turn")
+    assert sum(a["n"] for a in turn["arms"]) == 2                                    # no replay job in a lever arm
+    assert jr.main(["build"]) == 0
+    # a replay job that is gone: the file is written again with the rows that are left
+    import shutil
+    for j in ("rp1", "rp2", "rp3"):
+        shutil.rmtree(jr.JOB_DIRS[0] / j)
+    assert jr.build()["replay_jobs"] == 0 and jr._read_jsonl(jr.REPLAY_OUT) == []
+
+
+@pytest.mark.parametrize("cwd,want", [
+    ("/h/.apex-router/pi-jobs-wt/replay-1-a", True), ("/h/.apex-router/pi-jobs-wt/replay-x_1.b/", True),
+    ("/h/.apex-router/pi-jobs-wt/pair-12-b", True), ("/h/.apex-router/pi-jobs-wt/pair-1-a/src", True),
+    ("/h/.apex-router/pi-jobs-wt/pair-1-c", False), ("/h/.apex-router/pi-jobs-wt/pairing", False),
+    ("/h/.apex-router/pi-jobs-wt/mxabc123", False), ("/h/.apex-router/pi-jobs-wt/replay", False),
+    ("/h/dev/replay-1-a", False), ("/h/.apex-router/pi-jobs-wt/x/replay-1-a", False),
+    (None, False), (["/h/.apex-router/pi-jobs-wt/replay-1-a"], False), (7, False), ("", False),
+])
+def test_is_replay(jr, cwd, want):
+    assert jr.is_replay({"cwd": cwd}) is want
+    assert jr.is_replay(None) is False and jr.is_replay("x") is False
+
+
+def test_no_replay_file_on_a_home_with_no_replay_job(jr):
+    _job(jr, "j1")
+    assert jr.build()["replay_jobs"] == 0
+    assert not jr.REPLAY_OUT.exists()

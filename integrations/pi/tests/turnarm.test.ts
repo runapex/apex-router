@@ -159,14 +159,15 @@ test("makeTurnSteer: no handler without the variable, with a bad value, or witho
 	assert.equal(existsSync(join(d, TURN_STEER_FILE)), false);
 });
 
-test("makeTurnSteer: no turn check after the cost soft cap (steer.json exists)", () => {
+test("makeTurnSteer: the turn check also goes out after the cost soft cap (steer.json exists)", () => {
 	const d = jobDir();
 	writeFileSync(join(d, "steer.json"), JSON.stringify({ kind: "soft_cap", message: "COST LIMIT", at: 1 }));
 	const sent: string[] = [];
 	const h = makeTurnSteer({ APEX_AGENT_JOB: "j1", APEX_AGENT_JOB_DIR: d, [TURN_STEER_ENV]: "1" }, c => sent.push(c))!;
 	for (let i = 0; i < 5; i++) h(asst());
-	assert.equal(sent.length, 0);
-	assert.equal(existsSync(join(d, TURN_STEER_FILE)), false);
+	assert.equal(sent.length, 1);                                    // owner decision 2026-12-22: one check, one time
+	assert.equal(existsSync(join(d, TURN_STEER_FILE)), true);
+	assert.equal(JSON.parse(readFileSync(join(d, "steer.json"), "utf8")).kind, "soft_cap");   // the soft cap file is not changed
 });
 
 test("makeTurnSteer: a send failure or a bad message never throws; one try only", () => {

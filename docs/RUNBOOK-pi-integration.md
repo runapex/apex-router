@@ -515,7 +515,7 @@ The test: does a check message at turn 60 lower the cost of the jobs that do not
 3. The child then sends one steer (`apex-turn-check`): finish in 10 turns or fewer, else write the final report (DONE, NOT DONE, NEXT STEP).
 4. The manager copies `at` to `meta.json` as `turn_steer_at`.
 
-The steer never blocks a tool call. A job after the cost soft cap (`steer.json`) gets no turn check.
+The steer never blocks a tool call. A job after the cost soft cap (`steer.json`) gets the turn check too (owner decision 2026-12-22).
 A child never passes `APEX_AGENT_TURN_STEER` to its own sub-agents. A sub-agent gets only its own turn arm.
 A bad value (not a whole number from 1 to 10000) gives no steer. An error in the arm choice never stops a spawn.
 For `turn-steer`, the `agent_spawn` text has one more line: `turn arm turn-steer: one check message at turn 60 (…)`.
@@ -779,6 +779,19 @@ The nightly step writes the ledger. `--no-ledger` and `--since` write no row.
 1. Run `apex-router job-record build`.
 2. Run `apex-router rsi status --no-ledger`.
 3. Use a level as information only. Do not move a lever to L3 with no owner decision row.
+
+### Job record: replay jobs
+
+A replay job runs a finished brief again under another arm (design `docs/research/2026-12-21-rsi-core.md`, sections 12 and 14).
+It is a copy of a task. It is no evidence for a lever of the live traffic.
+
+| Item | Value |
+|---|---|
+| Rule | the job folder (`cwd`) is `pi-jobs-wt/replay-<name>` (or `pi-jobs-wt/pair-<n>-<a or b>`, the pilot of 2026-12-22) |
+| File | `labels/job_record_replay.jsonl`, the same row fields as `job_record.jsonl` |
+| Effect | `rsi status`, `route-bandit`, `brief-value` and the job record reports read `job_record.jsonl` only. They do not count a replay job. |
+
+`job-record build` prints the count of replay jobs when there are 1 or more.
 
 ### Job record: reward check
 
