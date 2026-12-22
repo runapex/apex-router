@@ -205,6 +205,103 @@ def _clean(r: dict) -> dict:
     return {k: v for k, v in r.items() if k not in bad} if bad else r
 
 
+# ---- reward check (S4a): the inside label against outcomes. Report only ---------------------------------
+
+MAX_ROUNDS = 10 ** 6                 # a round count above this is not a count of xval jobs
+
+
+def _count(v) -> int | None:
+    """An int count 0..MAX_ROUNDS, else None (a bool, a float, a list, an int too large for a float)."""
+    return v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= MAX_ROUNDS else None
+
+
+def _share_block(pairs: list[tuple[str, str]]) -> dict:
+    """pairs: (label, verdict). Counts for each label and verdict, and GO of the label success with a Wilson interval."""
+    counts = {lab: {v: sum(1 for l, x in pairs if l == lab and x == v) for v in XVAL_VALUES} for lab in jr.OUTCOME_VALUES}
+    go, n = counts["success"]["GO"], counts["success"]["GO"] + counts["success"]["NO-GO"]
+    ci = jr.wilson(go, n)
+    return {"n": len(pairs), "counts": counts,
+            "success": {"go": go, "n": n, "share": _r(go / n) if n else None,
+                        "ci": [round(ci[0], 3), round(ci[1], 3)] if ci else None}}
+
+
+def _div(a, b):
+    return round(a / b, 2) if b else None
+
+
+def _chains(rows: list[dict]) -> dict:
+    groups: dict[str, list[dict]] = {}
+    for r in rows:
+        key = r.get("cwd_key")
+        if r.get("worktree") is True and isinstance(key, str) and jr._key(key) != "-":
+            groups.setdefault(key, []).append(r)
+    chains = []
+    for key in sorted(groups):
+        rs = groups[key]
+        rounds = [(_count(r.get("xval_rounds")) or 0, r) for r in rs]
+        if not any(n >= 1 for n, _r0 in rounds):
+            continue
+        # the join sets of the rows of one worktree are nested: the row with the most rounds holds the last verdict
+        n_max, widest = max(rounds, key=lambda x: (x[0], -jr._ts_ms(x[1])))
+        last = widest.get("xval_last") if widest.get("xval_last") in XVAL_VALUES else None
+        first = min(rs, key=lambda r: (jr._ts_ms(r), jr._key(r.get("id"))))
+        cost = sum(r["cost_usd"] for r in rs if jr._is_num(r.get("cost_usd")))
+        chains.append({"rounds": n_max, "last": last, "first_success": first.get("outcome") == "success", "cost": cost})
+    total = sum(c["cost"] for c in chains)
+    n_go = sum(1 for c in chains if c["last"] == "GO")
+    n_ok = sum(1 for c in chains if c["first_success"])
+    return {"n": len(chains), "last_go": n_go, "last_no_go": sum(1 for c in chains if c["last"] == "NO-GO"),
+            "first_label_success": n_ok, "rounds_median": jr._median([c["rounds"] for c in chains]),
+            "usd": round(total, 2), "usd_per_go": _div(total, n_go), "usd_per_label_success": _div(total, n_ok)}
+
+
+def _safe_test(test, r) -> bool:
+    try:
+        return bool(test(r))
+    except Exception:  # noqa: BLE001 — a bad row is in no arm
+        return False
+
+
+def reward_check(rows) -> dict:
+    """Pure: the inside label (``outcome``) against outcomes (xval verdict, git class, chain cost). Report only:
+    no gate, no ledger row and no lever uses it. Never raises on a bad row. Codes and numbers only."""
+    rows = [_clean(r) for r in (rows or []) if isinstance(r, dict)]
+    xv = [r for r in rows if r.get("xval_first") in XVAL_VALUES]
+    review = _share_block([(r["outcome"], r["xval_first"]) for r in xv if r.get("outcome") in jr.OUTCOME_VALUES])
+    review_out = _share_block([(r["outcome_out"], r["xval_first"]) for r in xv if _gpt(r)])
+    ok = [r for r in rows if r.get("outcome") == "success"]
+    git = {c: sum(1 for r in ok if r.get("git") == c) for c in jr.GIT_CLASSES}
+    git["-"] = sum(1 for r in ok if r.get("git") not in jr.GIT_CLASSES)
+    coverage = []
+    for lv in LEVERS:
+        if lv["kind"] != "arm":
+            continue
+        rs = [r for r in rows if any(_safe_test(t, r) for t in lv["_tests"])]
+        coverage.append({"lever": lv["name"], "n": len(rs), "git_repo": sum(1 for r in rs if r.get("git_repo") is True),
+                         "xval_first": sum(1 for r in rs if r.get("xval_first") in XVAL_VALUES)})
+    return {"review": review, "review_out": review_out, "git": git, "chains": _chains(rows), "coverage": coverage}
+
+
+def format_reward_check(rc: dict) -> list[str]:
+    f = lambda v, spec="%.3f": "-" if v is None else spec % v   # noqa: E731
+    lines = ["reward check (report only; no gate, no ledger row):"]
+    for name, label in (("review", "inside"), ("review_out", "judge:gpt")):
+        b = rc[name]
+        cells = "  ".join(f"{lab} GO {b['counts'][lab]['GO']} NO-GO {b['counts'][lab]['NO-GO']}" for lab in jr.OUTCOME_VALUES)
+        s = b["success"]
+        ci = f"{s['ci'][0]:.2f}-{s['ci'][1]:.2f}" if s["ci"] else "-"
+        lines.append(f"  {label} label x xval_first: n {b['n']}  {cells}")
+        lines.append(f"  {label} success -> GO {s['go']} of {s['n']}  share {f(s['share'])}  ci95 {ci}")
+    lines.append("  inside success by git: " + "  ".join(f"{k} {v}" for k, v in rc["git"].items()))
+    c = rc["chains"]
+    lines.append(f"  chains: n {c['n']}  last GO {c['last_go']}  last NO-GO {c['last_no_go']}  first label success {c['first_label_success']}"
+                 f"  rounds median {f(c['rounds_median'], '%.1f')}  usd {c['usd']:.2f}  usd/GO {f(c['usd_per_go'], '%.2f')}"
+                 f"  usd/label success {f(c['usd_per_label_success'], '%.2f')}")
+    lines.append("  coverage: " + "  ".join(f"{e['lever']} n {e['n']} git_repo {e['git_repo']} xval {e['xval_first']}" for e in rc["coverage"]))
+    lines.append("  chain cost counts the pi jobs of the worktree only; the work of the main session is not counted.")
+    return lines
+
+
 def status(rows, since_days: float | None = None, now: float | None = None) -> dict:
     """Pure: the state of each lever. Raises ValueError only for a bad ``since_days``."""
     if since_days is not None and not (jr._is_num(since_days) and since_days >= 0):
@@ -231,8 +328,12 @@ def status(rows, since_days: float | None = None, now: float | None = None) -> d
             for a in e["arms"]:
                 a["proposed_share"] = shares.get(a["arm"])
         levers.append(e)
+    try:
+        reward = reward_check(rows)
+    except Exception:  # noqa: BLE001 — the reward check must not stop the status
+        reward = None
     return {"since_days": since_days, "jobs": len(rows), "outside_source": OUTSIDE_SOURCE, "outside_sources": list(OUTSIDE_SOURCES),
-            "min_labelled": MIN_LABELLED, "min_outside": MIN_OUTSIDE, "levers": levers}
+            "min_labelled": MIN_LABELLED, "min_outside": MIN_OUTSIDE, "levers": levers, "reward_check": reward}
 
 
 def format_status(rep: dict) -> str:
@@ -255,6 +356,10 @@ def format_status(rep: dict) -> str:
                          f"{a['outside']:>5}{a['outside_kept']:>5}{a['out_git']:>5}{a['out_xval']:>5}{a['out_gpt']:>5}"
                          f"{f(a['outside_success_share']):>7}{f(a['proposed_share'], '%.4f'):>8}")
         lines.append(f"  agree inside/judge:gpt {e['agree']} of {e['agree_n']}  share {f(e['agree_share'])}")
+    if rep.get("reward_check"):
+        lines += format_reward_check(rep["reward_check"])
+    else:
+        lines.append("reward check: none")
     lines.append("report only: no route table changed. L1 < 10 labelled, L2 >= 10 labelled, L3-ready >= 30 outside for each arm. "
                  "out = jobs with 1 or more outside sources; osucc = share where the first source (git, xval, gpt) says kept, GO "
                  "or success. same_judge is a flag only.")

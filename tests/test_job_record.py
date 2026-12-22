@@ -429,7 +429,10 @@ def test_xval_join_rules(jr):
     assert (rows["w4"]["xval_first"], rows["w4"]["xval_rounds"]) == (None, 2)
     assert not any(k.startswith("x") for k in rows)                          # xval jobs get no row
     assert res["with_xval"] == 3
-    assert res["xval_reads"] == 5          # x1, x2 (w1 stops at its first verdict), x4, x7, x8; x0, x3, x5, x6, x9 never
+    assert res["xval_reads"] == 6          # x1, x2, x3 (w1 reads all rounds for the last verdict), x4, x7, x8; x0, x5, x6, x9 never
+    assert (rows["w1"]["xval_last"], rows["w1"]["xval_go_round"]) == ("NO-GO", 2)    # round 1 has no verdict
+    assert (rows["w2"]["xval_last"], rows["w2"]["xval_go_round"]) == ("NO-GO", None)  # no GO
+    assert (rows["w4"]["xval_last"], rows["w4"]["xval_go_round"]) == (None, None)
     assert "SECRET" not in jr.OUT.read_text()
 
 
@@ -551,3 +554,43 @@ def test_build_fills_brief_size_from_task_only_when_meta_has_no_value(jr):
     assert (rows["half"]["brief_steps"], rows["half"]["brief_chars"]) == (9, n)
     assert "brief_steps" not in rows["notask"] and "brief_chars" not in rows["notask"]
     assert "brief_steps" not in rows["bad"] and rows["bad"]["brief_chars"] == n
+
+
+# ---- S4a: last verdict, GO round, git_repo --------------------------------------------------------------
+
+def test_xval_last_verdict_and_go_round(jr):
+    t0 = 1_000_000_000
+    _job(jr, "w1", cwd=WT + "w1", started=str(t0))
+    _xval(jr, "x1", "apexjob/w1", t0 + 10, "VERDICT: NO-GO\n")
+    _xval(jr, "x2", "apexjob/w1", t0 + 20)                                   # a round with no verdict
+    _xval(jr, "x3", "apexjob/w1", t0 + 30, "VERDICT: GO\n")
+    _job(jr, "w2", cwd=WT + "w2", started=str(t0))
+    _xval(jr, "x4", "apexjob/w2", t0 + 10, "GO\n")
+    jr.build()
+    rows = _rows(jr)
+    r = rows["w1"]
+    assert (r["xval_first"], r["xval_last"], r["xval_rounds"], r["xval_go_round"]) == ("NO-GO", "GO", 3, 3)
+    r = rows["w2"]
+    assert (r["xval_first"], r["xval_last"], r["xval_rounds"], r["xval_go_round"]) == ("GO", "GO", 1, 1)
+
+
+def test_record_checks_xval_last_go_round_and_git_repo(jr):
+    m = {"id": "j", "kind": "pi"}
+    for last, go in ((SECRET, True), (["GO"], 0), ({"a": 1}, -1), (None, 1.0), ("BLOCKED", 10 ** 400), ("GO", float("inf"))):
+        r = jr.record(m, None, None, None, None, {"first": "GO", "rounds": 2, "last": last, "go_round": go})
+        assert (r["xval_last"], r["xval_go_round"]) == ((None if last != "GO" else "GO"), None)
+    r = jr.record(m, None, None, None, None, {"first": "GO", "rounds": 2, "last": "NO-GO", "go_round": 1})
+    assert (r["xval_last"], r["xval_go_round"]) == ("NO-GO", 1)
+    r = jr.record(m, None, None, None, None, None)
+    assert "xval_last" not in r and "xval_go_round" not in r and r["git_repo"] is False
+    for hs, want in (("a" * 40, True), ("abc1234", True), ("abc1234\n", False), ("ABC1234", False), ("abc12", False),
+                     (["a" * 40], False), (10 ** 400, False), (float("nan"), False), (None, False), ("", False)):
+        assert jr.record({**m, "git_head_start": hs}, None, None, None)["git_repo"] is want
+
+
+def test_build_writes_git_repo(jr):
+    _job(jr, "j1", git_head_start="b" * 40)
+    _job(jr, "j2")
+    jr.build()
+    rows = _rows(jr)
+    assert rows["j1"]["git_repo"] is True and rows["j2"]["git_repo"] is False

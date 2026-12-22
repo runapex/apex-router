@@ -780,6 +780,29 @@ The nightly step writes the ledger. `--no-ledger` and `--since` write no row.
 2. Run `apex-router rsi status --no-ledger`.
 3. Use a level as information only. Do not move a lever to L3 with no owner decision row.
 
+### Job record: reward check
+
+`apex-router rsi status` also shows the block `reward check` (`reward_check` in `--json`). It is step S4a of the RSI core.
+It compares the inside label `outcome` with outcomes. It is report only: no gate, no ledger row and no lever uses it.
+
+| Part | Value |
+|---|---|
+| `review` | jobs with `outcome` and `xval_first`: counts for each label and verdict; for `success`: GO count, n, share, Wilson 95 % interval |
+| `review_out` | the same for the `judge:gpt` label (`outcome_out`, only when it counts) |
+| `git` | jobs with `outcome` `success` for each `git` class; `-` is no class |
+| `chains` | a chain is the jobs with `worktree` true and one `cwd_key`, where 1 or more jobs have `xval_rounds` 1 or more |
+| chain values | n, last verdict GO and NO-GO, first job (by `ts`) with label `success`, median rounds, `usd`, `usd_per_go`, `usd_per_label_success` |
+| `coverage` | for each `arm` lever: jobs in its arms, jobs with `git_repo` true, jobs with an `xval_first` verdict |
+
+`job-record build` writes 3 more fields. `xval_last` is the last GO or NO-GO in time order.
+`xval_go_round` is the 1-based round of the first GO (none when no GO). `git_repo` is true when `git_head_start` is a commit id.
+The last verdict of a chain comes from the job with the most rounds. A division by 0 gives none.
+The chain cost counts the pi jobs of the worktree only. The work of the main session is not counted.
+
+1. Run `apex-router job-record build`.
+2. Run `apex-router rsi status --no-ledger`.
+3. Compare `inside success -> GO` with the share of `success` labels. A low share means that the inside label is not a safe reward.
+
 ### Job record: brief value model (shadow)
 
 `apex-router brief-value fit|report [--json]` is step S3a of the RSI core. It is level L0: no decision uses it.

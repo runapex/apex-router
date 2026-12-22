@@ -311,16 +311,20 @@ class XvalIndex:
         return self._verdicts[xid]
 
     def join(self, meta: dict) -> dict | None:
-        """{"first": verdict or None, "rounds": n} for the xval jobs of the branch of the job that were created after
-        the job started. None when the job has no branch, no start time or no such xval job."""
+        """{"first": verdict or None, "rounds": n, "last": verdict or None, "go_round": k or None} for the xval jobs of
+        the branch of the job that were created after the job started. ``last``: the last GO or NO-GO in time order.
+        ``go_round``: the 1-based position of the first GO among the rounds (a round with no verdict counts).
+        None when the job has no branch, no start time or no such xval job."""
         b, started = job_branch(meta), _num(meta.get("started"))
         if b is None or started is None:
             return None
         xs = [x for x in self.by_branch.get(b, ()) if x[0] > started]
         if not xs:
             return None
-        first = next((v for v in (self.verdict(xid, d) for _c, xid, d in xs) if v), None)
-        return {"first": first, "rounds": len(xs)}
+        vs = [self.verdict(xid, d) for _c, xid, d in xs]
+        hits = [v for v in vs if v]
+        go = next((i + 1 for i, v in enumerate(vs) if v == "GO"), None)
+        return {"first": hits[0] if hits else None, "rounds": len(xs), "last": hits[-1] if hits else None, "go_round": go}
 
 
 def record(meta: dict, run: dict | None, label: dict | None, git: dict | None,
@@ -376,6 +380,12 @@ def record(meta: dict, run: dict | None, label: dict | None, git: dict | None,
         row["xval_first"] = xval.get("first") if xval.get("first") in XVAL_VERDICTS else None
         n = xval.get("rounds")
         row["xval_rounds"] = n if isinstance(n, int) and not isinstance(n, bool) and n >= 0 else None
+        row["xval_last"] = xval.get("last") if xval.get("last") in XVAL_VERDICTS else None
+        g = xval.get("go_round")
+        row["xval_go_round"] = g if isinstance(g, int) and not isinstance(g, bool) and 1 <= g <= 10 ** 6 else None
+    # git_repo: the job started in a git repo (meta.json has a commit id as git_head_start)
+    hs = meta.get("git_head_start")
+    row["git_repo"] = isinstance(hs, str) and SHA_RE.fullmatch(hs) is not None
     if git:
         row["git"] = git["class"]
         row["git_commits"] = git["commits"]
