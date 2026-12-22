@@ -768,13 +768,25 @@ def test_is_test_arm_agrees_with_the_lever_arms_of_the_rsi_core(mod):
     a test arm job when, and only when, 1 or more arm tests of rsi_core.LEVERS take its record row."""
     import itertools
     from apex_router import rsi_core as rc
-    routes = sorted(mod.TEST_ARMS["route_arm"]) + ["inherit", "explicit", "off", "none", "error", "inherit-other", None]
-    thinks = sorted(mod.TEST_ARMS["think_arm"]) + ["none", "error", None]
-    turns = sorted(mod.TEST_ARMS["turn_arm"]) + ["none", "error", None]
+    from apex_router import route_bandit as rb
+
+    def consts(fn):                                   # each string constant of an arm test (also in a tuple)
+        out = set()
+        for c in fn.__code__.co_consts:
+            out |= {x for x in (c if isinstance(c, (tuple, frozenset)) else (c,)) if isinstance(x, str)}
+        return out
+    # The values come from the lever code, not only from the copy under test (xval 0mrh): a new arm in POINTS, or an
+    # arm removed from TEST_ARMS, is in this set and the assert below fails.
+    lever = set().union(*(consts(t) for lv in rc.LEVERS if lv["kind"] == "arm" for t in lv["_tests"])) | consts(rb._is_worker_rest)
+    lever |= {a for lv in rc.LEVERS if lv["kind"] == "arm" for a in lv["arms"]}
+    assert {"scout-haiku", "scout-sonnet", "worker-opus", "reviewer-inherit", "worker-sonnet-test", "inherit"} <= lever
+    copy = set().union(*mod.TEST_ARMS.values())
+    every = sorted(lever | copy) + ["explicit", "off", "none", "error", "inherit-other", None]
+    routes = thinks = turns = every                   # each value in each field: a value in the wrong field is no arm
     n = 0
     for agent, ra, el, th, tu in itertools.product(("worker", "reviewer", "scout"), routes, (True, False, None), thinks, turns):
         m = {k: v for k, v in {"agent": agent, "route_arm": ra, "route_eligible": el, "think_arm": th, "turn_arm": tu}.items() if v is not None}
         in_lever = any(t(m) for lv in rc.LEVERS if lv["kind"] == "arm" for t in lv["_tests"])
         assert mod.is_test_arm(m) is in_lever, m
         n += 1
-    assert n > 1000
+    assert n > 50000

@@ -645,7 +645,7 @@ A judge of a second model family labels the ended jobs of a test arm a second ti
 | Opt-in marker | `labels/job_outcomes_outside.on` (the job text goes to a second upstream) |
 | Judge | `APEX_OUTCOME_JUDGE_OUTSIDE`, default `it-entra-gpt-6.1-sol`, pi provider `foundry-gpt` (local URL only) |
 | Wire | `POST <baseUrl>/responses?api-version=<V>`; `<V>` is `foundry-gpt.env.AZURE_OPENAI_API_VERSION` in `~/.pi/agent/auth.json`, default `2025-04-01-preview` |
-| Jobs | ended pi jobs in an arm of a lever: `route_arm` is a scout, worker or reviewer arm (`TEST_ARMS` in the script), or `think_arm` is `think-medium` or `think-keep`, or `turn_arm` is `turn-steer` or `turn-keep`. `route_eligible` alone is not an arm. A job with route arm `explicit` is in no arm. |
+| Jobs | ended pi jobs in an arm of a lever: `route_arm` is a scout, worker or reviewer arm (`TEST_ARMS` in the script), or `think_arm` is `think-medium` or `think-keep`, or `turn_arm` is `turn-steer` or `turn-keep`. `route_eligible` alone is not an arm, and route arm `explicit` alone is not an arm. Such a job can still be in a think arm or a turn arm. |
 | Output | `labels/job_outcomes_outside.jsonl`, the same row fields as `job_outcomes.jsonl`, `labeler` `<judge>/guide-v1` |
 | Limit | `--outside-limit` (default 60 jobs in one run). A job with an outside row gets no second outside label. |
 | Summary line | `outside labelled N, not labelled M; tokens in X out Y` |
