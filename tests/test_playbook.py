@@ -1,0 +1,188 @@
+"""playbook: local store of scripts and notes. Store, find, run with use log, index, report, bad entries, paths."""
+from __future__ import annotations
+
+import importlib
+import json
+import stat
+
+import pytest
+
+
+@pytest.fixture
+def pb(tmp_path, monkeypatch):
+    monkeypatch.setenv("APEX_HOME", str(tmp_path / "apex"))
+    monkeypatch.setenv("APEX_PLAYBOOK_DIR", str(tmp_path / "store"))
+    monkeypatch.delenv("APEX_AGENT_JOB", raising=False)
+    import apex_router.job_record as jr
+    importlib.reload(jr)
+    import apex_router.rsi_core as rc
+    importlib.reload(rc)
+    import apex_router.playbook as mod
+    return importlib.reload(mod)
+
+
+def _script(tmp_path, name, text):
+    p = tmp_path / name
+    p.write_text(text)
+    return str(p)
+
+
+def _uses(pb):
+    return [json.loads(x) for x in pb.uses_path().read_text().splitlines()]
+
+
+def test_add_show_list_find_note(pb, tmp_path, capsys):
+    f = _script(tmp_path, "a.sh", "echo hello\n")
+    assert pb.main(["add", "git-clean", "--file", f, "--desc", "Remove merged branches", "--words", "Git,Branch"]) == 0
+    e = json.loads((tmp_path / "store" / "git-clean" / "entry.json").read_text())
+    assert e["words"] == ["git", "branch"] and e["cases"]["default"]["file"] == "default.sh"
+    assert e["created"] and e["updated"]
+    assert pb.main(["note", "git-clean", "works", "on", "mac"]) == 0
+    capsys.readouterr()
+    assert pb.main(["show", "git-clean", "--json"]) == 0
+    s = json.loads(capsys.readouterr().out)
+    assert len(s["cases"]["default"]["version"]) == 12 and s["notes"][0].endswith("works on mac")
+    assert pb.main(["show", "git-clean", "--script"]) == 0
+    assert capsys.readouterr().out == "echo hello\n"
+    assert pb.main(["find", "MAC", "--json"]) == 0           # matches a note
+    assert [h["name"] for h in json.loads(capsys.readouterr().out)["hits"]] == ["git-clean"]
+    assert pb.main(["find", "branch", "nothing", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["hits"][0]["matched"] == ["branch"]
+    assert pb.main(["find", "zzz", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["hits"] == []
+    assert pb.main(["list", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["entries"][0]["cases"] == ["default"]
+
+
+def test_update_keeps_old_version_and_variant(pb, tmp_path, capsys):
+    f1 = _script(tmp_path, "a.sh", "echo 1\n")
+    f2 = _script(tmp_path, "b.sh", "echo 2\n")
+    pb.main(["add", "x", "--file", f1, "--desc", "d"])
+    v1 = pb.version_of(tmp_path / "store" / "x" / "default.sh")
+    capsys.readouterr()
+    assert pb.main(["add", "x", "--file", f2, "--json"]) == 0
+    r = json.loads(capsys.readouterr().out)
+    assert r["old_version"] == v1 and r["kept_old"] and not r["created"]
+    assert (tmp_path / "store" / "x" / "old" / f"default.sh.{v1}").read_text() == "echo 1\n"
+    assert (tmp_path / "store" / "x" / "default.sh").read_text() == "echo 2\n"
+    # a variant with its own desc; the entry desc stays
+    fp = _script(tmp_path, "v.py", "print('v')\n")
+    assert pb.main(["add", "x", "--file", fp, "--case", "linux", "--desc", "for linux"]) == 0
+    e = pb.load("x")
+    assert e["desc"] == "d" and e["cases"]["linux"] == {"file": "linux.py", "desc": "for linux"}
+
+
+def test_refuse_bad_names_paths_and_desc(pb, tmp_path, capsys):
+    f = _script(tmp_path, "a.sh", "true\n")
+    for bad in (["add", "../evil", "--file", f, "--desc", "d"], ["add", "Up", "--file", f, "--desc", "d"],
+                ["add", "ok", "--file", f, "--desc", "d", "--case", "../c"],
+                ["add", "ok", "--file", f, "--desc", "x" * 121],
+                ["add", "ok", "--file", _script(tmp_path, "a.txt", "x"), "--desc", "d"],
+                ["add", "ok", "--file", f]):                                   # new entry needs a desc
+        assert pb.main(bad) == 2
+    assert not (tmp_path / "evil").exists()
+    # an entry.json with a file that leaves the folder is refused by run and show --script
+    pb.main(["add", "ok", "--file", f, "--desc", "d"])
+    p = tmp_path / "store" / "ok" / "entry.json"
+    e = json.loads(p.read_text())
+    e["cases"]["default"]["file"] = "../../a.sh"
+    p.write_text(json.dumps(e))
+    assert pb.main(["run", "ok"]) == 2
+    assert pb.main(["show", "ok", "--script"]) == 2
+    # a symlink entry folder that points out of the store is refused
+    (tmp_path / "outside").mkdir()
+    (tmp_path / "store" / "link").symlink_to(tmp_path / "outside")
+    assert pb.main(["add", "link", "--file", f, "--desc", "d"]) == 2
+    assert not any((tmp_path / "outside").iterdir())
+
+
+def test_run_passes_exit_code_args_and_logs_one_row(pb, tmp_path, monkeypatch, capfd):
+    f = _script(tmp_path, "a.sh", 'echo "got $1"; read x; echo "in $x"; exit 3\n')
+    pb.main(["add", "sh-tool", "--file", f, "--desc", "d"])
+    monkeypatch.setenv("APEX_AGENT_JOB", "20261222-abcd")
+    capfd.readouterr()
+    rc = pb.main(["run", "sh-tool", "--", "SECRETARG", "--case"])
+    out = capfd.readouterr().out
+    assert rc == 3 and "got SECRETARG" in out
+    rows = _uses(pb)
+    assert len(rows) == 1
+    r = rows[0]
+    assert set(r) == {"ts", "name", "case", "version", "exit", "dur_s", "chars", "job"}
+    assert (r["name"], r["case"], r["exit"], r["job"], r["chars"]) == ("sh-tool", "default", 3, "20261222-abcd",
+                                                                         len(open(f).read()))
+    raw = pb.uses_path().read_text()
+    assert "SECRETARG" not in raw and str(tmp_path) not in raw and "echo" not in raw
+    assert stat.S_IMODE(pb.uses_path().stat().st_mode) == 0o600
+    # python case
+    fp = _script(tmp_path, "p.py", "import sys; print(sys.argv[1:]); sys.exit(0)\n")
+    pb.main(["add", "sh-tool", "--file", fp, "--case", "py"])
+    monkeypatch.setenv("APEX_AGENT_JOB", "/Users/someone/x")       # a path is not a job id
+    assert pb.main(["run", "sh-tool", "--case", "py", "--", "a", "b"]) == 0
+    assert "['a', 'b']" in capfd.readouterr().out
+    assert _uses(pb)[-1]["job"] is None
+
+
+def test_run_log_failure_keeps_exit_code(pb, tmp_path, monkeypatch):
+    pb.main(["add", "t", "--file", _script(tmp_path, "a.sh", "exit 5\n"), "--desc", "d"])
+    labels = tmp_path / "apex" / "labels"
+    labels.parent.mkdir(parents=True, exist_ok=True)
+    labels.write_text("not a folder")                               # mkdir and open fail
+    assert pb.main(["run", "t"]) == 5
+
+
+def test_bad_entry_is_skipped_and_counted(pb, tmp_path, capsys):
+    pb.main(["add", "good", "--file", _script(tmp_path, "a.sh", "true\n"), "--desc", "good one"])
+    (tmp_path / "store" / "broken").mkdir()
+    (tmp_path / "store" / "broken" / "entry.json").write_text("{not json")
+    (tmp_path / "store" / "empty").mkdir()
+    capsys.readouterr()
+    for cmd in (["list"], ["find", "good"], ["index"], ["report"]):
+        assert pb.main(cmd + ["--json"]) == 0
+        assert json.loads(capsys.readouterr().out)["skipped"] == 2
+
+
+def test_index_most_used_first(pb, tmp_path, capsys):
+    f = _script(tmp_path, "a.sh", "true\n")
+    pb.main(["add", "aaa", "--file", f, "--desc", "first"])
+    pb.main(["add", "zzz", "--file", f, "--desc", "used"])
+    pb.main(["add", "zzz", "--file", _script(tmp_path, "b.py", "pass\n"), "--case", "mac"])
+    pb.main(["run", "zzz"])
+    capsys.readouterr()
+    assert pb.main(["index"]) == 0
+    assert capsys.readouterr().out.splitlines() == ["zzz: used [default, mac]", "aaa: first [default]"]
+    assert pb.main(["index", "--max-lines", "1", "--json"]) == 0
+    r = json.loads(capsys.readouterr().out)
+    assert r["lines"] == ["zzz: used [default, mac]"] and r["total"] == 2
+
+
+def test_report_counts_saved_chars_and_outside_result(pb, tmp_path, monkeypatch, capsys):
+    f = _script(tmp_path, "a.sh", 'exit "${1:-0}"\n')
+    pb.main(["add", "r", "--file", f, "--desc", "d"])
+    for job, arg in (("j1", "0"), ("j1", "1"), ("j2", "0"), ("j3", "0")):
+        monkeypatch.setenv("APEX_AGENT_JOB", job)
+        pb.main(["run", "r", "--", arg])
+    import apex_router.job_record as jr
+    jr.LABELS.mkdir(parents=True, exist_ok=True)
+    jr.OUT.write_text("\n".join(json.dumps(x) for x in (
+        {"id": "j1", "git": "kept"}, {"id": "j2", "xval_first": "NO-GO"}, {"id": "j3"})) + "\n")
+    capsys.readouterr()
+    assert pb.main(["report", "--json"]) == 0
+    rep = json.loads(capsys.readouterr().out)
+    (row,) = rep["rows"]
+    n = len(open(f).read())
+    assert (row["runs"], row["exit0_share"], row["chars_saved"]) == (4, 0.75, 3 * n)
+    assert (row["jobs"], row["jobs_outside"], row["outside_success_share"]) == (3, 2, 0.5)
+    # an old row is out of the window
+    with open(pb.uses_path(), "a") as fh:
+        fh.write(json.dumps({"ts": 1.0, "name": "r", "case": "default", "version": "x", "exit": 0,
+                             "dur_s": 0, "chars": 9, "job": None}) + "\nnot json\n")
+    assert pb.main(["report", "--days", "1", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["uses"] == 4
+    assert pb.main(["report"]) == 0
+    assert "chars_saved=" in capsys.readouterr().out
+
+
+def test_cli_wiring(pb, capsys):
+    from apex_router import cli
+    assert cli.main(["playbook", "list", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"entries": [], "skipped": 0}
