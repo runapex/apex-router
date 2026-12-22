@@ -805,6 +805,9 @@ The count is the same as `briefSize` in `integrations/pi/lib/briefsize.ts`. Only
 2. Run `apex-router brief-value fit`.
 3. Read the `verdict` line and the two `brief adds` lines. Use the model as information only.
 
+The nightly step runs the fit after the job record build and writes `labels/brief_value.json`.
+The nightly report has one line below `### brief value model (shadow, report only)`: status, row counts, the Brier score against baseline B, the verdict and the two `brief adds` values.
+
 `not established` means that this test part did not show more predictive value from the brief size. It does not show that the brief size has no effect.
 First live fit (2026-12-22, 1,320 labelled jobs): verdict `better`; `brief adds` was `yes` for all agents and `not established` for workers only.
 

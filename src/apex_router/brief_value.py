@@ -33,6 +33,9 @@ one outcome class only). Only ``ok`` can give ``better`` or ``yes``.
 ``fit`` writes ``labels/brief_value.json`` (mode 0600; codes and numbers only). ``report`` reads it.
 The same input gives the same file, except ``fit_time``.
 
+The nightly step (``nightly._brief_value_section``) runs the fit after the job record build and puts
+``status_line`` in the report.
+
 Usage:  apex-router brief-value fit [--json]
         apex-router brief-value report [--json]
 """
@@ -412,6 +415,20 @@ def brief_line(name: str, a) -> str:
     return (f"brief adds ({name}): {word}. Unit with brief size: Brier {_fmt(a['unit_brief']['brier'])}; unit only "
             f"{_fmt(a['unit']['brier'])} (delta {_fmt(a.get('delta_brier'), '+.4f')}), bootstrap share lower "
             f"{_fmt(a.get('boot_better'), '.3f')} (need {BOOT_SHARE}), n_test {a.get('n_test')}")
+
+
+def status_line(m: dict) -> str:
+    """One line for the nightly report: status, sizes, the Brier score against baseline B, the verdict and the two
+    ``brief adds`` values. Codes and numbers only."""
+    word = lambda a: "yes" if isinstance(a, dict) and a.get("brief_adds") == "yes" else "not established"   # noqa: E731
+    head = (f"brief value (shadow, no decision uses it): status {jr._key(m.get('status'))}, n {_fmt(m.get('n'), '.0f')} "
+            f"(train {_fmt(m.get('n_train'), '.0f')}, test {_fmt(m.get('n_test'), '.0f')})")
+    t = m.get("test")
+    if m.get("status") != "ok" or not isinstance(t, dict) or not t:
+        return head + "; verdict not better"
+    verdict = "better" if m.get("verdict") == "better" else "not better"
+    return (f"{head}; Brier {_fmt(t['model']['brier'])} against baseline B {_fmt(t['baseline_b']['brier'])}: {verdict}; "
+            f"brief adds: all agents {word(m.get('ablation'))}, workers only {word(m.get('ablation_worker'))}")
 
 
 def format_report(m: dict) -> str:
