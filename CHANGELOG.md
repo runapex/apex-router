@@ -6,6 +6,7 @@ next tag will carry.
 
 ## 0.4.2 — unreleased
 
+- pi sub-agents: no late job-done notice. A job that ends while the session is in a run gets its notice at the end of the run (`agent_settled`), and no notice when `agent_wait` or `agent_result` gave the final result to the model. The notices of 2 or more jobs go out as one message. After a stop by the user the notice starts no turn. Measured in 14 days: 157 of 357 notices were late; each started one more turn (estimated USD 89.57). Code: `integrations/pi/lib/notice.ts`.
 - Turn arm: a job of the arm `turn-steer` now gets the turn check at turn 60 also after the cost soft cap sent its message (owner decision 2026-12-22). Before, such a job was in the arm but got no check.
 - Job record: the row of a replay job (job folder `pi-jobs-wt/replay-<name>`, or `pair-<n>-<a or b>` of the pilot) goes to `labels/job_record_replay.jsonl`, not to `labels/job_record.jsonl`. A replay job is a copy of a task and is no evidence for a lever. The 5 replay jobs of the pilot were in the turn arms of the record.
 - Tests: the keep-warm tests use a fake `sleep` for the pauses of the script (25 tests: 96 s before, 54 s now). No change of `scripts/az-token-keepwarm.sh`.
