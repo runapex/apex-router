@@ -780,6 +780,29 @@ The nightly step writes the ledger. `--no-ledger` and `--since` write no row.
 2. Run `apex-router rsi status --no-ledger`.
 3. Use a level as information only. Do not move a lever to L3 with no owner decision row.
 
+### Job record: brief value model (shadow)
+
+`apex-router brief-value fit|report [--json]` is step S3a of the RSI core. It is level L0: no decision uses it.
+The model predicts `success` (1) against `partial` or `fail` (0) from facts known at spawn. A row with no label is not used.
+
+| Part | Value |
+|---|---|
+| Features | `agent`, model tier (`opus`, `sonnet`, `haiku`, `fable`, `gpt`, `other`), `thinking`, bucket of `brief_steps`, bucket of `brief_chars`, `worktree`, `route_eligible`, bucket of `max_cost` |
+| Not a feature | each run fact (`turns`, `cost_usd`, `state`, `end`, `git`, `xval_*`) and each label field |
+| Model | logistic regression, L2 penalty 1.0, 25 Newton steps, plain Python |
+| Test | sort by `ts`; fit on the oldest 70 %; test on the newest 30 % |
+| Baseline A | success share of the train part |
+| Baseline B | success share of the train part for each agent |
+| Verdict | `better` when the Brier score is lower than baseline B in 95 % or more of 1000 paired bootstrap samples (fixed seed); else `not better` |
+| File | `labels/brief_value.json`, mode 0600, codes and numbers only |
+
+`job-record build` counts `brief_steps` and `brief_chars` from `task` in `meta.json` when `meta.json` has no value (jobs before 2026-12-17).
+The count is the same as `briefSize` in `integrations/pi/lib/briefsize.ts`. Only the numbers go to the record.
+
+1. Run `apex-router job-record build`.
+2. Run `apex-router brief-value fit`.
+3. Read the `verdict` line. Use the model as information only.
+
 ## 4. Test
 
 ```bash
