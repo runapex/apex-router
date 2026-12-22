@@ -780,6 +780,20 @@ The nightly step writes the ledger. `--no-ledger` and `--since` write no row.
 2. Run `apex-router rsi status --no-ledger`.
 3. Use a level as information only. Do not move a lever to L3 with no owner decision row.
 
+### Job-done notice: no late notice
+
+Measured on 2026-12-22 (14 days, all pi sessions): 157 of 357 job-done notices came after `agent_wait` gave the same result to the model.
+Each late notice started one more turn that read the full context (estimated USD 89.57 in 14 days).
+
+| Condition | Effect |
+|---|---|
+| The session is idle when the job ends | The notice goes out at once and starts a turn (as before). |
+| The session is in a run when the job ends | The notice waits for the end of the run (`agent_settled`). |
+| `agent_wait` or `agent_result` gave the final result to the model | No notice for that job. |
+| The user stopped the run | The held notices show, and start no turn. |
+
+Code: `integrations/pi/lib/notice.ts` (`NoticeGate`). Run `/reload` in an open session to get the change.
+
 ### Job record: replay jobs
 
 A replay job runs a finished brief again under another arm (design `docs/research/2026-12-21-rsi-core.md`, sections 12 and 14).

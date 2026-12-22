@@ -26,6 +26,7 @@ import { childCostCap, childSelfSteer, codeHash, costAdviceLine, effectiveMaxCos
 import { briefAdvice, briefSize, type BriefSize } from "./lib/briefsize.ts";
 import { InboxOverlay, InboxStore, makeCliRunner, overlayOptionsFor, REFRESH_MS, startPoller, TOGGLE_KEY, widgetLine, widgetText, type TuiFns } from "./lib/inbox.ts";
 import { DEFAULT_ROUTE_TABLE, legacyRoute, pickRouteArm, pickThinkArm, pickTurnArm, routeNote, thinkNote, turnNote, type RouteInput, type RouteResult, type RouteTable, type ThinkResult, type TurnResult } from "./lib/routearm.ts";
+import { NoticeGate } from "./lib/notice.ts";
 import { loadRouteTable } from "./lib/routetable.ts";
 import { predictBrief, type Prediction } from "./lib/routeclassifier.ts";
 import { briefText, rulesText, steEnabled } from "./lib/ste.ts";
@@ -136,14 +137,23 @@ export default function (pi: ExtensionAPI) {
 		}
 	};
 
-	const notify = (m: Meta) => {
-		if (waiting.has(m.id)) return; // a waited job gets its result from the wait
+	// In a run, the notice waits for the settle of the run; a result that agent_wait or agent_result gave to the model
+	// gets no notice (lib/notice.ts: 157 of 357 notices in 14 days were late and each started one more turn).
+	const gate = new NoticeGate<Meta>((m, trigger) => {
 		const r = jobs?.result(m.id);
 		pi.sendMessage(
 			{ customType: "apex-agent-done", content: `Sub-agent job ${line(m)}\n\n${(r?.text ?? "").slice(0, 4000)}\n\nFull result: agent_result ${m.id}`, display: true, details: { id: m.id, state: m.state } },
-			{ deliverAs: "followUp", triggerTurn: true },
+			{ deliverAs: "followUp", triggerTurn: trigger },
 		);
+	});
+	const notify = (m: Meta) => {
+		if (waiting.has(m.id)) return; // a waited job gets its result from the wait
+		gate.notify(m);
 	};
+	pi.on("agent_start", async () => gate.runStart());
+	pi.on("agent_settled", async event => {
+		gate.settled((event as { aborted?: boolean })?.aborted === true);
+	});
 
 	// The manager notifies only the jobs it owns (it started them, or adopted them after their owner ended).
 	const manager = () => (jobs ??= new JobManager({ cap: Number(process.env.APEX_AGENT_CAP ?? "4"), onDone: notify }));
@@ -318,6 +328,7 @@ export default function (pi: ExtensionAPI) {
 		}),
 		async execute(_id, p, signal) {
 			const ms = await holdWait(p.job_ids, () => manager().wait(p.job_ids, Math.min(p.timeout_s, MAX_WAIT_S) * 1000, p.mode === "any" ? "any" : "all", signal));
+			for (const m of ms) if (FINAL.has(m.state)) gate.markDelivered(m.id);
 			const body = ms.map(m => (FINAL.has(m.state) ? `${manager().result(m.id)!.text.slice(0, 20_000)}` : line(m))).join("\n\n---\n\n");
 			return text(body || "No such jobs.");
 		},
@@ -342,6 +353,7 @@ export default function (pi: ExtensionAPI) {
 		parameters: Type.Object({ job_id: Type.String() }),
 		async execute(_id, p) {
 			const r = manager().result(p.job_id);
+			if (r && FINAL.has(r.meta.state)) gate.markDelivered(r.meta.id);
 			return text(r ? `${r.text}\n\nresult file: ${r.path}` : `No job ${p.job_id}.`);
 		},
 	});
