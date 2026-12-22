@@ -23,8 +23,12 @@ BOOT_SHARE or more of BOOT_N paired bootstrap samples of the test rows. Else ``n
 Second verdict, ``brief_adds`` (why: on the first live fit the model was better than B, but most of the gain came
 from the unit, not from the brief). Two more models of the same kind, on the same split: ``unit`` (agent, tier,
 thinking) and ``unit_brief`` (the unit groups and steps, chars). ``brief_adds`` is ``yes`` only when ``unit_brief``
-has a lower Brier than ``unit`` with the same bootstrap rule. The part ``worker`` gives the same test for the rows
+has a lower Brier than ``unit`` with the same bootstrap rule. Else it is ``not_established``: the test part did not
+show more predictive value from the brief size. That is not a proof that the brief size has no effect. The part ``worker`` gives the same test for the rows
 of agent worker only (their own time split): the brief advice is for worker briefs.
+
+Status: ``ok``; ``too_few`` (below MIN_TRAIN train rows or MIN_TEST test rows); ``one_class`` (the train part has
+one outcome class only). Only ``ok`` can give ``better`` or ``yes``.
 
 ``fit`` writes ``labels/brief_value.json`` (mode 0600; codes and numbers only). ``report`` reads it.
 The same input gives the same file, except ``fit_time``.
@@ -85,9 +89,22 @@ def _tier(model) -> str:
     return hit[0] if len(hit) == 1 else "other"
 
 
+def _num(v) -> float | None:
+    """v as a finite float, else None. An int too large for a float (10**400) is not a number here: float() of it
+    raises OverflowError, and one such row stopped the whole fit (xval 6v36)."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    try:
+        f = float(v)
+    except (OverflowError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
 def _bucket(v, edges: tuple) -> str:
     """'le<edge>' for the first edge that v is not above, 'gt<last>' above all, 'none' for no valid number."""
-    if not jr._is_num(v) or v < 0:
+    v = _num(v)
+    if v is None or v < 0:
         return "none"
     for e in edges:
         if v <= e:
@@ -121,13 +138,22 @@ def _features(row: dict) -> list[str]:
 
 
 def usable(rows) -> list[dict]:
-    """Labelled rows with a valid ts, sorted by (ts, id). A bad row is skipped."""
-    out = []
+    """Labelled rows with a valid ts, sorted by (ts, id). A bad row is skipped: a row is used only when its ts is a
+    finite float and its indicators can be made. Each later step reads only rows that passed here."""
+    keyed = []
     for r in rows if isinstance(rows, list) else []:
-        if isinstance(r, dict) and r.get("outcome") in jr.OUTCOME_VALUES and jr._is_num(r.get("ts")):
-            out.append(r)
-    out.sort(key=lambda r: (float(r["ts"]), str(r.get("id"))))
-    return out
+        try:
+            if not isinstance(r, dict) or r.get("outcome") not in jr.OUTCOME_VALUES:
+                continue
+            ts = _num(r.get("ts"))
+            if ts is None:
+                continue
+            features(r)
+            keyed.append((ts, str(r.get("id")), r))
+        except Exception:  # noqa: BLE001 — a value of a type that no rule expects: the row is not used
+            continue
+    keyed.sort(key=lambda k: (k[0], k[1]))
+    return [k[2] for k in keyed]
 
 
 def _sigmoid(z: float) -> float:
@@ -259,46 +285,52 @@ def _fit_part(train: list[dict], test: list[dict], y_tr: list[int], groups: tupl
     return names, w, [_sigmoid(w[0] + sum(w[j] for j in enc(r))) for r in test]
 
 
-def brief_adds(lab: list[dict]) -> dict:
-    """Does the brief size add information to the unit? ``lab``: usable rows in time order. Two models on the same
-    time split: unit, and unit with the brief groups. ``brief_adds`` is "yes" only with the bootstrap rule."""
-    n = len(lab)
-    n_train = int(n * TRAIN_SHARE)
-    res: dict = {"n": n, "n_train": n_train, "n_test": n - n_train}
-    if n_train < MIN_TRAIN or n - n_train < MIN_TEST:
-        res.update(status="too_few", brief_adds="no", unit={}, unit_brief={}, delta_brier=None, boot_better=None)
-        return res
+def _split(lab: list[dict]):
+    """(status, train, test, y_train, y_test). ``too_few``: below MIN_TRAIN or MIN_TEST rows. ``one_class``: the train
+    part has only success or only not-success; a logistic model of it has no meaning (a larger model then gets a lower
+    Brier score only because it moves faster to the one class)."""
+    n_train = int(len(lab) * TRAIN_SHARE)
     train, test = lab[:n_train], lab[n_train:]
     y_tr = [1 if r["outcome"] == "success" else 0 for r in train]
     y_te = [1 if r["outcome"] == "success" else 0 for r in test]
+    if len(train) < MIN_TRAIN or len(test) < MIN_TEST:
+        return "too_few", train, test, y_tr, y_te
+    return ("ok" if 0 < sum(y_tr) < len(y_tr) else "one_class"), train, test, y_tr, y_te
+
+
+def brief_adds(lab: list[dict]) -> dict:
+    """Does the brief size add information to the unit? ``lab``: usable rows in time order. Two models on the same
+    time split: unit, and unit with the brief groups. ``brief_adds`` is "yes" only with the bootstrap rule, else
+    "not_established"."""
+    status, train, test, y_tr, y_te = _split(lab)
+    res: dict = {"n": len(lab), "n_train": len(train), "n_test": len(test)}
+    if status != "ok":
+        res.update(status=status, brief_adds="not_established", unit={}, unit_brief={}, delta_brier=None, boot_better=None)
+        return res
     p_u = _fit_part(train, test, y_tr, UNIT_GROUPS)[2]
     p_ub = _fit_part(train, test, y_tr, UNIT_GROUPS + BRIEF_GROUPS)[2]
     bu = sum((p - y) ** 2 for p, y in zip(p_u, y_te)) / len(y_te)
     bub = sum((p - y) ** 2 for p, y in zip(p_ub, y_te)) / len(y_te)
     boot = _boot_share(p_ub, p_u, y_te)
     res.update(status="ok", unit=_scores(p_u, y_te), unit_brief=_scores(p_ub, y_te), delta_brier=round(bub - bu, ROUND),
-               boot_better=round(boot, 4), brief_adds="yes" if bub < bu and boot >= BOOT_SHARE else "no")
+               boot_better=round(boot, 4), brief_adds="yes" if bub < bu and boot >= BOOT_SHARE else "not_established")
     return res
 
 
 def fit(rows) -> dict:
     """The time split test and the model. Pure: no file, no clock."""
     lab = usable(rows)
-    n = len(lab)
-    n_train = int(n * TRAIN_SHARE)
-    res: dict = {"schema": SCHEMA, "n_rows": len(rows) if isinstance(rows, list) else 0, "n": n, "n_train": n_train,
-                 "n_test": n - n_train, "train_share": TRAIN_SHARE, "l2": L2, "newton_steps": NEWTON_STEPS, "seed": SEED,
+    status, train, test, y_tr, y_te = _split(lab)
+    res: dict = {"schema": SCHEMA, "n_rows": len(rows) if isinstance(rows, list) else 0, "n": len(lab),
+                 "n_train": len(train), "n_test": len(test), "train_share": TRAIN_SHARE, "l2": L2, "newton_steps": NEWTON_STEPS, "seed": SEED,
                  "boot_n": BOOT_N, "boot_share_min": BOOT_SHARE, "feature_groups": list(FEATURE_GROUPS),
                  "unit_groups": list(UNIT_GROUPS), "brief_groups": list(BRIEF_GROUPS),
                  "ablation": brief_adds(lab),
                  "ablation_worker": brief_adds([r for r in lab if jr._key(r.get("agent")) == "worker"])}
-    if n_train < MIN_TRAIN or n - n_train < MIN_TEST:
-        res.update(status="too_few", verdict="not better", features=[], weights={}, intercept=None,
+    if status != "ok":
+        res.update(status=status, verdict="not better", features=[], weights={}, intercept=None,
                    train_ts_max=None, test={}, bins=[], delta_brier=None, delta_brier_pct=None, boot_better=None)
         return res
-    train, test = lab[:n_train], lab[n_train:]
-    y_tr = [1 if r["outcome"] == "success" else 0 for r in train]
-    y_te = [1 if r["outcome"] == "success" else 0 for r in test]
     names, w, p_m = _fit_part(train, test, y_tr, None)
     a = sum(y_tr) / len(y_tr)
     by_agent: dict[str, list[int]] = {}
@@ -350,34 +382,44 @@ def read_model(path: Path | None = None) -> dict | None:
         return None
 
 
+def _fmt(v, spec: str = ".4f") -> str:
+    """A number in the format ``spec``; "-" for a value that is not a finite number (a baseline with Brier 0 gives
+    no percentage). A model file with a missing part still raises in the report; ``main`` gives code 1 for it."""
+    v = _num(v)
+    return "-" if v is None else format(v, spec)
+
+
 def verdict_line(m: dict) -> str:
     """One line: the model against baseline B on the test part."""
-    t = m.get("test") or {}
-    if m.get("status") != "ok" or not t:
+    t = m.get("test")
+    if m.get("status") != "ok" or not isinstance(t, dict) or not t:
         return f"verdict: not better (status {m.get('status')}: n_train {m.get('n_train')}, n_test {m.get('n_test')})"
-    mb, bb = t["model"]["brier"], t["baseline_b"]["brier"]
-    return (f"verdict: {m.get('verdict')} than baseline B on the test part: Brier {mb:.4f} against {bb:.4f} "
-            f"(delta {m.get('delta_brier'):+.4f}, {m.get('delta_brier_pct'):+.2f} %), log loss {t['model']['log_loss']:.4f} "
-            f"against {t['baseline_b']['log_loss']:.4f}, bootstrap share model lower {m.get('boot_better'):.3f} "
-            f"(need {m.get('boot_share_min')})")
+    verdict = "better" if m.get("verdict") == "better" else "not better"
+    return (f"verdict: {verdict} than baseline B on the test part: Brier {_fmt(t['model']['brier'])} against "
+            f"{_fmt(t['baseline_b']['brier'])} (delta {_fmt(m.get('delta_brier'), '+.4f')}, "
+            f"{_fmt(m.get('delta_brier_pct'), '+.2f')} %), log loss {_fmt(t['model']['log_loss'])} "
+            f"against {_fmt(t['baseline_b']['log_loss'])}, bootstrap share model lower "
+            f"{_fmt(m.get('boot_better'), '.3f')} (need {BOOT_SHARE})")
 
 
 def brief_line(name: str, a) -> str:
     """One line: unit with the brief groups against the unit only, for one part of the rows."""
     if not isinstance(a, dict) or a.get("status") != "ok":
         a = a if isinstance(a, dict) else {}
-        return f"brief adds ({name}): no (status {a.get('status')}: n_train {a.get('n_train')}, n_test {a.get('n_test')})"
-    return (f"brief adds ({name}): {a.get('brief_adds')}. Unit with brief size: Brier {a['unit_brief']['brier']:.4f}; unit only "
-            f"{a['unit']['brier']:.4f} (delta {a.get('delta_brier'):+.4f}), bootstrap share lower {a.get('boot_better'):.3f} "
-            f"(need {BOOT_SHARE}), n_test {a.get('n_test')}")
+        return (f"brief adds ({name}): not established (status {a.get('status')}: n_train {a.get('n_train')}, "
+                f"n_test {a.get('n_test')})")
+    word = "yes" if a.get("brief_adds") == "yes" else "not established"
+    return (f"brief adds ({name}): {word}. Unit with brief size: Brier {_fmt(a['unit_brief']['brier'])}; unit only "
+            f"{_fmt(a['unit']['brier'])} (delta {_fmt(a.get('delta_brier'), '+.4f')}), bootstrap share lower "
+            f"{_fmt(a.get('boot_better'), '.3f')} (need {BOOT_SHARE}), n_test {a.get('n_test')}")
 
 
 def format_report(m: dict) -> str:
-    f = lambda v, s="%.4f": "-" if v is None else s % v   # noqa: E731
+    f = _fmt
     lines = [f"brief value model (shadow, L0): n {m.get('n')} labelled, train {m.get('n_train')}, test {m.get('n_test')}, "
              f"train ts max {m.get('train_ts_max')}, status {m.get('status')}"]
-    t = m.get("test") or {}
-    if t:
+    t = m.get("test")
+    if isinstance(t, dict) and t:
         lines.append(f"{'test part':<12}{'brier':>9}{'logloss':>9}")
         for k, name in (("model", "model"), ("baseline_a", "baseline A"), ("baseline_b", "baseline B")):
             lines.append(f"{name:<12}{f(t[k]['brier']):>9}{f(t[k]['log_loss']):>9}")
@@ -388,8 +430,8 @@ def format_report(m: dict) -> str:
     lines.append(verdict_line(m))
     lines.append(brief_line("all agents", m.get("ablation")))
     lines.append(brief_line("workers only", m.get("ablation_worker")))
-    lines.append("Unit = agent, model tier, thinking. A verdict 'better' with 'brief adds: no' means: the gain comes "
-                 "from the unit and the spawn options, not from the brief size.")
+    lines.append("Unit = agent, model tier, thinking. 'not established' means: this test part did not show more "
+                 "predictive value from the brief size. It does not show that the brief size has no effect.")
     lines.append("Shadow mode: no decision uses this model. Bins: equal count by predicted value.")
     return "\n".join(lines)
 

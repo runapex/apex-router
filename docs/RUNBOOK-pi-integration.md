@@ -794,7 +794,8 @@ The model predicts `success` (1) against `partial` or `fail` (0) from facts know
 | Baseline A | success share of the train part |
 | Baseline B | success share of the train part for each agent |
 | Verdict | `better` when the Brier score is lower than baseline B in 95 % or more of 1000 paired bootstrap samples (fixed seed); else `not better` |
-| Second verdict `brief adds` | `yes` when a model with the unit (agent, tier, thinking) and the brief size has a lower Brier score than a model with the unit only, with the same bootstrap rule. The report gives it for all agents and for workers only. |
+| Second verdict `brief adds` | `yes` when a model with the unit (agent, tier, thinking) and the brief size has a lower Brier score than a model with the unit only, with the same bootstrap rule. Else `not established`. The report gives it for all agents and for workers only. |
+| Status | `ok`; `too_few` (below 20 train rows or 10 test rows); `one_class` (the train part has only success or only not-success). Only `ok` can give `better` or `yes`. |
 | File | `labels/brief_value.json`, mode 0600, codes and numbers only |
 
 `job-record build` counts `brief_steps` and `brief_chars` from `task` in `meta.json` when `meta.json` has no value (jobs before 2026-12-17).
@@ -804,8 +805,8 @@ The count is the same as `briefSize` in `integrations/pi/lib/briefsize.ts`. Only
 2. Run `apex-router brief-value fit`.
 3. Read the `verdict` line and the two `brief adds` lines. Use the model as information only.
 
-A verdict `better` with `brief adds: no` means that the gain comes from the unit and the spawn options, not from the brief size.
-First live fit (2026-12-22, 1,320 labelled jobs): verdict `better`; `brief adds` was `yes` for all agents and `no` for workers only.
+`not established` means that this test part did not show more predictive value from the brief size. It does not show that the brief size has no effect.
+First live fit (2026-12-22, 1,320 labelled jobs): verdict `better`; `brief adds` was `yes` for all agents and `not established` for workers only.
 
 ## 4. Test
 

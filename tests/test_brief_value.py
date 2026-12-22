@@ -65,21 +65,22 @@ def test_brief_adds_yes_for_a_brief_signal_and_no_for_a_unit_signal(bv):
     w = res["ablation_worker"]                                              # the worker rows only, their own split
     assert w["status"] == "ok" and w["n"] == sum(r["agent"] == "worker" for r in _rows(600, _signal))
     assert w["brief_adds"] == "yes"
-    # the signal is in the unit (the model tier) only: the full model is better than B, the brief adds nothing
+    # the signal is in the unit (the model tier) only: the full model is better than B; more value from the brief
+    # size is not established
     unit = bv.fit(_rows(600, lambda r: 0.85 if "opus" in r["model"] else 0.2, seed=3))
     assert unit["verdict"] == "better"
-    assert unit["ablation"]["brief_adds"] == "no" and unit["ablation_worker"]["brief_adds"] == "no"
+    assert unit["ablation"]["brief_adds"] == unit["ablation_worker"]["brief_adds"] == "not_established"
     text = bv.format_report(unit)
-    assert "brief adds (all agents): no." in text and "brief adds (workers only): no." in text
-    assert "the gain comes from the unit" in text
+    assert "brief adds (all agents): not established." in text and "brief adds (workers only): not established." in text
+    assert "It does not show that the brief size has no effect." in text
     assert "brief adds (all agents): yes." in bv.format_report(res)
 
 
 def test_brief_adds_with_too_few_rows_and_groups_filter(bv):
     few = bv.brief_adds(bv.usable(_rows(12, _signal)))
-    assert few["status"] == "too_few" and few["brief_adds"] == "no"
-    assert "brief adds (workers only): no (status too_few" in bv.brief_line("workers only", few)
-    assert "brief adds (x): no (status None" in bv.brief_line("x", None)      # an old model file has no ablation
+    assert few["status"] == "too_few" and few["brief_adds"] == "not_established"
+    assert "brief adds (workers only): not established (status too_few" in bv.brief_line("workers only", few)
+    assert "brief adds (x): not established (status None" in bv.brief_line("x", None)   # an old model file has no ablation
     r = _rows(1, _signal)[0]
     assert [f.split("=")[0] for f in bv.features(r, bv.UNIT_GROUPS)] == ["agent", "tier", "thinking"]
     assert [f.split("=")[0] for f in bv.features(r, bv.UNIT_GROUPS + bv.BRIEF_GROUPS)] == ["agent", "tier", "thinking", "steps", "chars"]
@@ -92,7 +93,7 @@ def test_noise_gives_not_better(bv):
     assert res["status"] == "ok"
     assert res["verdict"] == "not better"
     assert "verdict: not better than baseline B" in bv.verdict_line(res)
-    assert res["ablation"]["brief_adds"] == "no"
+    assert res["ablation"]["brief_adds"] == "not_established"
 
 
 def test_baselines(bv):
@@ -176,3 +177,45 @@ def test_cli_wiring(bv, monkeypatch, capsys):
     monkeypatch.setattr(bv, "main", lambda argv: seen.append(argv) or 0)
     assert cli.main(["brief-value", "report", "--json"]) == 0
     assert seen == [["report", "--json"]]
+
+
+def test_a_row_with_a_number_too_large_for_a_float_is_skipped(bv):
+    """xval 6v36 P1: ``ts`` 10**400 passed the number check, float() raised OverflowError and the fit stopped."""
+    assert bv.fit([{"outcome": "success", "ts": 10 ** 400}])["status"] == "too_few"
+    good = _rows(600, _signal)
+    bad = [{"id": "big-ts", "outcome": "success", "ts": 10 ** 400},
+           {"id": "big-size", "outcome": "fail", "ts": 1.7e12, "brief_steps": 10 ** 400, "brief_chars": 10 ** 400, "max_cost": 10 ** 400},
+           {"id": "odd", "outcome": "success", "ts": 1.7e12 + 5, "agent": {"a": 1}, "model": ["m"], "thinking": 3.5}]
+    res = bv.fit(bad[:1] + good + bad[1:])
+    assert res["status"] == "ok" and res["n"] == 602          # the ts row is not used; the two other rows are
+    assert bv._num(10 ** 400) is None and bv._num(True) is None and bv._num("3") is None and bv._num(float("nan")) is None
+    assert bv._num(7) == 7.0 and bv._bucket(10 ** 400, bv.STEP_EDGES) == "none"
+    assert bv.fit(good)["test"] == bv.fit(good + bad[:1])["test"]
+
+
+def test_report_of_a_test_part_where_the_baseline_has_brier_zero(bv):
+    """xval 6v36 P2: baseline B with Brier 0 gives no percentage, and the report text raised TypeError.
+    Scouts (mixed) are the oldest rows; the workers are all success in the train part and in the test part."""
+    rows = [{"id": f"s{i:02d}", "ts": 1.7e12 + i, "agent": "scout", "model": "it-entra-claude-haiku-5-5", "thinking": "low",
+             "brief_steps": 3, "brief_chars": 900, "outcome": "success" if i % 2 else "fail"} for i in range(20)]
+    rows += [{"id": f"w{i:02d}", "ts": 1.7e12 + 100 + i, "agent": "worker", "model": "it-entra-claude-opus-5-5", "thinking": "high",
+              "brief_steps": 3, "brief_chars": 900, "outcome": "success"} for i in range(40)]
+    res = bv.fit(rows)
+    assert res["status"] == "ok" and res["test"]["baseline_b"]["brier"] == 0 and res["delta_brier_pct"] is None
+    assert res["verdict"] == "not better"
+    text = bv.format_report(res)
+    assert "verdict: not better than baseline B" in text and ", - %)" in text
+
+
+def test_a_train_part_with_one_class_gives_no_model(bv):
+    """40 rows, all success: a larger model gets a lower Brier score only because it moves faster to the one class.
+    That must not give a verdict."""
+    rows = [{"id": f"w{i:02d}", "ts": 1.7e12 + i, "agent": "worker", "model": "it-entra-claude-opus-5-5", "thinking": "high",
+             "brief_steps": i % 9, "brief_chars": 900 * (1 + i % 5), "outcome": "success"} for i in range(40)]
+    res = bv.fit(rows)
+    assert res["status"] == "one_class" and res["verdict"] == "not better" and res["weights"] == {}
+    assert res["ablation"]["status"] == res["ablation_worker"]["status"] == "one_class"
+    assert res["ablation"]["brief_adds"] == "not_established"
+    text = bv.format_report(res)
+    assert "verdict: not better (status one_class" in text and "not established (status one_class" in text
+    assert bv.fit([dict(r, outcome="fail") for r in rows])["status"] == "one_class"
