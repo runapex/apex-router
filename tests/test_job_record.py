@@ -509,3 +509,45 @@ def test_build_writes_only_the_record(jr):
     after = seen()
     assert [f for f in after if f not in before] == [str(jr.OUT.relative_to(home))]
     assert all(after[f] == before[f] for f in before)
+
+
+# --- brief size: Python port of integrations/pi/lib/briefsize.ts (the same counts as briefsize.test.ts) ---
+
+def _steps(n):
+    return "\n".join(f"{k + 1}. Do step {k + 1}." for k in range(n))
+
+
+def test_brief_size_counts_the_same_as_briefsize_ts(jr):
+    assert jr.brief_size("") == {"steps": 0, "chars": 0}
+    assert jr.brief_size("1. a\n2) b\n  3. c\n\t10) d\n11.\n")["steps"] == 5
+    assert jr.brief_size("TASK: x\r\n1. a\r\n2. b")["steps"] == 2
+    assert jr.brief_size("a 1. b\n3.14 is pi\n2026-12-17 date\n12 items\nstep 1) here\n1.5 GB\n-1. x")["steps"] == 0
+    assert jr.brief_size(_steps(12))["steps"] == 12
+    assert jr.brief_size("x" * 5001)["chars"] == 5001
+    # JS length: UTF-16 code units; \d in JS is ASCII only
+    assert jr.brief_size("\U0001F600")["chars"] == 2
+    assert jr.brief_size("\u0663. arabic digit")["steps"] == 0
+
+
+@pytest.mark.parametrize("v", [None, 42, {}, ["1. a"], True, b"1. a"])
+def test_brief_size_bad_input_gives_zero_counts(jr, v):
+    assert jr.brief_size(v) == {"steps": 0, "chars": 0}
+
+
+def test_build_fills_brief_size_from_task_only_when_meta_has_no_value(jr):
+    task = "TASK: fix it\n1. read\n2. edit\n3. test " + SECRET
+    _job(jr, "old", task=task)                                     # before 2026-12-17: no brief size in meta.json
+    _job(jr, "new", task=task, brief_steps=7, brief_chars=2100)    # the meta value wins
+    _job(jr, "half", task=task, brief_steps=9)                     # only the missing field is filled
+    _job(jr, "notask", task=None)                                  # no task: no field (unknown is not zero)
+    _job(jr, "bad", task=task, brief_steps="PRIVATE TEXT")         # a bad meta value is not replaced
+    jr.build()
+    raw = jr.OUT.read_text()
+    assert "SECRET" not in raw and "fix it" not in raw
+    rows = _rows(jr)
+    n = len(task)
+    assert (rows["old"]["brief_steps"], rows["old"]["brief_chars"]) == (3, n)
+    assert (rows["new"]["brief_steps"], rows["new"]["brief_chars"]) == (7, 2100)
+    assert (rows["half"]["brief_steps"], rows["half"]["brief_chars"]) == (9, n)
+    assert "brief_steps" not in rows["notask"] and "brief_chars" not in rows["notask"]
+    assert "brief_steps" not in rows["bad"] and rows["bad"]["brief_chars"] == n

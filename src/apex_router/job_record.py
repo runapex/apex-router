@@ -93,6 +93,24 @@ META_FIELDS = ("route_arm", "route_eligible", "think_arm", "turn_arm", "turn_ste
                "pred_source")
 
 
+# Port of briefSize (integrations/pi/lib/briefsize.ts). A numbered step is a line that starts with a number and
+# "." or ")" (leading spaces and tabs are allowed), followed by a space, a tab or the line end. [0-9] and \Z: the JS
+# \d is ASCII only, and the JS $ (no m flag) is the end of the line here.
+BRIEF_STEP_RE = re.compile(r"[ \t]*[0-9]+[.)](?:[ \t]|\Z)")
+_LINE_RE = re.compile(r"\r?\n")
+
+
+def brief_size(task) -> dict:
+    """{"steps": n, "chars": n} of a task, the same counts as briefSize. chars is the JS string length (UTF-16 code
+    units). A bad input gives zero counts. Never raises."""
+    try:
+        t = task if isinstance(task, str) else ""
+        steps = sum(1 for line in _LINE_RE.split(t) if BRIEF_STEP_RE.match(line))
+        return {"steps": steps, "chars": len(t.encode("utf-16-le", "surrogatepass")) // 2}
+    except Exception:  # noqa: BLE001
+        return {"steps": 0, "chars": 0}
+
+
 def _read_jsonl(path: Path) -> list[dict]:
     rows: list[dict] = []
     try:
@@ -336,6 +354,12 @@ def record(meta: dict, run: dict | None, label: dict | None, git: dict | None,
         v = _token(meta.get(k), ID_RE if k == "parent_model" else TOKEN_RE)
         if v is not None:
             row[k] = v
+    # A job before 2026-12-17 has no brief size in meta.json: count it from the task. Numbers only go to the row.
+    if isinstance(meta.get("task"), str) and (meta.get("brief_steps") is None or meta.get("brief_chars") is None):
+        size = brief_size(meta["task"])
+        for k in ("steps", "chars"):
+            if meta.get(f"brief_{k}") is None:
+                row[f"brief_{k}"] = size[k]
     if label:
         row["outcome"] = label.get("outcome") if label.get("outcome") in OUTCOME_VALUES else None
         for k in ("evidence", "task_type", "difficulty", "xclass", "has_test_oracle"):

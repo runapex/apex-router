@@ -154,6 +154,10 @@ def main(argv=None) -> int:
         # RSI core: level, next requirement and evidence for each lever (report only; ledger of level changes).
         from .rsi_core import main as _rsi
         return _rsi(raw[1:])
+    if raw[:1] == ["brief-value"]:
+        # RSI core S3a: value model for briefs in shadow mode (time split test against two baselines). Report only.
+        from .brief_value import main as _brief_value
+        return _brief_value(raw[1:])
     if raw[:1] == ["preflight"]:
         # Pre-analysis before a build: earlier fault types, jobs and review rounds for the files. Read only.
         from .preflight import main as _preflight
@@ -375,6 +379,8 @@ def main(argv=None) -> int:
                    add_help=False)
     sub.add_parser("rsi", help="RSI core: level, next requirement and evidence for each lever, report only; "
                                "`rsi status [--since DAYS] [--json] [--no-ledger]`", add_help=False)
+    sub.add_parser("brief-value", help="value model for briefs (shadow): success from spawn facts, time split test "
+                                       "against two baselines; `brief-value fit|report [--json]`", add_help=False)
     sub.add_parser("review-gate", help="advisory review gate (ACCEPT/HOLD) + review-loop records, no text; "
                                        "`review-gate record|tests|regress|post-go|check|report`", add_help=False)
     sub.add_parser("telemetry-reservoir", help="stratified sample of proxy telemetry kept before "
