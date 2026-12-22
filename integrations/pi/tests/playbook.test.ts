@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -45,4 +45,16 @@ test("playbookSection: empty store or APEX_PLAYBOOK=0 gives no section; else the
 	assert.ok(s.includes("apex-router playbook run <name>") && s.endsWith("- merge-branch: Merge a branch [default]"), s);
 	assert.equal(s, playbookSection({ APEX_PLAYBOOK_DIR: root })); // stable text
 	assert.ok(s.length < 1200);
+});
+
+test("playbookLines: a symlinked entry.json or entry folder is skipped (it can point out of the store)", () => {
+	const root = store({ ok: entry("ok", "Good"), real: entry("real", "Real") });
+	const out = mkdtempSync(join(tmpdir(), "pb-out-"));
+	writeFileSync(join(out, "entry.json"), JSON.stringify(entry("linked", "From out of the store")));
+	mkdirSync(join(root, "linked"));
+	symlinkSync(join(out, "entry.json"), join(root, "linked", "entry.json"));
+	mkdirSync(join(out, "folder"));
+	writeFileSync(join(out, "folder", "entry.json"), JSON.stringify(entry("folder", "Folder link")));
+	symlinkSync(join(out, "folder"), join(root, "folder"));
+	assert.deepEqual(playbookLines(root), ["ok: Good [default]", "real: Real [default]"]);
 });

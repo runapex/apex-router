@@ -8,7 +8,7 @@
  * Text rules: one line for each entry, name order (the text changes only when an entry changes), a line limit, and no
  * control character or angle bracket from a description (an agent can write a description).
  */
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -36,7 +36,8 @@ export function playbookLines(root: string, maxLines = PLAYBOOK_MAX_LINES): stri
 		if (out.length >= maxLines) break;
 		try {
 			const p = join(root, name, "entry.json");
-			if (!existsSync(p)) continue;
+			// a symlink (the entry folder or entry.json) can point out of the store: skip it (xval 6vve P1)
+			if (!lstatSync(join(root, name)).isDirectory() || !lstatSync(p).isFile()) continue;
 			const e = JSON.parse(readFileSync(p, "utf8"));
 			if (!e || e.name !== name || typeof e.desc !== "string" || !e.cases || typeof e.cases !== "object" || Array.isArray(e.cases)) continue;
 			const cases = Object.keys(e.cases).filter(c => NAME_RE.test(c)).sort();

@@ -96,6 +96,15 @@ def _case_file(d: Path, file: str) -> Path:
     return _inside(d, d / file)
 
 
+def _meta_file(d: Path, fname: str) -> Path:
+    """`entry.json` or `notes.md` of the entry folder `d`. A symlink, or a path that leaves the folder, is refused
+    (xval 6vve P1: a symlinked notes.md gave the text of a file out of the store to `show`, and `note` copied it)."""
+    p = d / fname
+    if p.is_symlink():
+        raise PlaybookError(f"{fname} is a symlink")
+    return _inside(d, p)
+
+
 def version_of(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()[:12]
 
@@ -138,7 +147,7 @@ def _valid_entry(e, name: str) -> bool:
 
 def load(name: str) -> dict:
     d = entry_dir(name)
-    p = d / "entry.json"
+    p = _meta_file(d, "entry.json")
     if not p.is_file():
         raise PlaybookError(f"no entry {name}")
     try:
@@ -166,11 +175,16 @@ def scan() -> tuple[list[dict], int]:
     return out, skipped
 
 
-def notes(name: str) -> list[str]:
-    p = entry_dir(name) / "notes.md"
+def notes(name: str, strict: bool = True) -> list[str]:
+    """The note lines of an entry. A symlinked notes.md is refused; with strict=False it gives no line (`find` must
+    not stop on one bad entry)."""
     try:
-        return [ln for ln in p.read_text().splitlines() if ln.strip()]
+        return [ln for ln in _meta_file(entry_dir(name), "notes.md").read_text().splitlines() if ln.strip()]
     except OSError:
+        return []
+    except PlaybookError:
+        if strict:
+            raise
         return []
 
 
@@ -216,7 +230,7 @@ def cmd_find(query: list[str]) -> dict:
             hay |= _words(w)
         for c, v in e["cases"].items():
             hay |= _words(c.replace("-", " ")) | _words(v.get("desc") or "")
-        for ln in notes(e["name"]):
+        for ln in notes(e["name"], strict=False):
             hay |= _words(ln)
         matched = [w for w in q if w in hay]
         if matched:
@@ -263,7 +277,7 @@ def cmd_add(name: str, file: str, desc: str | None = None, case: str | None = No
         e = load(name)
         created = False
     except PlaybookError:
-        if (d / "entry.json").exists():
+        if _meta_file(d, "entry.json").exists():
             raise
         if not desc:
             raise PlaybookError("a new entry needs --desc")
@@ -306,7 +320,7 @@ def cmd_note(name: str, text: str) -> dict:
     if not line:
         raise PlaybookError("empty note")
     d = entry_dir(name)
-    p = d / "notes.md"
+    p = _meta_file(d, "notes.md")
     try:
         old = p.read_text()
     except OSError:

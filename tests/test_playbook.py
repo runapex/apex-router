@@ -242,3 +242,32 @@ def test_mine_one_session_is_no_candidate_and_a_missing_folder_is_empty(pb, tmp_
     _session(root, "p2", "s2.jsonl", ["cat > f.txt <<'E'\n# a\n# b\n# c\nE"] * 3)          # comment lines only: no candidate
     assert pb.main(["mine", "--json", "--min", "2"]) == 0
     assert json.loads(capsys.readouterr().out)["candidates"] == []                     # 6 calls, but 1 session
+
+
+def test_symlinked_notes_or_entry_json_is_refused(pb, tmp_path, capsys):
+    """xval 6vve P1: `notes.md -> a file out of the store` gave its text to `show`, and `note` copied it into the
+    store. A symlinked entry.json was read too."""
+    f = _script(tmp_path, "a.sh", "true\n")
+    pb.main(["add", "tool", "--file", f, "--desc", "d"])
+    pb.main(["add", "other", "--file", f, "--desc", "d"])
+    private = tmp_path / "private.txt"
+    private.write_text("PRIVATE-LINE\n")
+    d = tmp_path / "store" / "tool"
+    (d / "notes.md").unlink(missing_ok=True)
+    (d / "notes.md").symlink_to(private)
+    capsys.readouterr()
+    assert pb.main(["show", "tool"]) == 2
+    assert pb.main(["find", "private"]) == 0
+    assert pb.main(["note", "tool", "new"]) == 2
+    out = capsys.readouterr()
+    assert "PRIVATE-LINE" not in out.out + out.err and private.read_text() == "PRIVATE-LINE\n"
+    assert (d / "notes.md").is_symlink()                                   # not replaced, not copied
+    # entry.json as a symlink to a valid entry out of the store: the entry is skipped
+    ext = tmp_path / "ext.json"
+    ext.write_text((tmp_path / "store" / "other" / "entry.json").read_text().replace('"other"', '"other2"'))
+    (tmp_path / "store" / "other2").mkdir()
+    (tmp_path / "store" / "other2" / "entry.json").symlink_to(ext)
+    assert pb.main(["list", "--json"]) == 0
+    r = json.loads(capsys.readouterr().out)
+    assert "other2" not in [e["name"] for e in r["entries"]] and r["skipped"] >= 1
+    assert pb.main(["add", "other2", "--file", f, "--desc", "d"]) == 2
