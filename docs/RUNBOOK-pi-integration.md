@@ -303,6 +303,7 @@ Those units read `ornith.env` at startup — no plist edits required.
 | `apex-ste.ts` | Adds the ASD-STE100 rules to the system prompt (see `docs/STE.md`). `/ste` shows them. | `APEX_STE=0` |
 | `apex-hangguard.ts` | Changes bash calls that can hang (see below). Log: `~/.apex-router/pi-hangguard/YYYY-MM-DD-<pid>.jsonl` (no command text, 14 days). | `APEX_HANGGUARD=0`, or `# apex-hangguard: off` in one command |
 | `apex-agents.ts` | Tools `agent_spawn`, `agent_status`, `agent_wait`, `agent_cancel`, `agent_result`, and `/agents`. | remove the package |
+| `apex-playbook.ts` | Adds the index of the playbook store to the system prompt (section `playbooks`; see "Playbook store"). `/playbooks` shows it. | `APEX_PLAYBOOK=0` |
 | `apex-filter.ts` | Opt-in, not in `install.sh`. Rewrites a final report that needs your decision, so the decision comes first (see "Message filter" below). `/filter`. | off by default; `APEX_MSG_FILTER=0` |
 
 Hang guard rules:
@@ -978,7 +979,8 @@ This lowers cost: agents do not write the same helper again. The store is local.
 | `apex-router playbook add NAME --file F [--desc D] [--case C] [--words a,b]` | add or update a case |
 | `apex-router playbook note NAME TEXT` | add one dated line to `notes.md` |
 | `apex-router playbook run NAME [--case C] [-- ARGS]` | run the case; append one use row |
-| `apex-router playbook index [--max-lines N]` | one line for each entry (`name: desc [cases]`), most used first |
+| `apex-router playbook index [--max-lines N]` | one line for each entry (`name: desc [cases]`): the most used entries, in name order |
+| `apex-router playbook mine [--days N] [--min N] [--top N] [--show K]` | candidates for a new entry: inline scripts and helper functions that the pi sessions wrote again |
 | `apex-router playbook report [--days N]` | runs, exit 0 share, characters saved, outside result for each version |
 
 Each command takes `--json`. With `run`, the `--json` row goes to stderr.
@@ -1011,3 +1013,31 @@ WARNING: A use row has no argument text, no script text and no path. Do not add 
 The report column `chars_saved` is the script size times the runs after the first run.
 The outside result comes from `rsi_core._outside_success` on the `labels/job_record.jsonl` row of the job.
 `out` is the count of jobs with an outside result. `out_ok` is their success share.
+
+### Playbook store: the index in the system prompt
+
+The extension `apex-playbook.ts` reads the `entry.json` files one time at the start of a session.
+It adds the section `playbooks` to the system prompt: 5 rule lines and one line for each entry (30 entries maximum, name order).
+Sub-agents get the section too. An empty store gives no section.
+
+| Item | Value |
+|---|---|
+| Code | `integrations/pi/apex-playbook.ts`, `integrations/pi/lib/playbook.ts` |
+| Off | `APEX_PLAYBOOK=0` |
+| Show | `/playbooks` |
+| New entry | shows in the next session (or after `/reload`) |
+| Description text | control characters, `<`, `>` and the backtick are removed; 120 characters maximum |
+
+### Playbook store: candidates from the sessions (`mine`)
+
+`apex-router playbook mine` reads the pi session files of the last 14 days (`~/.pi/agent/sessions`; `APEX_PI_SESSIONS` replaces the folder).
+It masks strings, comments and numbers, and counts each inline script and each helper function.
+A candidate needs 3 or more calls (`--min`) in 2 or more sessions. The order is by characters.
+
+1. Run `apex-router playbook mine`.
+2. Look at one candidate: `apex-router playbook mine --show <number>`.
+3. Make a script file from it, with arguments for the values that change.
+4. Store it: `apex-router playbook add <name> --file <file> --desc "<text>"`.
+
+`mine` prints counts only and writes no file. `--show` prints the text of one sample to the terminal.
+

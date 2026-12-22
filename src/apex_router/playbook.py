@@ -24,7 +24,12 @@ Usage:  apex-router playbook list|find WORDS|show NAME [--case C] [--script]
         apex-router playbook run NAME [--case C] [-- ARGS]
         apex-router playbook index [--max-lines N]
         apex-router playbook report [--days N]
+        apex-router playbook mine [--days N] [--min N] [--top N] [--show K]
 Each command takes ``--json``.
+
+``mine`` reads the pi session files (``~/.pi/agent/sessions``; ``APEX_PI_SESSIONS`` replaces the folder) and lists the
+inline scripts and helper functions that were written again and again: the candidates for a new entry. It masks
+strings and numbers before it compares, prints counts only, and writes no file. ``--show K`` prints one sample.
 """
 from __future__ import annotations
 
@@ -374,10 +379,12 @@ def cmd_index(max_lines: int = 40) -> dict:
     counts: dict[str, int] = {}
     for u in _read_uses():
         counts[u["name"]] = counts.get(u["name"], 0) + 1
-    entries.sort(key=lambda e: (-counts.get(e["name"], 0), e["name"]))
-    lines = [f"{e['name']}: {e['desc']} [{', '.join(sorted(e['cases']))}]" for e in entries]
     n = max(0, int(max_lines))
-    return {"lines": lines[:n], "total": len(lines), "skipped": skipped}
+    # the most used entries get the lines; the order of the lines is by name, so a new run does not change the text
+    entries.sort(key=lambda e: (-counts.get(e["name"], 0), e["name"]))
+    keep = sorted(entries[:n], key=lambda e: e["name"])
+    lines = [f"{e['name']}: {e['desc']} [{', '.join(sorted(e['cases']))}]" for e in keep]
+    return {"lines": lines, "total": len(entries), "skipped": skipped}
 
 
 def _job_rows() -> dict[str, dict]:
@@ -417,7 +424,119 @@ def cmd_report(days: float | None = None, now: float | None = None) -> dict:
 
 # ---- text output ---------------------------------------------------------------------------------------------------
 
+MINE_MAX_BYTES = 400 * 1024 * 1024       # one session file above this is not read
+_HEREDOC_RE = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1[^\n]*\n(.*?)\n\2[ \t]*(?:\n|$)", re.S)
+_MASK_RES = ((re.compile(r"\'\'\'.*?\'\'\'|\"\"\".*?\"\"\"", re.S), "S"), (re.compile(r"'[^'\n]*'|\"[^\"\n]*\""), "S"),
+             (re.compile(r"#[^\n]*"), ""), (re.compile(r"\b\d+(?:\.\d+)?\b"), "N"), (re.compile(r"[ \t]+"), " "))
+_DEF_RE = re.compile(r"(?m)^(def ([A-Za-z_][A-Za-z0-9_]*)\(.*?)(?=^\S|\Z)", re.S)
+
+
+def sessions_dir() -> Path:
+    v = os.environ.get("APEX_PI_SESSIONS")
+    return Path(v) if v else Path.home() / ".pi" / "agent" / "sessions"
+
+
+def _mask(text: str) -> str:
+    """The text with strings, comments and numbers masked: two scripts with other paths and values compare equal."""
+    for rx, to in _MASK_RES:
+        text = rx.sub(to, text)
+    return "\n".join(ln.strip() for ln in text.splitlines() if ln.strip())
+
+
+def _inline_scripts(cmd: str) -> list[str]:
+    return [m.group(3) for m in _HEREDOC_RE.finditer(cmd) if m.group(3).count("\n") >= 2]
+
+
+def _bash_commands(path: Path):
+    """The bash commands of one pi session file. A bad line or a bad file gives no row."""
+    try:
+        if path.stat().st_size > MINE_MAX_BYTES:
+            return
+        with path.open(errors="replace") as f:
+            for line in f:
+                if '"toolCall"' not in line:
+                    continue
+                try:
+                    msg = json.loads(line).get("message")
+                    content = msg.get("content") if isinstance(msg, dict) else None
+                except (ValueError, AttributeError):
+                    continue
+                for x in content if isinstance(content, list) else []:
+                    if isinstance(x, dict) and x.get("type") == "toolCall" and x.get("name") == "bash":
+                        a = x.get("arguments")
+                        c = a.get("command") if isinstance(a, dict) else None
+                        if isinstance(c, str):
+                            yield c
+    except OSError:
+        return
+
+
+def cmd_mine(days: float = 14.0, min_calls: int = 3, top: int = 20, show: int | None = None,
+             now: float | None = None) -> dict:
+    """Candidates for a new entry. kind `script` = one inline script (masked), kind `helper` = one function of an
+    inline script (masked), kind `name` = all functions with one name (the bodies can be different: a helper that
+    is written again with small changes). A candidate needs `min_calls` calls in 2 or more sessions. Order:
+    characters first."""
+    now = time.time() if now is None else now
+    base = sessions_dir()
+    files = []
+    try:
+        for d in sorted(base.iterdir()):
+            for f in sorted(d.iterdir()) if d.is_dir() else []:
+                try:
+                    if f.is_file() and now - f.stat().st_mtime <= days * 86400:
+                        files.append(f)
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    groups: dict[tuple, dict] = {}
+    calls = inline = inline_chars = 0
+    for f in files:
+        for cmd in _bash_commands(f):
+            calls += 1
+            scripts = _inline_scripts(cmd)
+            if scripts:
+                inline += 1
+                inline_chars += len(cmd)
+            for body in scripts:
+                defs = [(m.group(2), m.group(1)) for m in _DEF_RE.finditer(body)]
+                parts = [("script", "", body)] + [("helper", n, t) for n, t in defs] + [("name", n, t) for n, t in defs]
+                for kind, name, text in parts:
+                    masked = _mask(text)
+                    if not masked:
+                        continue                         # text only (a file body of strings): not a script
+                    key = (kind, name, "-" if kind == "name" else hashlib.sha256(masked.encode()).hexdigest()[:12])
+                    g = groups.setdefault(key, {"calls": 0, "chars": 0, "sessions": set(), "sample": text})
+                    g["calls"] += 1
+                    g["chars"] += len(text)
+                    g["sessions"].add(str(f))
+    rows = [{"kind": k[0], "name": k[1], "id": k[2], "calls": g["calls"], "sessions": len(g["sessions"]),
+             "chars": g["chars"], "mean_chars": round(g["chars"] / g["calls"])}
+            for k, g in groups.items() if g["calls"] >= max(2, min_calls) and len(g["sessions"]) >= 2]
+    rows.sort(key=lambda r: (-r["chars"], r["kind"], r["id"]))
+    rows = rows[:max(0, int(top))]
+    res = {"days": days, "session_files": len(files), "bash_calls": calls, "inline_calls": inline,
+           "inline_chars": inline_chars, "candidates": rows}
+    if show is not None:
+        if not 1 <= show <= len(rows):
+            raise PlaybookError(f"--show {show}: there are {len(rows)} candidates")
+        r = rows[show - 1]
+        res["sample"] = groups[(r["kind"], r["name"], r["id"])]["sample"]
+    return res
+
+
 def _fmt(cmd: str, res: dict) -> str:
+    if cmd == "mine":
+        if "sample" in res:
+            return res["sample"].rstrip("\n")
+        out = [f"{'#':>3} {'kind':<7} {'name':<20} {'id':<12} {'calls':>5} {'sess':>4} {'mean':>6} {'chars':>8}"]
+        for i, r in enumerate(res["candidates"], 1):
+            out.append(f"{i:>3} {r['kind']:<7} {r['name'][:20]:<20} {r['id']:<12} {r['calls']:>5} {r['sessions']:>4} "
+                       f"{r['mean_chars']:>6} {r['chars']:>8}")
+        out.append(f"session files={res['session_files']} bash calls={res['bash_calls']} with an inline script="
+                   f"{res['inline_calls']} ({res['inline_chars']} characters)")
+        return "\n".join(out)
     if cmd == "list":
         out = [f"{r['name']}: {r['desc']} [{', '.join(r['cases'])}] runs={r['runs']}" for r in res["entries"]]
         out.append(f"{len(res['entries'])} entries, {res['skipped']} skipped")
@@ -479,10 +598,15 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("run", help="run a case; args after --")
     p.add_argument("name")
     p.add_argument("--case")
-    p = sub.add_parser("index", help="one line for each entry, most used first")
+    p = sub.add_parser("index", help="one line for each entry (the most used entries, in name order)")
     p.add_argument("--max-lines", type=int, default=40)
     p = sub.add_parser("report", help="runs, exit 0 share, characters saved, outside result")
     p.add_argument("--days", type=float)
+    p = sub.add_parser("mine", help="inline scripts and helpers that the sessions wrote again: candidates for `add`")
+    p.add_argument("--days", type=float, default=14.0)
+    p.add_argument("--min", type=int, default=3, dest="min_calls")
+    p.add_argument("--top", type=int, default=20)
+    p.add_argument("--show", type=int)
     for sp in sub.choices.values():
         sp.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
@@ -504,6 +628,8 @@ def main(argv: list[str] | None = None) -> int:
             res = cmd_note(a.name, " ".join(a.text))
         elif a.cmd == "index":
             res = cmd_index(a.max_lines)
+        elif a.cmd == "mine":
+            res = cmd_mine(a.days, a.min_calls, a.top, a.show)
         else:
             res = cmd_report(a.days)
     except PlaybookError as e:

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import os
 import stat
 
 import pytest
@@ -116,7 +117,7 @@ def test_run_passes_exit_code_args_and_logs_one_row(pb, tmp_path, monkeypatch, c
     # python case
     fp = _script(tmp_path, "p.py", "import sys; print(sys.argv[1:]); sys.exit(0)\n")
     pb.main(["add", "sh-tool", "--file", fp, "--case", "py"])
-    monkeypatch.setenv("APEX_AGENT_JOB", "/Users/someone/x")       # a path is not a job id
+    monkeypatch.setenv("APEX_AGENT_JOB", "/srv/someone/x")       # a path is not a job id
     assert pb.main(["run", "sh-tool", "--case", "py", "--", "a", "b"]) == 0
     assert "['a', 'b']" in capfd.readouterr().out
     assert _uses(pb)[-1]["job"] is None
@@ -141,7 +142,7 @@ def test_bad_entry_is_skipped_and_counted(pb, tmp_path, capsys):
         assert json.loads(capsys.readouterr().out)["skipped"] == 2
 
 
-def test_index_most_used_first(pb, tmp_path, capsys):
+def test_index_keeps_the_most_used_entries_in_name_order(pb, tmp_path, capsys):
     f = _script(tmp_path, "a.sh", "true\n")
     pb.main(["add", "aaa", "--file", f, "--desc", "first"])
     pb.main(["add", "zzz", "--file", f, "--desc", "used"])
@@ -149,7 +150,8 @@ def test_index_most_used_first(pb, tmp_path, capsys):
     pb.main(["run", "zzz"])
     capsys.readouterr()
     assert pb.main(["index"]) == 0
-    assert capsys.readouterr().out.splitlines() == ["zzz: used [default, mac]", "aaa: first [default]"]
+    # name order: one more run must not change the text (the text goes into a system prompt)
+    assert capsys.readouterr().out.splitlines() == ["aaa: first [default]", "zzz: used [default, mac]"]
     assert pb.main(["index", "--max-lines", "1", "--json"]) == 0
     r = json.loads(capsys.readouterr().out)
     assert r["lines"] == ["zzz: used [default, mac]"] and r["total"] == 2
@@ -186,3 +188,57 @@ def test_cli_wiring(pb, capsys):
     from apex_router import cli
     assert cli.main(["playbook", "list", "--json"]) == 0
     assert json.loads(capsys.readouterr().out) == {"entries": [], "skipped": 0}
+
+
+def _session(root, folder, name, commands, mtime=None):
+    d = root / folder
+    d.mkdir(parents=True, exist_ok=True)
+    rows = [{"type": "message", "message": {"role": "assistant", "content": [
+        {"type": "toolCall", "name": "bash", "arguments": {"command": c}}]}} for c in commands]
+    (d / name).write_text("not json\n" + "".join(json.dumps(r) + "\n" for r in rows) + '{"type": "message", "message": 7, "x": "toolCall"}\n')
+    if mtime:
+        os.utime(d / name, (mtime, mtime))
+
+
+HELPER = "def rep(a, b):\n    global s\n    assert s.count(a) == 1\n    s = s.replace(a, b)\n"
+
+
+def _inline(path, value):
+    return f"cd /x && python3 - <<'E'\n{HELPER}s = open('{path}').read()\nrep('a', '{value}')  # note {value}\nprint({len(value)})\nE\necho done"
+
+
+def test_mine_finds_a_script_and_a_helper_written_again(pb, tmp_path, monkeypatch, capsys):
+    """Owner order 2026-12-22: the helper `rep` was written again 314 times in 49 sessions. `mine` must find such a
+    candidate with other paths and values in each copy, and must not print or store its text."""
+    root = tmp_path / "sessions"
+    monkeypatch.setenv("APEX_PI_SESSIONS", str(root))
+    _session(root, "p1", "s1.jsonl", [_inline("/a/b.py", "one"), "ls -la", _inline("/c/d.py", "three")])
+    _session(root, "p2", "s2.jsonl", [_inline("/e/f.py", "four4"), "python3 - <<'E'\n" + HELPER + "x = 1\ny = 2\nE"])
+    _session(root, "p2", "old.jsonl", [_inline("/g.py", "old")] * 9, mtime=1000)       # older than --days
+    assert pb.main(["mine", "--json", "--min", "2"]) == 0
+    out = capsys.readouterr().out
+    r = json.loads(out)
+    assert (r["session_files"], r["bash_calls"], r["inline_calls"]) == (2, 5, 4)
+    by = {(c["kind"], c["name"]): c for c in r["candidates"]}
+    assert by[("script", "")]["calls"] == 3 and by[("script", "")]["sessions"] == 2      # the 3 copies: one masked form
+    assert by[("helper", "rep")]["calls"] == 4 and by[("helper", "rep")]["sessions"] == 2
+    assert by[("name", "rep")]["calls"] == 4 and by[("name", "rep")]["id"] == "-"
+    assert "/a/b.py" not in out and "global s" not in out                              # counts only
+    assert pb.main(["mine", "--min", "2"]) == 0
+    assert "global s" not in capsys.readouterr().out
+    k = 1 + [(c["kind"], c["name"]) for c in r["candidates"]].index(("helper", "rep"))
+    assert pb.main(["mine", "--min", "2", "--show", str(k)]) == 0
+    assert capsys.readouterr().out.startswith("def rep(a, b):")
+    assert pb.main(["mine", "--min", "2", "--show", "99"]) == 2
+    assert not (tmp_path / "store").exists() or not list((tmp_path / "store").iterdir())   # mine writes no entry
+
+
+def test_mine_one_session_is_no_candidate_and_a_missing_folder_is_empty(pb, tmp_path, monkeypatch, capsys):
+    root = tmp_path / "sessions"
+    monkeypatch.setenv("APEX_PI_SESSIONS", str(root))
+    assert pb.main(["mine", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["candidates"] == []
+    _session(root, "p1", "s1.jsonl", [_inline("/a.py", "v")] * 6 + ["cat > f.txt <<'E'\n# a\n# b\n# c\nE"] * 3)
+    _session(root, "p2", "s2.jsonl", ["cat > f.txt <<'E'\n# a\n# b\n# c\nE"] * 3)          # comment lines only: no candidate
+    assert pb.main(["mine", "--json", "--min", "2"]) == 0
+    assert json.loads(capsys.readouterr().out)["candidates"] == []                     # 6 calls, but 1 session

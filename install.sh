@@ -727,7 +727,7 @@ install_pi() {
   # STE default format, hang guard, sub-agents (docs/DESIGN-pi-subagents.md). Each one is opt-out by env:
   # APEX_STE=0, APEX_HANGGUARD=0; apex-agents adds tools only.
   local ext
-  for ext in apex-ste apex-hangguard apex-compact apex-agents; do
+  for ext in apex-ste apex-hangguard apex-compact apex-agents apex-playbook; do
     if pi install "$src/$ext.ts" >/dev/null 2>&1; then ok "$ext extension installed"
     else warn "pi install failed — add it manually: pi install $src/$ext.ts"; fi
   done
