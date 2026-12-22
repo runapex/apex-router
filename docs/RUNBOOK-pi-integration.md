@@ -303,6 +303,7 @@ Those units read `ornith.env` at startup — no plist edits required.
 | `apex-ste.ts` | Adds the ASD-STE100 rules to the system prompt (see `docs/STE.md`). `/ste` shows them. | `APEX_STE=0` |
 | `apex-hangguard.ts` | Changes bash calls that can hang (see below). Log: `~/.apex-router/pi-hangguard/YYYY-MM-DD-<pid>.jsonl` (no command text, 14 days). | `APEX_HANGGUARD=0`, or `# apex-hangguard: off` in one command |
 | `apex-agents.ts` | Tools `agent_spawn`, `agent_status`, `agent_wait`, `agent_cancel`, `agent_result`, and `/agents`. | remove the package |
+| `apex-playbook.ts` | Adds the index of the playbook store to the system prompt (section `playbooks`; see "Playbook store"). `/playbooks` shows it. | `APEX_PLAYBOOK=0` |
 | `apex-filter.ts` | Opt-in, not in `install.sh`. Rewrites a final report that needs your decision, so the decision comes first (see "Message filter" below). `/filter`. | off by default; `APEX_MSG_FILTER=0` |
 
 Hang guard rules:
@@ -952,3 +953,91 @@ A bad `tfidf` part makes the whole file bad: the job then gets no `pred_*` field
 
 The brief goes only to a loopback URL. A URL that is not loopback gives no call. A failure never stops or delays
 a spawn by more than the 400 ms limit. With no model file, the job gets no `pred_*` fields and starts as usual.
+
+## Playbook store
+
+The playbook store keeps scripts and notes that agents use again. A stored script runs with one short command.
+This lowers cost: agents do not write the same helper again. The store is local. It calls no model and no network.
+
+| Item | Value |
+|---|---|
+| Module | `src/apex_router/playbook.py` |
+| Store root | `~/.apex-router/playbooks` (`APEX_PLAYBOOK_DIR` replaces it) |
+| Entry | folder `<name>/` with `entry.json`, script files, `notes.md`, `old/` |
+| `entry.json` | `name`, `desc` (max 120 characters), `words`, `cases` (case -> `{file, desc}`), `created`, `updated` |
+| Name, case name | `[a-z0-9][a-z0-9-]{0,39}` |
+| Case `default` | script for the usual case; other cases are variants |
+| Version | first 12 hex characters of the SHA-256 of the script file |
+| Use log | `labels/playbook_uses.jsonl` below `APEX_HOME` (mode 0600) |
+| Use row | `ts`, `name`, `case`, `version`, `exit`, `dur_s`, `chars`, `job` (`APEX_AGENT_JOB` or null) |
+
+| Command | Result |
+|---|---|
+| `apex-router playbook list` | all entries, with run count |
+| `apex-router playbook find WORDS` | entries with a word match in name, desc, words, case desc or notes |
+| `apex-router playbook show NAME [--case C] [--script]` | entry, versions and notes; `--script` shows the script text |
+| `apex-router playbook add NAME --file F [--desc D] [--case C] [--words a,b]` | add or update a case |
+| `apex-router playbook note NAME TEXT` | add one dated line to `notes.md` |
+| `apex-router playbook run NAME [--case C] [-- ARGS]` | run the case; append one use row |
+| `apex-router playbook index [--max-lines N]` | one line for each entry (`name: desc [cases]`): the most used entries, in name order |
+| `apex-router playbook mine [--days N] [--min N] [--top N] [--show K]` | candidates for a new entry: inline scripts and helper functions that the pi sessions wrote again |
+| `apex-router playbook report [--days N]` | runs, exit 0 share, characters saved, outside result for each version |
+
+Each command takes `--json`. With `run`, the `--json` row goes to stderr.
+
+To keep a script for a new task:
+
+1. Find an entry first: `apex-router playbook find <words>`.
+2. If there is no match, add the script: `apex-router playbook add <name> --file <f.sh> --desc "<text>"`.
+3. For a different case, add a variant: `apex-router playbook add <name> --file <f.py> --case <case> --desc "<text>"`.
+4. Run it: `apex-router playbook run <name> [--case <case>] -- <args>`.
+5. Write what you learned: `apex-router playbook note <name> "<text>"`.
+
+Rules:
+
+| Rule | Behavior |
+|---|---|
+| `.sh` script | runs with `bash` |
+| `.py` script | runs with the Python of apex-router (`sys.executable`) |
+| stdin, stdout, stderr, exit code | go through unchanged; a signal gives 128 + signal number |
+| `add` on an entry that exists | updates it; the old script goes to `old/<file>.<old version>` |
+| `--desc` with `--case` (not `default`) | sets the case desc; the entry desc stays |
+| New entry | needs `--desc` |
+| Bad or missing `entry.json` | `list`, `find`, `index`, `report` skip the entry and show the count in `skipped` |
+| Name or file path that leaves the store | refused (exit 2) |
+| Write of the use row fails | `run` keeps the exit code of the script |
+| File writes | atomic replace |
+
+WARNING: A use row has no argument text, no script text and no path. Do not add these fields. The rows can go to reports.
+
+The report column `chars_saved` is the script size times the runs after the first run.
+The outside result comes from `rsi_core._outside_success` on the `labels/job_record.jsonl` row of the job.
+`out` is the count of jobs with an outside result. `out_ok` is their success share.
+
+### Playbook store: the index in the system prompt
+
+The extension `apex-playbook.ts` reads the `entry.json` files one time at the start of a session.
+It adds the section `playbooks` to the system prompt: 5 rule lines and one line for each entry (30 entries maximum, name order).
+Sub-agents get the section too. An empty store gives no section.
+
+| Item | Value |
+|---|---|
+| Code | `integrations/pi/apex-playbook.ts`, `integrations/pi/lib/playbook.ts` |
+| Off | `APEX_PLAYBOOK=0` |
+| Show | `/playbooks` |
+| New entry | shows in the next session (or after `/reload`) |
+| Description text | control characters, `<`, `>` and the backtick are removed; 120 characters maximum |
+
+### Playbook store: candidates from the sessions (`mine`)
+
+`apex-router playbook mine` reads the pi session files of the last 14 days (`~/.pi/agent/sessions`; `APEX_PI_SESSIONS` replaces the folder).
+It masks strings, comments and numbers, and counts each inline script and each helper function.
+A candidate needs 3 or more calls (`--min`) in 2 or more sessions. The order is by characters.
+
+1. Run `apex-router playbook mine`.
+2. Look at one candidate: `apex-router playbook mine --show <number>`.
+3. Make a script file from it, with arguments for the values that change.
+4. Store it: `apex-router playbook add <name> --file <file> --desc "<text>"`.
+
+`mine` prints counts only and writes no file. `--show` prints the text of one sample to the terminal.
+
