@@ -219,3 +219,71 @@ def test_a_train_part_with_one_class_gives_no_model(bv):
     text = bv.format_report(res)
     assert "verdict: not better (status one_class" in text and "not established (status one_class" in text
     assert bv.fit([dict(r, outcome="fail") for r in rows])["status"] == "one_class"
+
+
+def test_status_line_and_nightly_section(bv, monkeypatch):
+    """Owner order 2026-12-22: the nightly step runs the fit and puts one line in the report."""
+    from apex_router import nightly
+    import apex_router.job_record as jr
+    home = bv.model_path().parent.parent
+    # no record file: one line, status too_few, and the model file exists
+    line = nightly._brief_value_section()
+    assert "\n" not in line and "status too_few, n 0 (train 0, test 0); verdict not better" in line
+    assert bv.read_model()["status"] == "too_few"
+    jr.OUT.parent.mkdir(parents=True, exist_ok=True)
+    rows = _rows(600, _signal)
+    jr.OUT.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    before = sorted(str(q.relative_to(home)) for q in home.rglob("*") if q.is_file())
+    line = nightly._brief_value_section()
+    res = bv.fit(rows)
+    assert line == "  " + bv.status_line(res) and "\n" not in line
+    assert "status ok, n 600 (train 420, test 180); Brier " in line and ": better; brief adds: all agents yes, workers only yes" in line
+    assert f"Brier {res['test']['model']['brier']:.4f} against baseline B {res['test']['baseline_b']['brier']:.4f}" in line
+    assert sorted(str(q.relative_to(home)) for q in home.rglob("*") if q.is_file()) == before   # only the model file, rewritten
+    m = bv.read_model()
+    assert m["status"] == "ok" and m["test"] == res["test"] and (bv.model_path().stat().st_mode & 0o777) == 0o600
+    # the other words of the line
+    noise = bv.status_line(bv.fit(_rows(600, lambda r: 0.55, seed=7)))
+    assert ": not better; brief adds: all agents not established, workers only not established" in noise
+    assert bv.status_line({}).endswith("status -, n - (train -, test -); verdict not better")
+    odd = bv.status_line({"status": "PRIVATE TEXT x", "n": "PRIVATE", "n_train": [1], "n_test": None})   # a hand-made dict
+    assert "PRIVATE" not in odd and odd.endswith("status -, n - (train -, test -); verdict not better")
+    # a write error keeps the line; a fit error gives "unavailable"; no exception
+    monkeypatch.setattr(bv, "write_model", lambda *a, **k: (_ for _ in ()).throw(OSError("disk")))
+    line = nightly._brief_value_section()
+    assert "status ok" in line and line.endswith("(model file: write error)")
+    monkeypatch.setattr(bv, "fit", lambda *a, **k: 1 / 0)
+    assert nightly._brief_value_section() == "  (unavailable: ZeroDivisionError)"
+
+
+def test_fit_uses_the_newest_max_rows(bv, monkeypatch):
+    """xval n899 P2: a bound for the time of the nightly step."""
+    rows = _rows(600, _signal)
+    monkeypatch.setattr(bv, "MAX_ROWS", 200)
+    res = bv.fit(rows)
+    assert (res["n_rows"], res["n"], res["n_train"], res["n_test"], res["max_rows"]) == (600, 200, 140, 60, 200)
+    assert res["test_ts_min"] == rows[540]["ts"] and res["test"] == bv.fit(rows[400:])["test"]
+
+
+def test_nightly_run_has_the_section_after_rsi_core_and_goes_on(bv, monkeypatch):
+    """xval n899 P2: the section is in nightly.run(), after `rsi core`, and a fault in it does not stop the next
+    sections."""
+    from apex_router import nightly, skillopt_bench
+    for name in ("_retry_ab_section", "_refusals_section", "_route_join_section", "_advise_section", "_job_outcomes_section",
+                 "_job_record_section", "_rsi_section"):
+        monkeypatch.setattr(nightly, name, lambda name=name: f"  <{name}>")
+    monkeypatch.setattr(nightly, "_run_script", lambda *a, **k: (0, ""))
+    monkeypatch.setattr(nightly, "_memory_dirs", lambda env=None: [])
+    monkeypatch.setattr(nightly, "_codex_context_watch", lambda now, **k: "  <cw>")
+    monkeypatch.setattr(skillopt_bench, "run_nightly", lambda: "\n### skill-quality bench\n  <sb>\n")
+    monkeypatch.delenv("CODEQA_JUDGE_BASE", raising=False)
+    monkeypatch.delenv("CHAIN_JUDGE_URL", raising=False)
+    out = nightly.run(now=0.0)
+    head = "### brief value model (shadow, report only)\n  brief value (shadow, no decision uses it): status too_few"
+    assert out.count(head) == 1
+    order = [out.index(x) for x in ("<_job_record_section>", "<_rsi_section>", head, "### judge drift probe", "<sb>")]
+    assert order == sorted(order)
+    monkeypatch.setattr(bv, "fit", lambda *a, **k: 1 / 0)
+    out = nightly.run(now=0.0)
+    assert "### brief value model (shadow, report only)\n  (unavailable: ZeroDivisionError)" in out
+    assert out.index("(unavailable: ZeroDivisionError)") < out.index("### judge drift probe") < out.index("<sb>")

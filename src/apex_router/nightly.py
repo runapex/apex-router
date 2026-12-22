@@ -285,6 +285,22 @@ def _rsi_section() -> str:
         return f"  (unavailable: {type(e).__name__})"
 
 
+def _brief_value_section() -> str:
+    """Fit the value model for briefs (RSI core S3a, shadow: no decision uses it) on the job record that
+    _job_record_section built, write labels/brief_value.json, and give one line. No model call, no text. Never raises."""
+    try:
+        from . import brief_value, job_record
+        res = brief_value.fit(job_record._read_jsonl(job_record.OUT))
+        try:
+            brief_value.write_model(res)
+            wrote = ""
+        except OSError:
+            wrote = " (model file: write error)"
+        return "  " + brief_value.status_line(res) + wrote
+    except Exception as e:  # noqa: BLE001
+        return f"  (unavailable: {type(e).__name__})"
+
+
 def run(*, now: float | None = None) -> str:
     """Run all nightly steps; return the Markdown digest section. Never raises."""
     now = time.time() if now is None else now
@@ -332,6 +348,9 @@ def run(*, now: float | None = None) -> str:
 
     parts.append("### rsi core (lever levels, report only)")
     parts.append(_rsi_section())
+
+    parts.append("### brief value model (shadow, report only)")
+    parts.append(_brief_value_section())
 
     parts.append("### judge drift probe")
     if not (os.environ.get("CODEQA_JUDGE_BASE") or os.environ.get("CHAIN_JUDGE_URL")):

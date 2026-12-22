@@ -33,6 +33,10 @@ one outcome class only). Only ``ok`` can give ``better`` or ``yes``.
 ``fit`` writes ``labels/brief_value.json`` (mode 0600; codes and numbers only). ``report`` reads it.
 The same input gives the same file, except ``fit_time``.
 
+The fit uses the newest MAX_ROWS labelled rows (1,320 rows take about 0.5 s).
+The nightly step (``nightly._brief_value_section``) runs the fit after the job record build and puts
+``status_line`` in the report.
+
 Usage:  apex-router brief-value fit [--json]
         apex-router brief-value report [--json]
 """
@@ -61,6 +65,7 @@ SEED = 20261221
 BOOT_N = 1000
 BOOT_SHARE = 0.95
 MIN_TRAIN = 20
+MAX_ROWS = 20000          # the fit uses the newest MAX_ROWS labelled rows: a bound for the time of the nightly step
 MIN_TEST = 10
 EPS = 1e-6
 BINS = 4
@@ -319,9 +324,9 @@ def brief_adds(lab: list[dict]) -> dict:
 
 def fit(rows) -> dict:
     """The time split test and the model. Pure: no file, no clock."""
-    lab = usable(rows)
+    lab = usable(rows)[-MAX_ROWS:]
     status, train, test, y_tr, y_te = _split(lab)
-    res: dict = {"schema": SCHEMA, "n_rows": len(rows) if isinstance(rows, list) else 0, "n": len(lab),
+    res: dict = {"schema": SCHEMA, "max_rows": MAX_ROWS, "n_rows": len(rows) if isinstance(rows, list) else 0, "n": len(lab),
                  "n_train": len(train), "n_test": len(test), "train_share": TRAIN_SHARE, "l2": L2, "newton_steps": NEWTON_STEPS, "seed": SEED,
                  "boot_n": BOOT_N, "boot_share_min": BOOT_SHARE, "feature_groups": list(FEATURE_GROUPS),
                  "unit_groups": list(UNIT_GROUPS), "brief_groups": list(BRIEF_GROUPS),
@@ -412,6 +417,20 @@ def brief_line(name: str, a) -> str:
     return (f"brief adds ({name}): {word}. Unit with brief size: Brier {_fmt(a['unit_brief']['brier'])}; unit only "
             f"{_fmt(a['unit']['brier'])} (delta {_fmt(a.get('delta_brier'), '+.4f')}), bootstrap share lower "
             f"{_fmt(a.get('boot_better'), '.3f')} (need {BOOT_SHARE}), n_test {a.get('n_test')}")
+
+
+def status_line(m: dict) -> str:
+    """One line for the nightly report: status, sizes, the Brier score against baseline B, the verdict and the two
+    ``brief adds`` values. Codes and numbers only."""
+    word = lambda a: "yes" if isinstance(a, dict) and a.get("brief_adds") == "yes" else "not established"   # noqa: E731
+    head = (f"brief value (shadow, no decision uses it): status {jr._key(m.get('status'))}, n {_fmt(m.get('n'), '.0f')} "
+            f"(train {_fmt(m.get('n_train'), '.0f')}, test {_fmt(m.get('n_test'), '.0f')})")
+    t = m.get("test")
+    if m.get("status") != "ok" or not isinstance(t, dict) or not t:
+        return head + "; verdict not better"
+    verdict = "better" if m.get("verdict") == "better" else "not better"
+    return (f"{head}; Brier {_fmt(t['model']['brier'])} against baseline B {_fmt(t['baseline_b']['brier'])}: {verdict}; "
+            f"brief adds: all agents {word(m.get('ablation'))}, workers only {word(m.get('ablation_worker'))}")
 
 
 def format_report(m: dict) -> str:
