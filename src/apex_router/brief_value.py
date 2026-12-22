@@ -33,6 +33,7 @@ one outcome class only). Only ``ok`` can give ``better`` or ``yes``.
 ``fit`` writes ``labels/brief_value.json`` (mode 0600; codes and numbers only). ``report`` reads it.
 The same input gives the same file, except ``fit_time``.
 
+The fit uses the newest MAX_ROWS labelled rows (1,320 rows take about 0.5 s).
 The nightly step (``nightly._brief_value_section``) runs the fit after the job record build and puts
 ``status_line`` in the report.
 
@@ -64,6 +65,7 @@ SEED = 20261221
 BOOT_N = 1000
 BOOT_SHARE = 0.95
 MIN_TRAIN = 20
+MAX_ROWS = 20000          # the fit uses the newest MAX_ROWS labelled rows: a bound for the time of the nightly step
 MIN_TEST = 10
 EPS = 1e-6
 BINS = 4
@@ -322,9 +324,9 @@ def brief_adds(lab: list[dict]) -> dict:
 
 def fit(rows) -> dict:
     """The time split test and the model. Pure: no file, no clock."""
-    lab = usable(rows)
+    lab = usable(rows)[-MAX_ROWS:]
     status, train, test, y_tr, y_te = _split(lab)
-    res: dict = {"schema": SCHEMA, "n_rows": len(rows) if isinstance(rows, list) else 0, "n": len(lab),
+    res: dict = {"schema": SCHEMA, "max_rows": MAX_ROWS, "n_rows": len(rows) if isinstance(rows, list) else 0, "n": len(lab),
                  "n_train": len(train), "n_test": len(test), "train_share": TRAIN_SHARE, "l2": L2, "newton_steps": NEWTON_STEPS, "seed": SEED,
                  "boot_n": BOOT_N, "boot_share_min": BOOT_SHARE, "feature_groups": list(FEATURE_GROUPS),
                  "unit_groups": list(UNIT_GROUPS), "brief_groups": list(BRIEF_GROUPS),

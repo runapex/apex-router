@@ -254,3 +254,36 @@ def test_status_line_and_nightly_section(bv, monkeypatch):
     assert "status ok" in line and line.endswith("(model file: write error)")
     monkeypatch.setattr(bv, "fit", lambda *a, **k: 1 / 0)
     assert nightly._brief_value_section() == "  (unavailable: ZeroDivisionError)"
+
+
+def test_fit_uses_the_newest_max_rows(bv, monkeypatch):
+    """xval n899 P2: a bound for the time of the nightly step."""
+    rows = _rows(600, _signal)
+    monkeypatch.setattr(bv, "MAX_ROWS", 200)
+    res = bv.fit(rows)
+    assert (res["n_rows"], res["n"], res["n_train"], res["n_test"], res["max_rows"]) == (600, 200, 140, 60, 200)
+    assert res["test_ts_min"] == rows[540]["ts"] and res["test"] == bv.fit(rows[400:])["test"]
+
+
+def test_nightly_run_has_the_section_after_rsi_core_and_goes_on(bv, monkeypatch):
+    """xval n899 P2: the section is in nightly.run(), after `rsi core`, and a fault in it does not stop the next
+    sections."""
+    from apex_router import nightly, skillopt_bench
+    for name in ("_retry_ab_section", "_refusals_section", "_route_join_section", "_advise_section", "_job_outcomes_section",
+                 "_job_record_section", "_rsi_section"):
+        monkeypatch.setattr(nightly, name, lambda name=name: f"  <{name}>")
+    monkeypatch.setattr(nightly, "_run_script", lambda *a, **k: (0, ""))
+    monkeypatch.setattr(nightly, "_memory_dirs", lambda env=None: [])
+    monkeypatch.setattr(nightly, "_codex_context_watch", lambda now, **k: "  <cw>")
+    monkeypatch.setattr(skillopt_bench, "run_nightly", lambda: "\n### skill-quality bench\n  <sb>\n")
+    monkeypatch.delenv("CODEQA_JUDGE_BASE", raising=False)
+    monkeypatch.delenv("CHAIN_JUDGE_URL", raising=False)
+    out = nightly.run(now=0.0)
+    head = "### brief value model (shadow, report only)\n  brief value (shadow, no decision uses it): status too_few"
+    assert out.count(head) == 1
+    order = [out.index(x) for x in ("<_job_record_section>", "<_rsi_section>", head, "### judge drift probe", "<sb>")]
+    assert order == sorted(order)
+    monkeypatch.setattr(bv, "fit", lambda *a, **k: 1 / 0)
+    out = nightly.run(now=0.0)
+    assert "### brief value model (shadow, report only)\n  (unavailable: ZeroDivisionError)" in out
+    assert out.index("(unavailable: ZeroDivisionError)") < out.index("### judge drift probe") < out.index("<sb>")
