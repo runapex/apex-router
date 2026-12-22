@@ -417,3 +417,117 @@ def test_outside_judge_must_be_a_known_other_family(rc, model, labeler, ok):
     e = _lever(rc.status(rows, now=2e9), "turn")
     assert e["level"] == ("L3-ready" if ok else "L2")
     assert all(a["out_gpt"] == (30 if ok else 0) for a in e["arms"])
+
+
+# ---- S4a: reward check ----------------------------------------------------------------------------------
+
+def _wt(key, ts, outcome="success", rounds=None, last=None, cost=1.0, **k):
+    r = {"worktree": True, "branch_key": key, "ts": ts, "cost_usd": cost, "model": CLAUDE, **k}
+    if outcome:
+        r["outcome"] = outcome
+    if rounds is not None:
+        r["xval_rounds"] = rounds
+        r["xval_last"] = last
+    return r
+
+
+def test_reward_check_review_inside_and_gpt(rc):
+    rows = (_rc(6, outcome="success", xval_first="NO-GO") + _rc(5, outcome="success", xval_first="GO")
+            + _rc(2, outcome="fail", xval_first="NO-GO") + _rc(1, outcome="partial", xval_first="GO")
+            + _rc(3, outcome="success")                                                  # no xval: not counted
+            + _rc(2, outcome=None, xval_first="GO")                                      # no inside label
+            + _rc(4, outcome=None, xval_first="NO-GO", outcome_out="success", labeler_out=GPT)
+            + _rc(1, outcome=None, xval_first="GO", outcome_out="fail", labeler_out=GPT)
+            + _rc(3, outcome=None, xval_first="GO", outcome_out="success", labeler_out="m-x"))   # judge does not count
+    w = rc.reward_check(rows)
+    b = w["review"]
+    assert b["n"] == 14
+    assert b["counts"] == {"success": {"GO": 5, "NO-GO": 6}, "partial": {"GO": 1, "NO-GO": 0}, "fail": {"GO": 0, "NO-GO": 2}}
+    lo, hi = rc.jr.wilson(5, 11)
+    assert b["success"] == {"go": 5, "n": 11, "share": 0.455, "ci": [round(lo, 3), round(hi, 3)]}
+    o = w["review_out"]
+    assert o["n"] == 5 and o["counts"]["success"] == {"GO": 0, "NO-GO": 4} and o["counts"]["fail"] == {"GO": 1, "NO-GO": 0}
+    assert o["success"]["share"] == 0.0
+
+
+def test_reward_check_git(rc):
+    rows = (_rows(3, git="kept") + _rows(2, git="reverted") + _rows(1, git="no_commit") + _rows(4)
+            + _rows(5, outcome="fail", git="kept") + _rows(1, git=SECRET))
+    assert rc.reward_check(rows)["git"] == {"no_commit": 1, "not_merged": 0, "reverted": 2, "fixed_later": 0, "kept": 3, "-": 5}
+
+
+def test_reward_check_chains(rc):
+    rows = [
+        # chain a: 2 jobs, first success, the widest row says GO after 3 rounds
+        _wt("aaaa", 1, "success", 3, "GO", 2.0), _wt("aaaa", 2, "fail", 1, "GO", 3.0),
+        # chain b: first fail, last NO-GO
+        _wt("bbbb", 5, "fail", 2, "NO-GO", 4.0), _wt("bbbb", 6, "success", cost=1.0),
+        # chain c: first success, rounds with no verdict
+        _wt("cccc", 1, "success", 1, None, 10.0),
+        # not a chain: no round, not a worktree, no key
+        _wt("dddd", 1, "success", 0, None, 100.0), _wt("eeee", 1, "success", cost=100.0),
+        {**_wt("ffff", 1, "success", 1, "GO", 100.0), "worktree": False}, _wt(None, 1, "success", 1, "GO", 100.0),
+    ]
+    c = rc.reward_check(rows)["chains"]
+    assert c == {"n": 3, "last_go": 1, "last_no_go": 1, "first_label_success": 2, "rounds_median": 2,
+                 "usd": 20.0, "usd_per_go": 20.0, "usd_per_label_success": 10.0}
+
+
+def test_reward_check_division_by_zero_and_empty(rc):
+    c = rc.reward_check([_wt("aaaa", 1, "fail", 2, "NO-GO", 5.0)])["chains"]
+    assert (c["n"], c["usd"], c["usd_per_go"], c["usd_per_label_success"]) == (1, 5.0, None, None)
+    w = rc.reward_check([])
+    assert w["chains"] == {"n": 0, "last_go": 0, "last_no_go": 0, "first_label_success": 0, "rounds_median": None,
+                           "usd": 0, "usd_per_go": None, "usd_per_label_success": None}
+    assert w["review"]["success"] == {"go": 0, "n": 0, "share": None, "ci": None}
+    assert all(e["n"] == 0 for e in w["coverage"]) and rc.reward_check(None) == w
+
+
+def test_reward_check_coverage(rc):
+    rows = (_rows(4, turn_arm="turn-steer", git_repo=True, xval_first="GO") + _rows(3, turn_arm="turn-keep", git_repo=False)
+            + _rows(2, turn_arm="turn-keep", git_repo="yes", xval_first="BLOCKED") + _rows(5, git_repo=True))
+    cov = {e["lever"]: e for e in rc.reward_check(rows)["coverage"]}
+    assert set(cov) == {lv["name"] for lv in rc.LEVERS if lv["kind"] == "arm"}
+    assert cov["turn"] == {"lever": "turn", "n": 9, "git_repo": 4, "xval_first": 4}
+
+
+BAD = [10 ** 400, -(10 ** 400), float("inf"), float("nan"), True, [1], {"a": 1}, SECRET, None, -1]
+
+
+def test_reward_check_bad_rows_never_raise_and_give_no_text(rc):
+    rows = [None, 1, "x", []]
+    for v in BAD:
+        rows.append({k: v for k in ("outcome", "outcome_out", "labeler_out", "xval_first", "xval_last", "xval_rounds", "git",
+                                     "git_repo", "worktree", "cwd_key", "branch_key", "cost_usd", "ts", "id", "model", "turn_arm", "route_arm")})
+        rows += [_wt("aaaa", 1, rounds=v, last="GO"), _wt("bbbb", v, rounds=1, last=v, cost=v, id=v),
+                 _wt(v, 1, rounds=1, last="GO"), {**_wt("cccc", 1, rounds=2, last="GO"), "worktree": v}]
+    w = rc.reward_check(rows)
+    assert w["chains"]["n"] == 2                     # bbbb, and cccc (worktree True); aaaa has no valid round count
+    rep = rc.status(rows, now=2e9)
+    for out in (json.dumps(rep, allow_nan=False), rc.format_status(rep)):
+        assert "SECRET" not in out and "/srv" not in out
+    assert rc.reward_check(rows) == w                # the same rows give the same result
+
+
+def test_reward_check_in_status_text_and_json(rc, monkeypatch, capsys):
+    rows = _rc(3, outcome="success", xval_first="NO-GO", turn_arm="turn-steer") + [_wt("aaaa", 1, "success", 2, "GO", 4.0)]
+    rep = rc.status(rows, now=2e9)
+    assert rep["reward_check"] == rc.reward_check(rows)
+    out = rc.format_status(rep)
+    assert "reward check" in out and "success -> GO 0 of 3" in out
+    assert "the work of the main session is not counted" in out
+    assert out.index("reward check") > out.index("brief_xclass:")
+    monkeypatch.setattr(rc.jr, "_read_jsonl", lambda path: rows)
+    assert rc.main(["status", "--json", "--no-ledger"]) == 0
+    j = json.loads(capsys.readouterr().out)
+    assert j["reward_check"]["chains"]["usd_per_go"] == 4.0 and j["reward_check"]["review"]["success"]["n"] == 3
+
+
+def test_new_fields_do_not_change_levels_next_or_ledger(rc):
+    base = _turn(10, 10, 30, 29) + _rows(12, route_arm="worker-test") + [{"pred_xclass": "X2", "xclass": "X2"}] * 3
+    extra = [{**r, "xval_last": "GO", "xval_go_round": 2, "git_repo": True, "xval_rounds": 3, "worktree": True,
+              "cwd_key": "abcd012345", "branch_key": "abcd012345"} for r in base]
+    a, b = rc.status(base, now=2e9), rc.status(extra, now=2e9)
+    assert [(e["lever"], e["level"], e["next"]) for e in a["levers"]] == [(e["lever"], e["level"], e["next"]) for e in b["levers"]]
+    assert rc.ledger_rows(a, {}, now=2e9) == rc.ledger_rows(b, {}, now=2e9)
+    assert a["levers"] == b["levers"]
