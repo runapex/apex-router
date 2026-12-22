@@ -594,3 +594,25 @@ def test_build_writes_git_repo(jr):
     jr.build()
     rows = _rows(jr)
     assert rows["j1"]["git_repo"] is True and rows["j2"]["git_repo"] is False
+
+
+def test_two_branches_in_one_worktree_folder_are_two_chains(jr):
+    """xval z4r1: two jobs in one worktree folder, each on its own branch. Branch A: NO-GO, then GO. Branch B: NO-GO.
+    With the folder as the chain key, the result was one chain with last verdict GO after 2 rounds."""
+    from apex_router import rsi_core
+    t0 = 1_000_000_000
+    _job(jr, "wa", cwd=WT + "one", git_branch="feat/a", started=str(t0), usage={"cost": 2.0})
+    _xval(jr, "x1", "feat/a", t0 + 200, "VERDICT: NO-GO\n")
+    _xval(jr, "x2", "feat/a", t0 + 300, "VERDICT: GO\n")
+    _job(jr, "wb", cwd=WT + "one", git_branch="feat/b", started=str(t0 + 1000), usage={"cost": 3.0})
+    _xval(jr, "x3", "feat/b", t0 + 1200, "VERDICT: NO-GO\n")
+    _job(jr, "main", cwd="/repo", git_branch="feat/a", started=str(t0))          # not in a job worktree: no chain key
+    jr.build()
+    rows = _rows(jr)
+    a, b = rows["wa"], rows["wb"]
+    assert a["cwd_key"] == b["cwd_key"] and a["branch_key"] != b["branch_key"]
+    assert len(a["branch_key"]) == 10 and "feat" not in json.dumps(rows) and rows["main"]["branch_key"] is None
+    assert (a["xval_last"], a["xval_rounds"], b["xval_last"], b["xval_rounds"]) == ("GO", 2, "NO-GO", 1)
+    c = rsi_core.reward_check(list(rows.values()))["chains"]
+    assert (c["n"], c["last_go"], c["last_no_go"]) == (2, 1, 1)
+    assert c["usd"] == 5.0 and c["usd_per_go"] == 5.0

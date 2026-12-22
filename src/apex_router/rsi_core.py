@@ -232,7 +232,7 @@ def _div(a, b):
 def _chains(rows: list[dict]) -> dict:
     groups: dict[str, list[dict]] = {}
     for r in rows:
-        key = r.get("cwd_key")
+        key = r.get("branch_key")   # the job branch: the reviews of one branch are nested by the join rule
         if r.get("worktree") is True and isinstance(key, str) and jr._key(key) != "-":
             groups.setdefault(key, []).append(r)
     chains = []

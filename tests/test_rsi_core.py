@@ -422,7 +422,7 @@ def test_outside_judge_must_be_a_known_other_family(rc, model, labeler, ok):
 # ---- S4a: reward check ----------------------------------------------------------------------------------
 
 def _wt(key, ts, outcome="success", rounds=None, last=None, cost=1.0, **k):
-    r = {"worktree": True, "cwd_key": key, "ts": ts, "cost_usd": cost, "model": CLAUDE, **k}
+    r = {"worktree": True, "branch_key": key, "ts": ts, "cost_usd": cost, "model": CLAUDE, **k}
     if outcome:
         r["outcome"] = outcome
     if rounds is not None:
@@ -498,7 +498,7 @@ def test_reward_check_bad_rows_never_raise_and_give_no_text(rc):
     rows = [None, 1, "x", []]
     for v in BAD:
         rows.append({k: v for k in ("outcome", "outcome_out", "labeler_out", "xval_first", "xval_last", "xval_rounds", "git",
-                                     "git_repo", "worktree", "cwd_key", "cost_usd", "ts", "id", "model", "turn_arm", "route_arm")})
+                                     "git_repo", "worktree", "cwd_key", "branch_key", "cost_usd", "ts", "id", "model", "turn_arm", "route_arm")})
         rows += [_wt("aaaa", 1, rounds=v, last="GO"), _wt("bbbb", v, rounds=1, last=v, cost=v, id=v),
                  _wt(v, 1, rounds=1, last="GO"), {**_wt("cccc", 1, rounds=2, last="GO"), "worktree": v}]
     w = rc.reward_check(rows)
@@ -526,7 +526,7 @@ def test_reward_check_in_status_text_and_json(rc, monkeypatch, capsys):
 def test_new_fields_do_not_change_levels_next_or_ledger(rc):
     base = _turn(10, 10, 30, 29) + _rows(12, route_arm="worker-test") + [{"pred_xclass": "X2", "xclass": "X2"}] * 3
     extra = [{**r, "xval_last": "GO", "xval_go_round": 2, "git_repo": True, "xval_rounds": 3, "worktree": True,
-              "cwd_key": "abcd012345"} for r in base]
+              "cwd_key": "abcd012345", "branch_key": "abcd012345"} for r in base]
     a, b = rc.status(base, now=2e9), rc.status(extra, now=2e9)
     assert [(e["lever"], e["level"], e["next"]) for e in a["levers"]] == [(e["lever"], e["level"], e["next"]) for e in b["levers"]]
     assert rc.ledger_rows(a, {}, now=2e9) == rc.ledger_rows(b, {}, now=2e9)

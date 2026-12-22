@@ -383,6 +383,10 @@ def record(meta: dict, run: dict | None, label: dict | None, git: dict | None,
         row["xval_last"] = xval.get("last") if xval.get("last") in XVAL_VERDICTS else None
         g = xval.get("go_round")
         row["xval_go_round"] = g if isinstance(g, int) and not isinstance(g, bool) and 1 <= g <= 10 ** 6 else None
+    # branch_key: a hash of the job branch (a job in a job worktree only). The chain key of the reward check:
+    # two jobs in one worktree folder with two branches are two chains (xval z4r1). No branch name in the record.
+    b = job_branch(meta)
+    row["branch_key"] = hashlib.sha256(b.encode()).hexdigest()[:10] if b else None
     # git_repo: the job started in a git repo (meta.json has a commit id as git_head_start)
     hs = meta.get("git_head_start")
     row["git_repo"] = isinstance(hs, str) and SHA_RE.fullmatch(hs) is not None

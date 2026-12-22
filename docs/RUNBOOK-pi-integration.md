@@ -790,14 +790,14 @@ It compares the inside label `outcome` with outcomes. It is report only: no gate
 | `review` | jobs with `outcome` and `xval_first`: counts for each label and verdict; for `success`: GO count, n, share, Wilson 95 % interval |
 | `review_out` | the same for the `judge:gpt` label (`outcome_out`, only when it counts) |
 | `git` | jobs with `outcome` `success` for each `git` class; `-` is no class |
-| `chains` | a chain is the jobs with `worktree` true and one `cwd_key`, where 1 or more jobs have `xval_rounds` 1 or more |
+| `chains` | a chain is the jobs with `worktree` true and one job branch (`branch_key`, a hash), where 1 or more jobs have `xval_rounds` 1 or more |
 | chain values | n, last verdict GO and NO-GO, first job (by `ts`) with label `success`, median rounds, `usd`, `usd_per_go`, `usd_per_label_success` |
 | `coverage` | for each `arm` lever: jobs in its arms, jobs with `git_repo` true, jobs with an `xval_first` verdict |
 
 `job-record build` writes 3 more fields. `xval_last` is the last GO or NO-GO in time order.
 `xval_go_round` is the 1-based round of the first GO (none when no GO). `git_repo` is true when `git_head_start` is a commit id.
 The last verdict of a chain comes from the job with the most rounds. A division by 0 gives none.
-The chain cost counts the pi jobs of the worktree only. The work of the main session is not counted.
+The chain cost counts the pi jobs of the job branch only. The work of the main session is not counted.
 
 1. Run `apex-router job-record build`.
 2. Run `apex-router rsi status --no-ledger`.
