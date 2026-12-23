@@ -139,6 +139,29 @@ Each change needs a measure that the loop did not write (billed cost, review res
 
 Decisions P, D1, D2 and D3 of 2026-12-22 are still open.
 
+## 6a. Owner answers and state (2026-12-23)
+
+| Id | Answer | State |
+|---|---|---|
+| P | Push; push each change after the checks | done (`origin/main` holds each change of this page) |
+| D4 | Correct the table | done in `~/.pi/agent/models.json` for 5 models (`cacheWrite` = 1.25 x input). Costs recorded before the change keep the old price. |
+| D5 | Start | Phase 0 done; R1.1 and R1.2 built |
+| D1, D2 | Build the notes loop; workers write `NOTE:` lines; the coordinator accepts | built (R2.1); 10 notes of this repo are active |
+| D3 | Graded reward | built: review GO at round 1 = 1.0, at round 2 = 0.5, else 0.0; 0.0 when the last review is not GO |
+| D6 | Permitted; large models do not show good performance on this machine | not started; the bench starts with the small candidates |
+
+| Roadmap item | State | First result |
+|---|---|---|
+| R0.1 price table | done | see D4 |
+| R0.2 xval cost | done | 7 days: 257 of 257 xval jobs joined, estimated USD 356.69. Review chains: worker cost USD 110.18, review cost USD 79.28 (27 chains); USD for each GO 4.41 without and 7.58 with the review cost. |
+| R0.3 tool and proxy | done in part | `httpx` installed for the tool. The proxy exit -9 is from before 2026-12-18 10:49; the proxy has run since then. Cause not known. |
+| R1.1 cold mask | built, on by default (`APEX_COLDMASK=0` is the off switch) | no value yet: needs a session that continues after 60 minutes |
+| R1.2 tool output limit | built; test arm `tool-limit` against `tool-keep` for worker jobs; off in a main session unless `APEX_TOOL_LIMIT` is set | no value yet |
+| R2.1 notes arm | built; arm `notes-on` against `notes-off` for worker jobs in a repo with active notes | no value yet. Base value: median `search_turns` 7 (973 worker jobs). |
+| R1.3, R1.4, R1.5, R2.2, R2.3, Phase 3, Phase 4 | open | |
+
+The arms get their first jobs after `/reload` in the open sessions. `apex-router rsi status` shows the levers `tool` and `notes` (level L1, 0 jobs).
+
 ## 7. Limits
 
 1. The 14-day numbers are for one machine and one user.
