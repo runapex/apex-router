@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Fake `pi --mode json -p` child for the job-manager tests. Writes scripted JSONL events to stdout.
-// argv[2] = mode: turn-env | commit | spend-notext | proxy-502 | report-then-502 | spend-big-final | xval-truncate | xval-rotate | self-steer | xval-stderr | spend | spend-ignore | normal | slow | silent | crash | grandchild | ignore-term | term-spawn | error | recover-429 | fail-429
+// argv[2] = mode: tool-env | turn-env | commit | spend-notext | proxy-502 | report-then-502 | spend-big-final | xval-truncate | xval-rotate | self-steer | xval-stderr | spend | spend-ignore | normal | slow | silent | crash | grandchild | ignore-term | term-spawn | error | recover-429 | fail-429
 import { spawn } from "node:child_process";
 import { appendFileSync, existsSync, renameSync, truncateSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -62,6 +62,11 @@ if (mode === "turn-env") {
   writeFileSync(join(dir, "turn_env.txt"), v ?? "-");
   if (v) writeFileSync(join(dir, "turn_steer.json"), JSON.stringify({ at: 4343, turn: Number(v) }));
   msg("FINAL REPORT: turn env"); out({ type: "agent_end" }); process.exit(0);
+}
+// tool-env: records APEX_TOOL_LIMIT in <job dir>/tool_env.txt ("-" when unset), then a final report, exit 0.
+if (mode === "tool-env") {
+  writeFileSync(join(process.env.APEX_AGENT_JOB_DIR, "tool_env.txt"), process.env.APEX_TOOL_LIMIT ?? "-");
+  msg("FINAL REPORT: tool env"); out({ type: "agent_end" }); process.exit(0);
 }
 // xval-truncate: big stderr, then stderr.log is truncated to 0; small progress after that, then the result (F2).
 // xval-rotate: big stderr, then stderr.log is renamed away (missing for 600 ms); a new small stderr.log grows (F2).
