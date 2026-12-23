@@ -769,3 +769,47 @@ def test_codex_usage_skips_a_big_file_and_an_old_rotated_file(jr, monkeypatch):
     monkeypatch.setattr(jr, "TELEMETRY_MAX_BYTES", 10)
     assert jr.codex_usage(0) is None                                    # each file too big: no file read
     assert live.exists()
+
+
+def test_xval_cost_time_join_leaves_a_session_of_two_windows_with_no_job(jr, tmp_path, monkeypatch):
+    """xval jrgl P2: 2 jobs with no session id and windows that overlap; the first job took the two sessions."""
+    monkeypatch.delenv("APEX_TELEMETRY", raising=False)
+    _prices(jr, tmp_path)
+    t0 = 1_000_000_000_000
+    _job(jr, "w1", cwd=WT + "w1", started=str(t0))
+    _job(jr, "w2", cwd=WT + "w2", started=str(t0))
+    _xval(jr, "x1", "apexjob/w1", t0 + 10, "GO\n", ended=t0 + 60_000)       # window 0 s to 60 s
+    _xval(jr, "x2", "apexjob/w2", t0 + 30_000, "GO\n", ended=t0 + 90_000)   # window 30 s to 90 s
+    s = t0 / 1000
+    _tel(jr, [_trow("only1", s + 10, 100, 0, 0, model=SOL), _trow("both-a", s + 40, 1_000, 0, 0, model=SOL),
+              _trow("both-b", s + 50, 1_000, 0, 0, model=SOL), _trow("only2", s + 80, 200, 0, 0, model=SOL)])
+    jr.build()
+    r = _rows(jr)
+    assert (r["w1"]["xval_requests"], r["w1"]["xval_tokens_in"]) == (1, 100)
+    assert (r["w2"]["xval_requests"], r["w2"]["xval_tokens_in"]) == (1, 200)
+
+
+def test_xval_cost_refuses_a_count_or_a_price_that_is_not_possible(jr, tmp_path, monkeypatch):
+    """xval jrgl P2: tokens_in 1e100 got into a row, and a price of -15 gave a cost of USD -15."""
+    monkeypatch.delenv("APEX_TELEMETRY", raising=False)
+    t0 = 1_000_000_000_000
+    _job(jr, "w1", cwd=WT + "w1", started=str(t0))
+    _xval(jr, "x1", "apexjob/w1", t0 + 10, "GO\n")
+    _stderr(jr, "x1", "ffff6666-0000-0000-0000-000000000001")
+    s = t0 / 1000
+    _tel(jr, [_trow("ffff6666-0000-0000-0000-000000000001", s + 1, 1e100, 0, 0, model=SOL),
+              _trow("ffff6666-0000-0000-0000-000000000001", s + 2, -5, -5, -5, model=SOL),
+              _trow("ffff6666-0000-0000-0000-000000000001", s + 3, 1_000_000, 400_000, 1_000, model=SOL)])
+    for cost, want in (({"input": -15, "output": 60, "cacheRead": 1.5}, None), ({"input": 15, "output": 1e9}, None),
+                       ({"input": 15, "output": 60, "cacheRead": "x"}, None), ({"input": 15, "output": 60, "cacheRead": -1}, None),
+                       ({"input": 15, "output": 60}, 0.6 * 15 + 0.4 * 15 + 0.06),          # no cacheRead: the input price
+                       ({"input": 15, "output": 60, "cacheRead": 1.5}, 0.6 * 15 + 0.4 * 1.5 + 0.06)):
+        _prices(jr, tmp_path, models=((SOL, cost),))
+        jr.build()
+        w1 = _rows(jr)["w1"]
+        assert (w1["xval_requests"], w1["xval_tokens_in"], w1["xval_tokens_cached"], w1["xval_tokens_out"]) == (3, 600_000, 400_000, 1_000)
+        assert w1["xval_usd_est"] == (pytest.approx(want) if want is not None else None), cost
+    for bad in ("{not json", "[]", json.dumps({"providers": []}), json.dumps({"providers": {"p": {"models": [7, {"id": 3}]}}})):
+        (tmp_path / "models.json").write_text(bad)                  # a bad price table through the real reader (P3)
+        jr.build()
+        assert _rows(jr)["w1"]["xval_usd_est"] is None and _rows(jr)["w1"]["xval_tokens_in"] == 600_000

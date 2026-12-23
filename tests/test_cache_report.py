@@ -196,3 +196,6 @@ def test_codex_row_fresh_is_tokens_in_less_cache_read():
     assert s["read_tokens"] == 800 + 5000 + 99 + 100
     assert cr.fresh_tokens({"client": "codex", "tokens_in": None, "cache_read_tokens": None}) == 0
     assert cr.fresh_tokens({"client": "claude-code", "tokens_in": 7, "cache_read_tokens": 3}) == 7
+    # xval jrgl P2: a client value that is not text gave a TypeError (unhashable)
+    assert cr.fresh_tokens({"client": [], "tokens_in": 7, "cache_read_tokens": 3}) == 7
+    assert cr.fresh_tokens({"client": {"a": 1}, "endpoint_id": "openai", "tokens_in": 7, "cache_read_tokens": 3}) == 4

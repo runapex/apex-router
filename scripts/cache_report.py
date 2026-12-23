@@ -81,7 +81,8 @@ def fresh_tokens(rec: dict) -> float:
     """Uncached input tokens of a row. A row of a client in CACHE_IN_TOKENS_IN_CLIENTS (or of the openai endpoint)
     holds the cached tokens in tokens_in: they are subtracted (never below 0)."""
     tin = _num(rec.get("tokens_in"))
-    if rec.get("client") in CACHE_IN_TOKENS_IN_CLIENTS or rec.get("endpoint_id") == "openai":
+    client = rec.get("client")                 # a value that is not text (a list in a bad row) is no client
+    if (isinstance(client, str) and client in CACHE_IN_TOKENS_IN_CLIENTS) or rec.get("endpoint_id") == "openai":
         return max(0.0, tin - _num(rec.get("cache_read_tokens")))
     return tin
 

@@ -373,6 +373,20 @@ XVAL_PRICE_AS = "it-entra-gpt-6.1-sol"
 TELEMETRY_MAX_BYTES = 500 * 1024 * 1024      # a telemetry file above this is not read
 STDERR_HEAD = 16384                           # the codex header is at the start of stderr.log
 TIME_SLACK_S = 2.0
+TOKENS_MAX = 10 ** 10                        # tokens of one request above this are not a count (xval jrgl P2)
+PRICE_MAX = 10 ** 4                          # USD for each 1 M tokens above this is not a price
+
+
+def _count_tok(v) -> float:
+    """A token count of one telemetry row: a number from 0 to TOKENS_MAX, else 0."""
+    n = _num(v)
+    return n if n is not None and 0 <= n <= TOKENS_MAX else 0
+
+
+def _price(v) -> float | None:
+    """A price of the table: a number from 0 to PRICE_MAX, else None (a negative price gave a negative cost)."""
+    n = _num(v)
+    return n if n is not None and 0 <= n <= PRICE_MAX else None
 SESSION_LINE_RE = re.compile(r"^session id: ([0-9A-Za-z][0-9A-Za-z-]{7,63})[ \t\r]*$", re.M)
 CODEX_ROW_RE = re.compile(r'"client"\s*:\s*"codex"')
 
@@ -418,7 +432,7 @@ def codex_usage(since_s: float) -> dict[str, dict] | None:
                     sid, ts = _token(r.get("session_id"), ID_RE), _num(r.get("ts"))
                     if not isinstance(sid, str) or ts is None or ts < since_s:
                         continue
-                    tin, cached, tout = (max(0, _num(r.get(k)) or 0) for k in ("tokens_in", "cache_read_tokens", "tokens_out"))
+                    tin, cached, tout = (_count_tok(r.get(k)) for k in ("tokens_in", "cache_read_tokens", "tokens_out"))
                     cached = min(cached, tin)
                     s = out.setdefault(sid, {"n": 0, "in": 0, "cached": 0, "out": 0, "first": ts, "model": None})
                     s["n"] += 1
@@ -455,11 +469,11 @@ def price_usd(model, n_in: float, cached: float, out: float, prices: dict) -> tu
         src, c = f"as:{XVAL_PRICE_AS}", prices.get(XVAL_PRICE_AS)
     if not isinstance(c, dict):
         return None, None
-    pin, pout = _num(c.get("input")), _num(c.get("output"))
-    pcr = _num(c.get("cacheRead"))
-    if pin is None or pout is None:
+    pin, pout = _price(c.get("input")), _price(c.get("output"))
+    pcr = _price(c.get("cacheRead")) if c.get("cacheRead") is not None else pin
+    if pin is None or pout is None or pcr is None:      # a bad price gives no cost, not a wrong cost
         return None, None
-    return (n_in * pin + cached * (pin if pcr is None else pcr) + out * pout) / 1e6, src
+    return (n_in * pin + cached * pcr + out * pout) / 1e6, src
 
 
 def xval_costs(jobs: dict[str, tuple[dict, Path]], prices_path: Path | None = None) -> dict[str, dict] | None:
@@ -475,16 +489,26 @@ def xval_costs(jobs: dict[str, tuple[dict, Path]], prices_path: Path | None = No
         return None
     prices = load_prices(prices_path) if usage else {}
     claimed = {s for s in sids.values() if s}
+
+    def window(x):
+        lo = starts[x] / 1000 - TIME_SLACK_S
+        hi = (_num(jobs[x][0].get("ended")) or _num(jobs[x][0].get("last_event")) or starts[x]) / 1000 + TIME_SLACK_S
+        return lo, hi
+    # A codex session with no job by id, whose start is in the time window of 2 or more jobs with no session id,
+    # goes to no job (xval jrgl P2: the first job took the cost of the two).
+    timed = [x for x in starts if not sids[x]]
+    hits: dict[str, list[str]] = {}
+    for x in timed:
+        lo, hi = window(x)
+        for s, u in usage.items():
+            if s not in claimed and lo <= u["first"] <= hi:
+                hits.setdefault(s, []).append(x)
     out: dict[str, dict] = {}
     for x in sorted(starts, key=lambda k: (starts[k], k)):
         if sids[x]:
             got, join = [usage[sids[x]]] if sids[x] in usage else [], "session"
-        else:          # no session id in the job files: the codex sessions that started in the time window of the job
-            lo = starts[x] / 1000 - TIME_SLACK_S
-            hi = (_num(jobs[x][0].get("ended")) or _num(jobs[x][0].get("last_event")) or starts[x]) / 1000 + TIME_SLACK_S
-            pick = [s for s, u in usage.items() if s not in claimed and lo <= u["first"] <= hi]
-            claimed.update(pick)
-            got, join = [usage[s] for s in pick], "time"
+        else:          # no session id in the job files: the codex sessions that started in the time window of this job only
+            got, join = [usage[s] for s, xs in hits.items() if xs == [x]], "time"
         if not got:
             continue
         n_in, cached, tout = (sum(u[k] for u in got) for k in ("in", "cached", "out"))
