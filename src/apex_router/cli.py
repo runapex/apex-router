@@ -162,6 +162,10 @@ def main(argv=None) -> int:
         # Local store of scripts and notes that agents use again; use log has no argument or script text.
         from .playbook import main as _playbook
         return _playbook(raw[1:])
+    if raw[:1] == ["notes"]:
+        # Notes store: facts about a repo for the next worker jobs (NOTE lines of the reports, coordinator accepts).
+        from .notes import main as _notes
+        return _notes(raw[1:])
     if raw[:1] == ["preflight"]:
         # Pre-analysis before a build: earlier fault types, jobs and review rounds for the files. Read only.
         from .preflight import main as _preflight
@@ -387,6 +391,8 @@ def main(argv=None) -> int:
                                        "against two baselines; `brief-value fit|report [--json]`", add_help=False)
     sub.add_parser("playbook", help="local store of scripts and notes that agents use again; "
                                     "`playbook list|find|show|add|note|run|index|report [--json]`", add_help=False)
+    sub.add_parser("notes", help="notes store: facts about a repo for the next worker jobs; "
+                                 "`notes collect|list|accept|retire|add|show [--json]`", add_help=False)
     sub.add_parser("review-gate", help="advisory review gate (ACCEPT/HOLD) + review-loop records, no text; "
                                        "`review-gate record|tests|regress|post-go|check|report`", add_help=False)
     sub.add_parser("telemetry-reservoir", help="stratified sample of proxy telemetry kept before "

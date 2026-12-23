@@ -258,6 +258,17 @@ def _job_outcomes_section(home: Path | None = None) -> str:
         return f"  (unavailable: {type(e).__name__})"
 
 
+def _notes_section() -> str:
+    """Notes store: add the NOTE lines of the worker jobs that ended in the last 3 days as candidates. Counts only
+    (no note text). The coordinator accepts a candidate by hand. No model call. Never raises."""
+    try:
+        from . import notes
+        res = notes.cmd_collect(days=3)
+        return "  " + " ".join(f"{k}={v}" for k, v in res.items())
+    except Exception as e:  # noqa: BLE001
+        return f"  (unavailable: {type(e).__name__})"
+
+
 def _job_record_section() -> str:
     """Build the job record (one row for each pi job: spawn arm, run, outcome label, git outcome) and show the
     outcome by route arm and by thinking arm for the last 30 days. No model call, no text. Never raises."""
@@ -342,6 +353,9 @@ def run(*, now: float | None = None) -> str:
 
     parts.append("### job outcome labels (pi sub-agent jobs)")
     parts.append(_job_outcomes_section())
+
+    parts.append("### notes collect (NOTE lines of worker jobs -> candidates)")
+    parts.append(_notes_section())
 
     parts.append("### job record (outcome by route arm and thinking arm, 30 days)")
     parts.append(_job_record_section())

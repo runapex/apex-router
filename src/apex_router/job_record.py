@@ -25,11 +25,17 @@ Outside sources (design section 10):
                 ``xval_tokens_in`` (not cached), ``xval_tokens_cached``, ``xval_tokens_out``, ``xval_usd_est``,
                 ``xval_price_src``, ``xval_join`` (session or time). Absent when the telemetry cannot be read.
 
+Search phase (no model call): ``search_turns`` = the count of assistant turns before the first file change of the job
+(tool ``write`` or ``edit``, or a bash command that writes a file), from ``events.jsonl``. ``first_change``: the job
+made a file change (with no change, ``search_turns`` is the count of all assistant turns). ``search_src``: ``events``,
+or ``none`` when the file is missing, bad or above EVENTS_MAX_BYTES (then no ``search_turns``). A job in a final
+state is read one time: the next build takes the fields from the old row.
+
 Privacy: a row holds ids, enums, counts and numbers. No brief, answer, path, commit subject or file name.
 The folder of a job is stored as a short hash (``cwd_key``), for grouping only.
 
 Usage:  apex-router job-record build  [--json]
-        apex-router job-record report [--by route_arm|think_arm|turn_arm|tool_arm|model|agent|xclass|end|git|pred_test_oracle|pred_xclass]
+        apex-router job-record report [--by route_arm|think_arm|turn_arm|tool_arm|notes_arm|model|agent|xclass|end|git|pred_test_oracle|pred_xclass]
                                        [--since DAYS] [--json]
         apex-router job-record units  [--since DAYS] [--min-n N] [--all] [--json]
 """
@@ -70,7 +76,7 @@ FIX_RE = re.compile(r"^\s*(?:fix|bugfix|hotfix|revert)\b|\bregression\b|^\s*Reve
 REVERTS_RE = re.compile(r"This reverts commit ([0-9a-f]{7,40})")
 SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
 GIT_CLASSES = ("no_commit", "not_merged", "reverted", "fixed_later", "kept")
-BY = ("route_arm", "think_arm", "turn_arm", "tool_arm", "model", "agent", "xclass", "end", "git", "pred_test_oracle", "pred_xclass")
+BY = ("route_arm", "think_arm", "turn_arm", "tool_arm", "notes_arm", "model", "agent", "xclass", "end", "git", "pred_test_oracle", "pred_xclass")
 
 # The no-text rule is ENFORCED, not assumed (xval waf6): a string goes to a row only when it has the form of an
 # enum word or an id. A space, a path or a sentence gives None. A model id and a labeler id may have one "/".
@@ -98,7 +104,7 @@ def _token(v, pattern: re.Pattern = TOKEN_RE):
 # meta.json fields copied when they pass _token (enums, numbers and ids only)
 META_FIELDS = ("route_arm", "route_eligible", "think_arm", "turn_arm", "turn_steer_at", "tool_arm", "parent_model",
                "brief_steps", "brief_chars", "resumes", "resume_cause", "no_resume", "pred_xclass", "pred_test_oracle", "pred_task_type",
-               "pred_source")
+               "pred_source", "notes_arm", "notes_n")
 
 
 # Port of briefSize (integrations/pi/lib/briefsize.ts). A numbered step is a line that starts with a number and
@@ -539,8 +545,92 @@ def xval_cost_fields(ids, costs: dict[str, dict] | None) -> dict:
             "xval_join": joins.pop() if len(joins) == 1 else "mixed"}
 
 
+# ---- search phase: assistant turns before the first file change ---------------------------------------
+
+EVENTS_MAX_BYTES = 200 * 1024 * 1024      # an events.jsonl above this is not read
+_EV_TYPE_RE = re.compile(r'^\{\s*"type"\s*:\s*"(message_end|tool_execution_start)"')
+_HEREDOC_BODY_RE = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1[^\n]*\n(.*?)(?:\n\2[ \t]*(?=\n|$)|\Z)", re.S)
+_QUOTED_RE = re.compile(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"")
+# a redirect to a file (not to /dev/null and not to a file descriptor), tee, in-place edit, file copy or move, a patch
+_SHELL_WRITE_RE = re.compile(r"(?:^|[^0-9&<>=-])>>?\s*(?!&|/dev/null\b)[^\s|;&<>]"
+                             r"|(?:^|[\s;|&(])(?:tee|cp|mv|install|touch|patch|truncate)\s"
+                             r"|(?:^|[\s;|&(])(?:sed|perl|ruby)\s+(?:-[A-Za-z]*\s+)*-[A-Za-z]*i"
+                             r"|(?:^|[\s;|&(])git\s+(?:apply|am|checkout\s+--|restore)\b")
+# a script body (heredoc) that writes a file
+_SCRIPT_WRITE_RE = re.compile(r"\bopen\([^)]*,\s*['\"](?:w|a|x|wb|ab|r\+|w\+)['\"]|\.write_(?:text|bytes)\(|\bfs\.writeFileSync\b"
+                              r"|\bshutil\.(?:copy|copyfile|copy2|move)\(")
+
+
+def bash_writes(cmd) -> bool:
+    """True when a bash command writes a file (a heuristic: redirect, tee, cp, mv, sed -i, a script that opens a
+    file for writing). The bodies of heredocs and quoted strings are not read as shell."""
+    if not isinstance(cmd, str):
+        return False
+    bodies = [m.group(3) for m in _HEREDOC_BODY_RE.finditer(cmd)]
+    shell = _QUOTED_RE.sub("S", _HEREDOC_BODY_RE.sub(lambda m: m.group(0).split("\n", 1)[0] + "\n", cmd))
+    return bool(_SHELL_WRITE_RE.search(shell) or any(_SCRIPT_WRITE_RE.search(b) for b in bodies))
+
+
+def _file_change(ev: dict) -> bool:
+    name = ev.get("toolName")
+    if name in ("write", "edit"):
+        return True
+    args = ev.get("args")
+    return name == "bash" and isinstance(args, dict) and bash_writes(args.get("command"))
+
+
+def search_phase(path: Path) -> dict:
+    """{"search_src": "events", "search_turns": n, "first_change": bool} from one events.jsonl, or
+    {"search_src": "none"} when the file is missing, a symlink, above EVENTS_MAX_BYTES or has no assistant turn.
+    A bad line is skipped. Never raises."""
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > EVENTS_MAX_BYTES:
+            return {"search_src": "none"}
+        turns, seen = 0, False
+        with path.open(encoding="utf-8", errors="replace") as f:
+            for line in f:
+                m = _EV_TYPE_RE.match(line)
+                if not m:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                if m.group(1) == "message_end":
+                    msg = ev.get("message")
+                    if isinstance(msg, dict) and msg.get("role") == "assistant":
+                        turns += 1
+                        seen = True
+                elif _file_change(ev):
+                    # the turn of the first change is not a search turn
+                    return {"search_src": "events", "search_turns": max(0, turns - 1), "first_change": True}
+        if not seen:
+            return {"search_src": "none"}
+        return {"search_src": "events", "search_turns": turns, "first_change": False}
+    except Exception:  # noqa: BLE001 — a bad events file gives no field, it does not stop the build
+        return {"search_src": "none"}
+
+
+SEARCH_FIELDS = ("search_src", "search_turns", "first_change")
+
+
+def _search_from_row(prev: dict) -> dict | None:
+    """The search fields of an old row, when it was computed for a job in a final state."""
+    if prev.get("search_src") not in ("events", "none") or prev.get("end") in (None, "open"):
+        return None
+    if prev["search_src"] == "none":
+        return {"search_src": "none"}
+    n, fc = prev.get("search_turns"), prev.get("first_change")
+    if not (isinstance(n, int) and not isinstance(n, bool) and 0 <= n <= 10 ** 6 and isinstance(fc, bool)):
+        return None
+    return {"search_src": "events", "search_turns": n, "first_change": fc}
+
+
 def record(meta: dict, run: dict | None, label: dict | None, git: dict | None,
-           out: dict | None = None, xval: dict | None = None, xcost: dict | None = None) -> dict:
+           out: dict | None = None, xval: dict | None = None, xcost: dict | None = None,
+           search: dict | None = None) -> dict:
     argv = [str(a) for a in meta.get("argv") or []]
     usage = meta.get("usage") if isinstance(meta.get("usage"), dict) else {}
     started, ended = _num(meta.get("started")), _num(meta.get("ended"))
@@ -600,6 +690,11 @@ def record(meta: dict, run: dict | None, label: dict | None, git: dict | None,
             row[k] = _token(v)
         elif k.startswith("xval_"):
             row[k] = _num(v)
+    if search and search.get("search_src") in ("events", "none"):
+        row["search_src"] = search["search_src"]
+        n, fc = search.get("search_turns"), search.get("first_change")
+        if search["search_src"] == "events" and isinstance(n, int) and not isinstance(n, bool) and isinstance(fc, bool):
+            row["search_turns"], row["first_change"] = n, fc
     # branch_key: a hash of the job branch (a job in a job worktree only). The chain key of the reward check:
     # two jobs in one worktree folder with two branches are two chains (xval z4r1). No branch name in the record.
     b = job_branch(meta)
@@ -628,7 +723,7 @@ def build(now: float | None = None) -> dict:
     rows: list[dict] = []
     replay: list[dict] = []
     jobs: list[tuple] = []
-    examined = 0
+    examined = events_read = 0
     for jid, meta in sorted(metas.items(), key=lambda kv: -(_num(kv[1].get("created")) or 0)):
         if meta.get("kind") != "pi":
             continue
@@ -646,16 +741,20 @@ def build(now: float | None = None) -> dict:
             xv = xvals.join(meta)
         except Exception:  # noqa: BLE001 — a bad xval meta must not stop the build
             xv = None
-        jobs.append((jid, meta, git, xv))
+        search = _search_from_row(prev) if end_class(meta) != "open" else None
+        if search is None:
+            events_read += 1
+            search = search_phase(scan[jid][1] / "events.jsonl")
+        jobs.append((jid, meta, git, xv, search))
     # xval cost: one read of the telemetry for the xval jobs that join a worker job
-    need = {x for _j, _m, _g, xv in jobs for x in (xv or {}).get("ids") or () if x in scan}
+    need = {x for _j, _m, _g, xv, _s in jobs for x in (xv or {}).get("ids") or () if x in scan}
     try:
         costs = xval_costs({x: scan[x] for x in need}) if need else {}
     except Exception:  # noqa: BLE001 — bad telemetry or a bad price table must not stop the build: no cost fields
         costs = None
-    for jid, meta, git, xv in jobs:
+    for jid, meta, git, xv, search in jobs:
         xc = xval_cost_fields((xv or {}).get("ids"), costs)
-        (replay if is_replay(meta) else rows).append(record(meta, runs.get(jid), labels.get(jid), git, outside.get(jid), xv, xc))
+        (replay if is_replay(meta) else rows).append(record(meta, runs.get(jid), labels.get(jid), git, outside.get(jid), xv, xc, search))
     LABELS.mkdir(parents=True, exist_ok=True)
     for part, path in ((rows, OUT), (replay, REPLAY_OUT)):
         part.sort(key=lambda r: (r.get("ts") or 0, r["id"]))
@@ -665,7 +764,8 @@ def build(now: float | None = None) -> dict:
             "git_examined": examined, "with_outside_label": sum(1 for r in rows if r.get("outcome_out")),
             "with_xval": sum(1 for r in rows if r.get("xval_rounds")), "xval_reads": xvals.reads,
             "xval_jobs_joined": len(need), "xval_jobs_with_cost": len(costs) if costs is not None else None,
-            "with_xval_cost": sum(1 for r in rows if r.get("xval_requests")), "path": str(OUT)}
+            "with_xval_cost": sum(1 for r in rows if r.get("xval_requests")), "events_read": events_read,
+            "with_search": sum(1 for r in rows if r.get("search_turns") is not None), "path": str(OUT)}
 
 
 # ---- report --------------------------------------------------------------------------------------------
@@ -703,6 +803,7 @@ def report(by: str = "route_arm", since_days: float | None = None, now: float | 
             "cost_median": round(_median(cost), 3) if cost else None,
             "cost_per_success": round(lab_cost / ok, 2) if ok else None,
             "turns_median": _median([r["turns"] for r in rs if isinstance(r.get("turns"), (int, float))]),
+            "search_median": _median([r["search_turns"] for r in rs if _is_num(r.get("search_turns"))]),
             "git_n": len(git),
             "git_kept": round(sum(1 for r in git if r["git"] == "kept") / len(git), 3) if git else None,
             "git_bad": sum(1 for r in git if r["git"] in ("reverted", "fixed_later")),
@@ -714,12 +815,13 @@ def format_report(rep: dict) -> str:
     by = rep["by"]
     f = lambda v, spec="%.2f": "-" if v is None else spec % v   # noqa: E731
     lines = [f"job record: {rep['jobs']} jobs" + (f", last {rep['since_days']:g} days" if rep["since_days"] is not None else "") + f", by {by}",
-             f"{'agent':<12}{by:<30}{'n':>5}{'lab':>5}{'succ':>6}{'part':>6}{'fail':>6}{'$med':>8}{'$/succ':>8}{'turns':>6}{'git n':>6}{'kept':>6}{'bad':>4}"]
+             f"{'agent':<12}{by:<30}{'n':>5}{'lab':>5}{'succ':>6}{'part':>6}{'fail':>6}{'$med':>8}{'$/succ':>8}{'turns':>6}{'git n':>6}{'kept':>6}{'bad':>4}{'search':>7}"]
     for g in rep["groups"]:
         lines.append(f"{g['agent'][:11]:<12}{str(g[by])[:29]:<30}{g['n']:>5}{g['labelled']:>5}{f(g['success']):>6}{f(g['partial']):>6}{f(g['fail']):>6}"
-                     f"{f(g['cost_median']):>8}{f(g['cost_per_success']):>8}{f(g['turns_median'], '%.0f'):>6}{g['git_n']:>6}{f(g['git_kept']):>6}{g['git_bad']:>4}")
+                     f"{f(g['cost_median']):>8}{f(g['cost_per_success']):>8}{f(g['turns_median'], '%.0f'):>6}{g['git_n']:>6}{f(g['git_kept']):>6}{g['git_bad']:>4}"
+                     f"{f(g['search_median'], '%.0f'):>7}")
     lines.append("succ/part/fail: share of the labelled jobs (judge model). git: commits of the job in the main branch; "
-                 "bad = reverted or fixed later (no model). A group below 30 jobs is not evidence.")
+                 "bad = reverted or fixed later (no model). search: median assistant turns before the first file change. A group below 30 jobs is not evidence.")
     return "\n".join(lines)
 
 

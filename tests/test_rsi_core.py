@@ -44,7 +44,11 @@ def _lever(rep, name):
 
 def test_registry(rc):
     names = [lv["name"] for lv in rc.LEVERS]
-    assert names == ["scout", "worker_test", "heavy", "think", "turn", "tool", "brief_xclass"]
+    assert names == ["scout", "worker_test", "heavy", "think", "turn", "tool", "notes", "brief_xclass"]
+    notes = next(lv for lv in rc.LEVERS if lv["name"] == "notes")
+    assert (notes["kind"], notes["field"], notes["arms"], notes["scope"]) == ("arm", "notes_arm", ("notes-on", "notes-off"), ("worker",))
+    assert [t({"notes_arm": "notes-on"}) for t in notes["_tests"]] == [True, False]
+    assert [t({"notes_arm": "notes-off"}) for t in notes["_tests"]] == [False, True]
     turn = next(lv for lv in rc.LEVERS if lv["name"] == "turn")
     assert (turn["kind"], turn["field"], turn["arms"]) == ("arm", "turn_arm", ("turn-steer", "turn-keep"))
     tool = next(lv for lv in rc.LEVERS if lv["name"] == "tool")
@@ -555,3 +559,35 @@ def test_reward_check_chains_xval_cost_from_the_widest_row(rc):
     assert "chains xval cost (estimate, proxy telemetry): chains with cost 1 of 3  xval usd 6.00  usd/GO with xval 8.00" in out
     for v in BAD:
         assert rc.reward_check([{**_wt("aaaa", 1, "success", 1, "GO", 1.0), "xval_usd_est": v}])["chains"]["xval_usd_est"] == 0
+
+
+# ---- graded reward and search turns (lever notes) ---------------------------------------------------------
+
+def test_reward_grades_xval_rounds_and_follows_the_source_order(rc):
+    x = lambda **k: {"xval_first": k.pop("first", "GO"), **k}   # noqa: E731
+    assert rc.reward(x(xval_go_round=1, xval_last="GO")) == 1.0
+    assert rc.reward(x(first="NO-GO", xval_go_round=2, xval_last="GO")) == 0.5
+    assert rc.reward(x(first="NO-GO", xval_go_round=3, xval_last="GO")) == 0.0
+    assert rc.reward(x(xval_go_round=1, xval_last="NO-GO")) == 0.0           # a later round took the GO back
+    assert rc.reward(x(first="NO-GO", xval_go_round=None, xval_last="NO-GO")) == 0.0
+    assert rc.reward(x(xval_go_round=True, xval_last="GO")) == 0.0           # a bool is no round
+    assert rc.reward({"git": "kept", "xval_first": "NO-GO"}) == 1.0           # git comes first
+    assert rc.reward({"git": "reverted", "xval_first": "GO", "xval_go_round": 1, "xval_last": "GO"}) == 0.0
+    gpt = {"model": "m-claude", "outcome_out": "success", "labeler_out": "it-entra-gpt-6.1-sol/guide-v1"}
+    assert rc.reward(gpt) == 1.0 and rc.reward({**gpt, "outcome_out": "partial"}) == 0.0
+    assert rc.reward({}) is None and rc.reward({"git": "no_commit"}) is None
+
+
+def test_status_shows_reward_and_search_turns_for_each_arm(rc):
+    rows = [{"id": f"a{i}", "ts": 1e12, "agent": "worker", "notes_arm": "notes-on", "xval_first": "GO", "xval_go_round": 1,
+             "xval_last": "GO", "search_turns": i} for i in range(3)]
+    rows += [{"id": "b0", "ts": 1e12, "agent": "worker", "notes_arm": "notes-off", "xval_first": "NO-GO", "xval_go_round": 2,
+              "xval_last": "GO", "search_turns": 9}, {"id": "b1", "ts": 1e12, "agent": "worker", "notes_arm": "notes-off"}]
+    rep = rc.status(rows, now=2e9)
+    e = _lever(rep, "notes")
+    on, off = e["arms"]
+    assert (on["reward_n"], on["reward_mean"], on["search_turns_median"]) == (3, 1.0, 1)
+    assert (off["reward_n"], off["reward_mean"], off["search_turns_median"], off["search_n"]) == (1, 0.5, 9, 1)
+    assert e["level"] == "L1"                                                  # the level gates did not change
+    text = rc.format_status(rep)
+    assert "rew" in text and "search" in text
