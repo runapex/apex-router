@@ -195,7 +195,7 @@ def level(lever: dict, ev: dict) -> tuple[str, str]:
 
 
 NUM_LIMIT = 1e15                     # a number above this is not a cost in USD and not a time in ms
-_NUM_FIELDS = ("cost_usd", "ts")
+_NUM_FIELDS = ("cost_usd", "ts", "xval_usd_est")
 
 
 def _clean(r: dict) -> dict:
@@ -246,13 +246,19 @@ def _chains(rows: list[dict]) -> dict:
         last = widest.get("xval_last") if widest.get("xval_last") in XVAL_VALUES else None
         first = min(rs, key=lambda r: (jr._ts_ms(r), jr._key(r.get("id"))))
         cost = sum(r["cost_usd"] for r in rs if jr._is_num(r.get("cost_usd")))
-        chains.append({"rounds": n_max, "last": last, "first_success": first.get("outcome") == "success", "cost": cost})
+        # xval cost (estimate from the proxy telemetry): the widest row joins all the xval jobs of the chain
+        xusd = widest.get("xval_usd_est")
+        xusd = xusd if jr._is_num(xusd) and xusd >= 0 else None
+        chains.append({"rounds": n_max, "last": last, "first_success": first.get("outcome") == "success", "cost": cost, "xval": xusd})
     total = sum(c["cost"] for c in chains)
+    xtotal = sum(c["xval"] for c in chains if c["xval"] is not None)
     n_go = sum(1 for c in chains if c["last"] == "GO")
     n_ok = sum(1 for c in chains if c["first_success"])
     return {"n": len(chains), "last_go": n_go, "last_no_go": sum(1 for c in chains if c["last"] == "NO-GO"),
             "first_label_success": n_ok, "rounds_median": jr._median([c["rounds"] for c in chains]),
-            "usd": round(total, 2), "usd_per_go": _div(total, n_go), "usd_per_label_success": _div(total, n_ok)}
+            "usd": round(total, 2), "usd_per_go": _div(total, n_go), "usd_per_label_success": _div(total, n_ok),
+            "xval_cost_n": sum(1 for c in chains if c["xval"] is not None), "xval_usd_est": round(xtotal, 2),
+            "usd_per_go_with_xval": _div(total + xtotal, n_go)}
 
 
 def _safe_test(test, r) -> bool:
@@ -297,6 +303,8 @@ def format_reward_check(rc: dict) -> list[str]:
     lines.append(f"  chains: n {c['n']}  last GO {c['last_go']}  last NO-GO {c['last_no_go']}  first label success {c['first_label_success']}"
                  f"  rounds median {f(c['rounds_median'], '%.1f')}  usd {c['usd']:.2f}  usd/GO {f(c['usd_per_go'], '%.2f')}"
                  f"  usd/label success {f(c['usd_per_label_success'], '%.2f')}")
+    lines.append(f"  chains xval cost (estimate, proxy telemetry): chains with cost {c['xval_cost_n']} of {c['n']}"
+                 f"  xval usd {c['xval_usd_est']:.2f}  usd/GO with xval {f(c['usd_per_go_with_xval'], '%.2f')}")
     lines.append("  coverage: " + "  ".join(f"{e['lever']} n {e['n']} git_repo {e['git_repo']} xval {e['xval_first']}" for e in rc["coverage"]))
     lines.append("  chain cost counts the pi jobs of the worktree only; the work of the main session is not counted.")
     return lines

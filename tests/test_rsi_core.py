@@ -470,7 +470,8 @@ def test_reward_check_chains(rc):
     ]
     c = rc.reward_check(rows)["chains"]
     assert c == {"n": 3, "last_go": 1, "last_no_go": 1, "first_label_success": 2, "rounds_median": 2,
-                 "usd": 20.0, "usd_per_go": 20.0, "usd_per_label_success": 10.0}
+                 "usd": 20.0, "usd_per_go": 20.0, "usd_per_label_success": 10.0,
+                 "xval_cost_n": 0, "xval_usd_est": 0, "usd_per_go_with_xval": 20.0}
 
 
 def test_reward_check_division_by_zero_and_empty(rc):
@@ -478,7 +479,8 @@ def test_reward_check_division_by_zero_and_empty(rc):
     assert (c["n"], c["usd"], c["usd_per_go"], c["usd_per_label_success"]) == (1, 5.0, None, None)
     w = rc.reward_check([])
     assert w["chains"] == {"n": 0, "last_go": 0, "last_no_go": 0, "first_label_success": 0, "rounds_median": None,
-                           "usd": 0, "usd_per_go": None, "usd_per_label_success": None}
+                           "usd": 0, "usd_per_go": None, "usd_per_label_success": None,
+                           "xval_cost_n": 0, "xval_usd_est": 0, "usd_per_go_with_xval": None}
     assert w["review"]["success"] == {"go": 0, "n": 0, "share": None, "ci": None}
     assert all(e["n"] == 0 for e in w["coverage"]) and rc.reward_check(None) == w
 
@@ -531,3 +533,21 @@ def test_new_fields_do_not_change_levels_next_or_ledger(rc):
     assert [(e["lever"], e["level"], e["next"]) for e in a["levers"]] == [(e["lever"], e["level"], e["next"]) for e in b["levers"]]
     assert rc.ledger_rows(a, {}, now=2e9) == rc.ledger_rows(b, {}, now=2e9)
     assert a["levers"] == b["levers"]
+
+
+def test_reward_check_chains_xval_cost_from_the_widest_row(rc):
+    rows = [
+        # chain a: the widest row (3 rounds) holds the xval cost of all rounds; the row with 1 round is not added
+        {**_wt("aaaa", 1, "success", 3, "GO", 2.0), "xval_usd_est": 6.0}, {**_wt("aaaa", 2, "fail", 1, "GO", 3.0), "xval_usd_est": 2.0},
+        # chain b: no telemetry, no xval cost
+        _wt("bbbb", 5, "fail", 2, "NO-GO", 4.0),
+        # chain c: a bad xval cost is not counted
+        {**_wt("cccc", 1, "success", 1, "GO", 1.0), "xval_usd_est": -5.0},
+    ]
+    c = rc.reward_check(rows)["chains"]
+    assert (c["usd"], c["usd_per_go"]) == (10.0, 5.0)
+    assert (c["xval_cost_n"], c["xval_usd_est"], c["usd_per_go_with_xval"]) == (1, 6.0, 8.0)
+    out = "\n".join(rc.format_reward_check(rc.reward_check(rows)))
+    assert "chains xval cost (estimate, proxy telemetry): chains with cost 1 of 3  xval usd 6.00  usd/GO with xval 8.00" in out
+    for v in BAD:
+        assert rc.reward_check([{**_wt("aaaa", 1, "success", 1, "GO", 1.0), "xval_usd_est": v}])["chains"]["xval_usd_est"] == 0

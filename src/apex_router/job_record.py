@@ -21,6 +21,9 @@ Outside sources (design section 10):
   outcome:xval  the xval jobs (``kind`` xval) with the ``branch`` of the job, created after the job started ->
                 ``xval_first`` (GO or NO-GO of the earliest one with a verdict), ``xval_rounds`` (count). The job
                 has a branch only in a worktree: ``git_branch``, else ``apexjob/<last folder of cwd>``.
+  xval cost     the proxy telemetry rows of the codex sessions of these xval jobs -> ``xval_requests``,
+                ``xval_tokens_in`` (not cached), ``xval_tokens_cached``, ``xval_tokens_out``, ``xval_usd_est``,
+                ``xval_price_src``, ``xval_join`` (session or time). Absent when the telemetry cannot be read.
 
 Privacy: a row holds ids, enums, counts and numbers. No brief, answer, path, commit subject or file name.
 The folder of a job is stored as a short hash (``cwd_key``), for grouping only.
@@ -352,11 +355,168 @@ class XvalIndex:
         vs = [self.verdict(xid, d) for _c, xid, d in xs]
         hits = [v for v in vs if v]
         go = next((i + 1 for i, v in enumerate(vs) if v == "GO"), None)
-        return {"first": hits[0] if hits else None, "rounds": len(xs), "last": hits[-1] if hits else None, "go_round": go}
+        return {"first": hits[0] if hits else None, "rounds": len(xs), "last": hits[-1] if hits else None, "go_round": go,
+                "ids": [xid for _c, xid, _d in xs]}
+
+
+# ---- xval cost: the proxy telemetry rows of the codex session of an xval job -----------------------------
+#
+# An xval job runs `codex`; its meta.json has usage.cost 0. The proxy writes one telemetry row for each request
+# (client "codex", session_id = the codex session id). The job prints the codex session id in stderr.log
+# ("session id: <uuid>"). Join: session id first; with no session id, the codex sessions that started in the
+# time window of the job (xval_join "time"). For client codex, tokens_in holds the cached tokens too:
+# not cached = tokens_in - cache_read_tokens. Price: ~/.pi/agent/models.json (USD for each 1 M tokens); a model
+# with no entry uses the entry of XVAL_PRICE_AS (xval_price_src "as:<model>"). Numbers and ids only.
+
+PRICE_TABLE = Path.home() / ".pi" / "agent" / "models.json"
+XVAL_PRICE_AS = "it-entra-gpt-6.1-sol"
+TELEMETRY_MAX_BYTES = 500 * 1024 * 1024      # a telemetry file above this is not read
+STDERR_HEAD = 16384                           # the codex header is at the start of stderr.log
+TIME_SLACK_S = 2.0
+SESSION_LINE_RE = re.compile(r"^session id: ([0-9A-Za-z][0-9A-Za-z-]{7,63})[ \t\r]*$", re.M)
+CODEX_ROW_RE = re.compile(r'"client"\s*:\s*"codex"')
+
+
+def xval_session(d: Path) -> str | None:
+    """The codex session id in the head of stderr.log of an xval job, or None."""
+    try:
+        with (d / "stderr.log").open(errors="replace") as f:
+            m = SESSION_LINE_RE.search(f.read(STDERR_HEAD))
+    except OSError:
+        return None
+    return m.group(1) if m else None
+
+
+def _telemetry_files() -> list[Path]:
+    from .telemetry_path import telemetry_files, telemetry_path
+    return telemetry_files(telemetry_path(), None)
+
+
+def codex_usage(since_s: float) -> dict[str, dict] | None:
+    """session id -> {n, in (not cached), cached, out, first (ts), model} of the codex rows at or after since_s.
+    Each file is read one time, by line. A rotated file older than since_s and a file above TELEMETRY_MAX_BYTES
+    are not read. None when no telemetry file could be read."""
+    out: dict[str, dict] = {}
+    seen: set = set()
+    ok = False
+    for p in _telemetry_files():
+        try:
+            st = p.stat()
+            if (st.st_dev, st.st_ino) in seen or st.st_size > TELEMETRY_MAX_BYTES or st.st_mtime < since_s:
+                continue
+            seen.add((st.st_dev, st.st_ino))
+            with p.open(encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if not CODEX_ROW_RE.search(line):
+                        continue
+                    try:
+                        r = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(r, dict) or r.get("client") != "codex" or r.get("ev") == "hb":
+                        continue
+                    sid, ts = _token(r.get("session_id"), ID_RE), _num(r.get("ts"))
+                    if not isinstance(sid, str) or ts is None or ts < since_s:
+                        continue
+                    tin, cached, tout = (max(0, _num(r.get(k)) or 0) for k in ("tokens_in", "cache_read_tokens", "tokens_out"))
+                    cached = min(cached, tin)
+                    s = out.setdefault(sid, {"n": 0, "in": 0, "cached": 0, "out": 0, "first": ts, "model": None})
+                    s["n"] += 1
+                    s["in"] += tin - cached
+                    s["cached"] += cached
+                    s["out"] += tout
+                    s["first"] = min(s["first"], ts)
+                    s["model"] = s["model"] or _token(r.get("model_requested") or r.get("model_resolved"), ID_RE)
+            ok = True
+        except OSError:
+            continue
+    return out if ok else None
+
+
+def load_prices(path: Path | None = None) -> dict[str, dict]:
+    """model id -> {input, output, cacheRead} (USD for each 1 M tokens). A bad file gives {}."""
+    try:
+        data = json.loads(Path(path or PRICE_TABLE).read_text())
+        prices = {}
+        for prov in (data.get("providers") or {}).values():
+            for m in (prov.get("models") or []) if isinstance(prov, dict) else []:
+                c = m.get("cost") if isinstance(m, dict) else None
+                if isinstance(c, dict) and isinstance(m.get("id"), str):
+                    prices.setdefault(m["id"], c)
+        return prices
+    except (OSError, ValueError, AttributeError, TypeError):
+        return {}
+
+
+def price_usd(model, n_in: float, cached: float, out: float, prices: dict) -> tuple[float | None, str | None]:
+    """(USD, source). source: "table", "as:<XVAL_PRICE_AS>", or None when no price is known."""
+    src, c = "table", prices.get(model) if isinstance(model, str) else None
+    if c is None:
+        src, c = f"as:{XVAL_PRICE_AS}", prices.get(XVAL_PRICE_AS)
+    if not isinstance(c, dict):
+        return None, None
+    pin, pout = _num(c.get("input")), _num(c.get("output"))
+    pcr = _num(c.get("cacheRead"))
+    if pin is None or pout is None:
+        return None, None
+    return (n_in * pin + cached * (pin if pcr is None else pcr) + out * pout) / 1e6, src
+
+
+def xval_costs(jobs: dict[str, tuple[dict, Path]], prices_path: Path | None = None) -> dict[str, dict] | None:
+    """xval id -> {n, in, cached, out, usd, src, join} for each xval job of ``jobs`` with 1 or more telemetry rows.
+    None when no telemetry file could be read."""
+    starts = {x: _num(m.get("started")) or _num(m.get("created")) for x, (m, _d) in jobs.items()}
+    starts = {x: s for x, s in starts.items() if s is not None}
+    if not starts:
+        return {}
+    sids = {x: xval_session(jobs[x][1]) for x in starts}
+    usage = codex_usage(min(starts.values()) / 1000 - 3600)
+    if usage is None:
+        return None
+    prices = load_prices(prices_path) if usage else {}
+    claimed = {s for s in sids.values() if s}
+    out: dict[str, dict] = {}
+    for x in sorted(starts, key=lambda k: (starts[k], k)):
+        if sids[x]:
+            got, join = [usage[sids[x]]] if sids[x] in usage else [], "session"
+        else:          # no session id in the job files: the codex sessions that started in the time window of the job
+            lo = starts[x] / 1000 - TIME_SLACK_S
+            hi = (_num(jobs[x][0].get("ended")) or _num(jobs[x][0].get("last_event")) or starts[x]) / 1000 + TIME_SLACK_S
+            pick = [s for s, u in usage.items() if s not in claimed and lo <= u["first"] <= hi]
+            claimed.update(pick)
+            got, join = [usage[s] for s in pick], "time"
+        if not got:
+            continue
+        n_in, cached, tout = (sum(u[k] for u in got) for k in ("in", "cached", "out"))
+        usd, src = None, None
+        for u in got:
+            p, s = price_usd(u["model"], u["in"], u["cached"], u["out"], prices)
+            if p is None:
+                usd, src = None, None
+                break
+            usd, src = (usd or 0) + p, s if src in (None, s) else "mixed"
+        out[x] = {"n": sum(u["n"] for u in got), "in": n_in, "cached": cached, "out": tout, "usd": usd, "src": src, "join": join}
+    return out
+
+
+def xval_cost_fields(ids, costs: dict[str, dict] | None) -> dict:
+    """The xval_* cost fields of a worker row: the sum over its joined xval jobs that have telemetry rows.
+    {} when there is no telemetry or no joined xval job with rows."""
+    got = [costs[x] for x in ids or () if costs and x in costs]
+    if not got:
+        return {}
+    usds = [c["usd"] for c in got]
+    srcs = {c["src"] for c in got}
+    joins = {c["join"] for c in got}
+    return {"xval_requests": sum(c["n"] for c in got), "xval_tokens_in": sum(c["in"] for c in got),
+            "xval_tokens_cached": sum(c["cached"] for c in got), "xval_tokens_out": sum(c["out"] for c in got),
+            "xval_usd_est": round(sum(usds), 4) if None not in usds else None,
+            "xval_price_src": (srcs.pop() if len(srcs) == 1 else "mixed") if None not in usds else None,
+            "xval_join": joins.pop() if len(joins) == 1 else "mixed"}
 
 
 def record(meta: dict, run: dict | None, label: dict | None, git: dict | None,
-           out: dict | None = None, xval: dict | None = None) -> dict:
+           out: dict | None = None, xval: dict | None = None, xcost: dict | None = None) -> dict:
     argv = [str(a) for a in meta.get("argv") or []]
     usage = meta.get("usage") if isinstance(meta.get("usage"), dict) else {}
     started, ended = _num(meta.get("started")), _num(meta.get("ended"))
@@ -411,6 +571,11 @@ def record(meta: dict, run: dict | None, label: dict | None, git: dict | None,
         row["xval_last"] = xval.get("last") if xval.get("last") in XVAL_VERDICTS else None
         g = xval.get("go_round")
         row["xval_go_round"] = g if isinstance(g, int) and not isinstance(g, bool) and 1 <= g <= 10 ** 6 else None
+    for k, v in (xcost or {}).items():
+        if k in ("xval_price_src", "xval_join"):
+            row[k] = _token(v)
+        elif k.startswith("xval_"):
+            row[k] = _num(v)
     # branch_key: a hash of the job branch (a job in a job worktree only). The chain key of the reward check:
     # two jobs in one worktree folder with two branches are two chains (xval z4r1). No branch name in the record.
     b = job_branch(meta)
@@ -438,6 +603,7 @@ def build(now: float | None = None) -> dict:
     xvals = XvalIndex(scan)
     rows: list[dict] = []
     replay: list[dict] = []
+    jobs: list[tuple] = []
     examined = 0
     for jid, meta in sorted(metas.items(), key=lambda kv: -(_num(kv[1].get("created")) or 0)):
         if meta.get("kind") != "pi":
@@ -456,7 +622,16 @@ def build(now: float | None = None) -> dict:
             xv = xvals.join(meta)
         except Exception:  # noqa: BLE001 — a bad xval meta must not stop the build
             xv = None
-        (replay if is_replay(meta) else rows).append(record(meta, runs.get(jid), labels.get(jid), git, outside.get(jid), xv))
+        jobs.append((jid, meta, git, xv))
+    # xval cost: one read of the telemetry for the xval jobs that join a worker job
+    need = {x for _j, _m, _g, xv in jobs for x in (xv or {}).get("ids") or () if x in scan}
+    try:
+        costs = xval_costs({x: scan[x] for x in need}) if need else {}
+    except Exception:  # noqa: BLE001 — bad telemetry or a bad price table must not stop the build: no cost fields
+        costs = None
+    for jid, meta, git, xv in jobs:
+        xc = xval_cost_fields((xv or {}).get("ids"), costs)
+        (replay if is_replay(meta) else rows).append(record(meta, runs.get(jid), labels.get(jid), git, outside.get(jid), xv, xc))
     LABELS.mkdir(parents=True, exist_ok=True)
     for part, path in ((rows, OUT), (replay, REPLAY_OUT)):
         part.sort(key=lambda r: (r.get("ts") or 0, r["id"]))
@@ -464,7 +639,9 @@ def build(now: float | None = None) -> dict:
             _write_rows(part, path)
     return {"replay_jobs": len(replay), "jobs": len(rows), "with_label": sum(1 for r in rows if r.get("outcome")), "with_git": sum(1 for r in rows if r.get("git")),
             "git_examined": examined, "with_outside_label": sum(1 for r in rows if r.get("outcome_out")),
-            "with_xval": sum(1 for r in rows if r.get("xval_rounds")), "xval_reads": xvals.reads, "path": str(OUT)}
+            "with_xval": sum(1 for r in rows if r.get("xval_rounds")), "xval_reads": xvals.reads,
+            "xval_jobs_joined": len(need), "xval_jobs_with_cost": len(costs) if costs is not None else None,
+            "with_xval_cost": sum(1 for r in rows if r.get("xval_requests")), "path": str(OUT)}
 
 
 # ---- report --------------------------------------------------------------------------------------------
