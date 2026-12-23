@@ -458,7 +458,7 @@ def format_report(m: dict) -> str:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="apex-router brief-value", description="Value model for briefs (shadow, report only).")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name, hlp in (("fit", "fit on the oldest 70 %, test on the newest 30 %, write labels/brief_value.json"),
+    for name, hlp in (("fit", "fit on the oldest 70 %%, test on the newest 30 %%, write labels/brief_value.json"),
                       ("report", "show labels/brief_value.json")):
         p = sub.add_parser(name, help=hlp)
         p.add_argument("--json", action="store_true")

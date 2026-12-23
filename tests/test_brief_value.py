@@ -287,3 +287,11 @@ def test_nightly_run_has_the_section_after_rsi_core_and_goes_on(bv, monkeypatch)
     out = nightly.run(now=0.0)
     assert "### brief value model (shadow, report only)\n  (unavailable: ZeroDivisionError)" in out
     assert out.index("(unavailable: ZeroDivisionError)") < out.index("### judge drift probe") < out.index("<sb>")
+
+
+def test_help_does_not_crash(capsys):
+    """Metrics check 2026-12-23: `brief-value --help` gave a ValueError (a plain percent sign in a help text)."""
+    from apex_router import brief_value
+    with pytest.raises(SystemExit) as e:
+        brief_value.main(["--help"])
+    assert e.value.code == 0 and "70 %" in capsys.readouterr().out
