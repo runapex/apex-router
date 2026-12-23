@@ -142,6 +142,7 @@ DEFAULTS: dict = {
         "worker_think_medium": 0.5,
         "worker_turn_steer": 0.5,
         "worker_tool_limit": 0.5,
+        "worker_notes": 0.5,
     },
     # USD per 1M tokens: uncached input, cache-hit input, output. Claude: platform.claude.com
     # pricing, read 2026-10-17. DeepSeek: api-docs pricing at PEAK, read 2026-10-17.
