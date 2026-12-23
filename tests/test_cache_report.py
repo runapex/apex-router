@@ -179,3 +179,23 @@ def test_offload_saved_derived_from_flags_when_field_absent():
     out = cr.summarize_offload_roi(recs, now_ts=cr.OFFLOAD_ERA_CUTOVER_TS + 2 * DAY, days=30)
     assert out["by_lane"]["codegen"]["frontier_tokens_saved"] == 42
     assert out["by_lane"]["codegen"]["offload_positive"] is True
+
+
+# ------------------------------------------------- cached tokens inside tokens_in ----
+def test_codex_row_fresh_is_tokens_in_less_cache_read():
+    rows = [
+        {"ts": NOW - 10, "client": "codex", "endpoint_id": "openai", "session_id": "c",
+         "tokens_in": 1000, "cache_read_tokens": 800, "tokens_out": 10},
+        {"ts": NOW - 10, "client": "claude-code", "endpoint_id": "anthropic", "session_id": "a",
+         "tokens_in": 50, "cache_read_tokens": 5000, "tokens_out": 10},
+        {"ts": NOW - 10, "client": "codex", "session_id": "c", "tokens_in": 10, "cache_read_tokens": 99},  # bad: never below 0
+        {"ts": NOW - 10, "client": "other", "endpoint_id": "openai", "tokens_in": 300, "cache_read_tokens": 100},
+    ]
+    s = cr.summarize_cache(rows, now_ts=NOW, days=7)
+    assert s["fresh_tokens"] == 200 + 50 + 0 + 200
+    assert s["read_tokens"] == 800 + 5000 + 99 + 100
+    assert cr.fresh_tokens({"client": "codex", "tokens_in": None, "cache_read_tokens": None}) == 0
+    assert cr.fresh_tokens({"client": "claude-code", "tokens_in": 7, "cache_read_tokens": 3}) == 7
+    # xval jrgl P2: a client value that is not text gave a TypeError (unhashable)
+    assert cr.fresh_tokens({"client": [], "tokens_in": 7, "cache_read_tokens": 3}) == 7
+    assert cr.fresh_tokens({"client": {"a": 1}, "endpoint_id": "openai", "tokens_in": 7, "cache_read_tokens": 3}) == 4

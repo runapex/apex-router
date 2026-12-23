@@ -1042,3 +1042,60 @@ A candidate needs 3 or more calls (`--min`) in 2 or more sessions. The order is 
 
 `mine` prints counts only and writes no file. `--show` prints the text of one sample to the terminal.
 
+
+## xval cost
+
+An xval job runs `codex` with a GPT model. Its `meta.json` has `usage.cost` 0.
+`apex-router job-record build` gets the tokens of the review from the proxy telemetry and writes an estimated cost.
+
+### Join
+
+| Step | Source | Value |
+|---|---|---|
+| 1 | `stderr.log` of the xval job (first 16 KB) | line `session id: <uuid>` (the codex session id) |
+| 2 | `~/.apex/telemetry.jsonl` and `telemetry.jsonl.<N>` | rows with `client` `codex` and this `session_id` |
+| 3 | no session id in the job files | the codex sessions that started in the time window of the job; `xval_join` is `time` |
+
+A worker row gets the sum over its joined xval jobs (the xval jobs of its branch, created after it started).
+The xval jobs of the main session (no worker branch) get no row.
+
+### Fields of a worker row
+
+| Field | Value |
+|---|---|
+| `xval_requests` | count of telemetry rows (no heartbeat) |
+| `xval_tokens_in` | input tokens not cached: `tokens_in` less `cache_read_tokens` |
+| `xval_tokens_cached` | `cache_read_tokens` |
+| `xval_tokens_out` | `tokens_out` |
+| `xval_usd_est` | estimated USD; `null` when no price is known |
+| `xval_price_src` | `table`, `as:it-entra-gpt-6.1-sol` (the model has no entry), or `mixed` |
+| `xval_join` | `session`, `time` or `mixed` |
+
+Price: `~/.pi/agent/models.json`, `providers.<name>.models[].cost` (USD for each 1 M tokens: `input`, `cacheRead`, `output`).
+A missing or bad telemetry file does not stop the build. The fields are then absent.
+The build reads each telemetry file one time, by line. It does not read a file above 500 MB or a rotated file older than the oldest joined xval job.
+
+### Reward check
+
+`apex-router rsi status` shows one line `chains xval cost (estimate, proxy telemetry)`.
+
+| Value | Meaning |
+|---|---|
+| `chains with cost` | chains with an `xval_usd_est` on the widest row |
+| `xval usd` | sum of `xval_usd_est` of the widest row of each chain |
+| `usd/GO with xval` | (pi cost of the chains + xval usd) / chains with last verdict GO |
+
+### Measured (2026-12-23, last 7 days)
+
+| Value | Result |
+|---|---|
+| xval jobs | 257 |
+| xval jobs with a session id and 1 or more telemetry rows | 257 (100 %) |
+| requests | 2,481 |
+| input not cached / cached / output | 11.1 M / 78.2 M / 1.2 M |
+| estimated cost (model `it-entra-gpt-6-astra`, price as `it-entra-gpt-6.1-sol`) | USD 356.69 |
+
+### Cache report
+
+`scripts/cache_report.py` counts a `codex` row (or a row of the endpoint `openai`) as fresh = `tokens_in` less `cache_read_tokens`.
+For this client, `tokens_in` holds the cached tokens too. Before this correction, the report counted them two times.

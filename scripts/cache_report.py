@@ -71,6 +71,22 @@ def is_request(rec: dict) -> bool:
     return rec.get("ev") != "hb"
 
 
+# Clients that count the cached tokens inside `tokens_in` (the OpenAI usage form: prompt_tokens holds
+# cached_tokens). For such a row, fresh input = tokens_in - cache_read_tokens. The Anthropic form (claude-code)
+# counts them apart. Measured 2026-12-23: codex 2,865 rows, tokens_in 97.1 M, cache_read 84.3 M.
+CACHE_IN_TOKENS_IN_CLIENTS = frozenset({"codex"})
+
+
+def fresh_tokens(rec: dict) -> float:
+    """Uncached input tokens of a row. A row of a client in CACHE_IN_TOKENS_IN_CLIENTS (or of the openai endpoint)
+    holds the cached tokens in tokens_in: they are subtracted (never below 0)."""
+    tin = _num(rec.get("tokens_in"))
+    client = rec.get("client")                 # a value that is not text (a list in a bad row) is no client
+    if (isinstance(client, str) and client in CACHE_IN_TOKENS_IN_CLIENTS) or rec.get("endpoint_id") == "openai":
+        return max(0.0, tin - _num(rec.get("cache_read_tokens")))
+    return tin
+
+
 def cost_usd(read: float, write: float, fresh: float, out: float) -> float:
     """Modeled dollar cost of a token mix under the caching price schedule."""
     return (read * READ_MULT + write * WRITE_MULT + fresh * FRESH_MULT) * BASE_IN_PER_TOKEN \
@@ -106,7 +122,7 @@ def summarize_cache(records, *, now_ts: float, days: float, top_n: int = 10) -> 
             tmax = ts if tmax is None else max(tmax, ts)
         read = _num(rec.get("cache_read_tokens"))
         write = _num(rec.get("cache_write_tokens"))
-        fresh = _num(rec.get("tokens_in"))
+        fresh = fresh_tokens(rec)
         out = _num(rec.get("tokens_out"))
         tot["read"] += read
         tot["write"] += write
