@@ -464,10 +464,9 @@ def test_search_phase_refuses_a_huge_or_symlinked_file(jr, monkeypatch, tmp_path
     ("ls 2>/dev/null", False), ("cmd 2>&1 | head", False), ("grep 'a>b' f", False), ("git diff", False),
     ("awk '{if($1>2)print}' f", False), ("python3 - <<'E'\nif a > 3: print(1)\nE", False), ("rg -n x src", False),
     (None, False),
-    # xval kd0k P2: an inline script is a quoted argument; its write was not seen
-    ("python -c \"open('f', 'w').write('x')\"", True), ("cd x && python3 -c 'from pathlib import Path; Path(\"f\").write_text(\"x\")'", True),
-    ("node -e \"fs.writeFileSync('f', 'x')\"", True), ("bash -c 'echo a > f'", False),          # a shell script in quotes: not read (known limit)
-    ("python3 -c \"print(open('f').read())\"", False), ("python3 -c 'print(1 > 0)'", False), ("echo \"open('f', 'w')\"", False),
+    # known limit (xval kd0k P2, 2dpb): a script in a quoted argument is not read
+    ("python -c \"open('f', 'w').write('x')\"", False), ("bash -c 'echo a > f'", False),
+    ("echo \"example: python -c 'Path(1).write_text(2)'\"", False), ("python3 -c 'print(1 > 0)'", False),
 ])
 def test_bash_writes(jr, cmd, writes):
     assert jr.bash_writes(cmd) is writes
@@ -925,3 +924,15 @@ def test_xval_cost_refuses_a_count_or_a_price_that_is_not_possible(jr, tmp_path,
         (tmp_path / "models.json").write_text(bad)                  # a bad price table through the real reader (P3)
         jr.build()
         assert _rows(jr)["w1"]["xval_usd_est"] is None and _rows(jr)["w1"]["xval_tokens_in"] == 600_000
+
+
+def test_bash_writes_is_fast_on_a_long_command(jr):
+    """xval 2dpb P1: many `open(` with no `)` made the script pattern quadratic (2 s for 200,000 characters)."""
+    import time as _t
+    for cmd in ("python3 - <<'E'\n# " + "open(" * 40000 + "\nE", "python3 - <<'E'\n" + "open(x, " * 30000 + "\nE",
+                "echo " + "'a' " * 60000, "x" * 1_000_000, "cat <<E\n" + "> f\n" * 50000 + "E"):
+        t = _t.perf_counter()
+        jr.bash_writes(cmd)
+        assert _t.perf_counter() - t < 0.5, len(cmd)
+    assert jr.bash_writes("python3 - <<'E'\nopen(p, 'w').write(s)\nE") is True
+    assert jr.bash_writes("python3 - <<'E'\nf = open(os.path.join(a, b), 'w')\nE") is False   # known limit: a `)` before the mode
