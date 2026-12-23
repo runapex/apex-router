@@ -158,9 +158,69 @@ Decisions P, D1, D2 and D3 of 2026-12-22 are still open.
 | R1.1 cold mask | built, on by default (`APEX_COLDMASK=0` is the off switch) | no value yet: needs a session that continues after 60 minutes |
 | R1.2 tool output limit | built; test arm `tool-limit` against `tool-keep` for worker jobs; off in a main session unless `APEX_TOOL_LIMIT` is set | no value yet |
 | R2.1 notes arm | built; arm `notes-on` against `notes-off` for worker jobs in a repo with active notes | no value yet. Base value: median `search_turns` 7 (973 worker jobs). |
-| R1.3, R1.4, R1.5, R2.2, R2.3, Phase 3, Phase 4 | open | |
+| R1.5 shorter review input | built (2026-12-23): arm `ctx-lean` against `ctx-full`, share 0.5, off switch `APEX_XVAL_LEAN=0` | First input of one real review: 6,597 tokens (`ctx-lean`) against 15,656 (`ctx-full`). No verdict numbers yet. See section 6b. |
+| R1.4 lower effort for search work | not built; see section 6c | no cache-safe way inside a job; the scout jobs are too small a cost |
+| D6 local bench | done: `docs/research/2026-12-24-local-bench.md` | keep `ornith-1.5:9b` and `nomic-embed-text` |
+| Larger paired replay | running: design section 14 of `2026-12-21-rsi-core.md` | result in section 15 of that page |
+| R1.3, R2.2, R2.3, Phase 3, Phase 4 | open | |
 
 The arms get their first jobs after `/reload` in the open sessions. `apex-router rsi status` shows the levers `tool` and `notes` (level L1, 0 jobs).
+
+## 6b. R1.5: what makes the input of a review (measured 2026-12-23)
+
+Source: 266 codex rollouts of the last 7 days (`~/.codex/sessions`), joined to `xval_runs.jsonl`.
+
+| Measure for each review (median) | Value |
+|---|---|
+| Requests | 9 |
+| Input of the first request | 16,400 tokens, 0 from the cache |
+| Fresh input, all requests | 41,800 tokens |
+| Cached input, all requests | 234,000 tokens |
+| Output | 4,500 tokens (2,200 are reasoning) |
+| Tool output | 74,000 characters in 16 tool calls |
+
+| Part of the first request (one-word prompt, codex 0.146.1) | Tokens |
+|---|---|
+| All | 14,535 |
+| Skill list (25 skills of the caller) | 3,923 |
+| Plugins | 237 |
+| Multi agent | 161 |
+| Web search tool | about 4,200 |
+| Rest (base instructions, shell tools) | about 6,000 |
+
+| Tool output by kind | Share of characters |
+|---|---|
+| File read | 30.4 % |
+| Skill file (785 reads of `cross-validate-codex/SKILL.md` in 249 reviews) | 23.8 % |
+| Search | 17.0 % |
+| `git show` and `git diff` | 20.5 % |
+| Other | 8.3 % |
+
+Findings:
+1. The task text is about 1,000 tokens. The other 15,400 tokens of the first request are the same for each review, and each later request sends them again.
+2. The reviewer read the skill file of the caller in 249 of 266 reviews. That file tells the caller how to start a review. It is no input for the reviewer.
+3. 21 of 5,835 tool calls were web searches.
+4. The first request of a review gets a cache hit only when another review started a short time before.
+
+Change: the arm `ctx-lean` removes the skill list, the plugins, the multi-agent tools and the web search tool. Web search stays when the prompt has a URL.
+The estimate of the saving for each review is 20 % to 30 % of the cost units (fresh + 0.1 x cached + 4 x output). This is an estimate from the parts above, not a measured result.
+
+Decision rule, written before the first lean review: after 40 reviews for each arm, the owner gets the table of `apex-router xval stats` and the reward-check block.
+`ctx-lean` becomes the default only if (a) its median estimated cost is lower by 10 % or more, (b) its share of runs with a final answer is not lower by more than 5 points, and (c) its NO-GO share differs by less than 15 points.
+Limit: the NO-GO share is a check of the reviewer by its own verdicts. It is a guard, not an outside score. The paired replay gives 2 reviews of the same commits; pairs with one review in each arm show if the verdicts agree.
+
+## 6c. R1.4: lower effort for search work (checked 2026-12-23, not built)
+
+| Question | Fact | Source |
+|---|---|---|
+| Can a job change the effort after its search phase and keep the cache? | No. A new top-level effort value can invalidate the cached prefix. | public page "Effort", section on the top-level value |
+| Can the per-message effort change do it? | No. The new level starts at a user turn with new input. A turn with only tool results does not count. A job has one user turn. | public page "Effort per message" (beta `mid-conversation-output-config-2026-07-01`) |
+| Is the per-message change set up here? | No. `supportsMidConvoEffort` is not set for the `foundry` models in `models.json`. It was not tested through the proxy. | `models.json`, pi docs `models-configuration.md` |
+| What is the cost of the scout jobs? | 14 days: 164 jobs, USD 122. Workers: 248 jobs, USD 1,409. | job record |
+| What can a lower-effort arm for scout jobs save? | At the source value of -17 % to -40 %: USD 21 to 49 in 14 days, below 1.5 % of the cost. A scout job has no git or review outcome, so the arm gets no outside score. | estimate |
+
+Decision: no build. The lever `think` (whole-job effort for worker jobs, level L2, 11 more outside results needed) stays the test for lower effort.
+Option for later: the per-message effort change can lower the effort of a main session at a user turn. It needs a test through the proxy first.
 
 ## 7. Limits
 
