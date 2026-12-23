@@ -1362,3 +1362,110 @@ The build reads each telemetry file one time, by line. It does not read a file a
 
 `scripts/cache_report.py` counts a `codex` row (or a row of the endpoint `openai`) as fresh = `tokens_in` less `cache_read_tokens`.
 For this client, `tokens_in` holds the cached tokens too. Before this correction, the report counted them two times.
+
+## xval context arm (`ctx-lean` against `ctx-full`)
+
+`apex-router xval` makes one random draw for each review: `ctx-full` or `ctx-lean`.
+The draw is independent of the bandit arm. It is not a bandit dimension.
+The bandit arms, the bandit state and the bandit reward do not change.
+
+### Why
+
+| Fact (2026-12-23, 266 reviews in 7 days) | Value |
+|---|---|
+| input tokens of the first request | 16,400; each later request sends them again |
+| reviews that read `cross-validate-codex/SKILL.md` (a file for the caller) | 249; 20,000 characters for each review |
+| web search calls | 21 of 5,835 tool calls |
+
+Input tokens of codex 0.146.1 for a one-word prompt:
+
+| Options | Input tokens |
+|---|---|
+| none | 14,535 |
+| `-c skills.include_instructions=false` | 10,612 |
+| plus `--disable plugins` | 10,375 |
+| plus `--disable multi_agent` | 10,214 |
+| plus `-c web_search="disabled"` | about 6,000 |
+
+### Options of `ctx-lean`
+
+`ctx-lean` adds these options after `-c tool_output_token_limit=<N>`:
+
+| Option | Not added when |
+|---|---|
+| `-c skills.include_instructions=false` | the caller sets `skills.include_instructions` |
+| `--disable plugins` | the caller sets `--enable plugins`, `--disable plugins` or `features.plugins` |
+| `--disable multi_agent` | the caller sets `--enable multi_agent`, `--disable multi_agent` or `features.multi_agent` |
+| `-c web_search="disabled"` | the caller sets `web_search` or `--search`, or the prompt (argument or stdin) has `http://` or `https://` |
+
+`ctx-full` adds no option. Its command is the command of before.
+
+### Settings
+
+| Variable | Value | Effect |
+|---|---|---|
+| `APEX_XVAL_LEAN` | not set or empty | share of `ctx-lean` is 0.5 |
+| `APEX_XVAL_LEAN` | 0 to 1 | share of `ctx-lean`; a value out of range is set to 0 or 1 |
+| `APEX_XVAL_LEAN=0` | 0 | off switch: each review is `ctx-full` |
+| `APEX_XVAL_LEAN` | not a number | each review is `ctx-full` |
+
+A fault in the draw or in the options gives `ctx-full`. The review always runs.
+
+### Fields of a run row (`~/.apex-router/xval_runs.jsonl`)
+
+| Field | Value |
+|---|---|
+| `ctx_arm` | `ctx-full` or `ctx-lean` |
+| `first_input` | input tokens of the first request (the first `token_count` of the rollout) |
+| `skill_reads` | tool calls of the rollout with `SKILL.md` in the command |
+| `web_calls` | `web_search_call` items of the rollout |
+
+The row holds no prompt text and no report text. The stderr line `[xval <run>]` and `--dry-run` show `ctx=<arm>` and `ctx_arm`.
+
+### `apex-router xval stats [--days N]`
+
+The command shows the bandit table and one table by `ctx_arm` for the last N days (default 14).
+
+| Column | Value |
+|---|---|
+| `runs` | run rows |
+| `ok` | share of runs with `ok` true (the last `xval feedback` replaces `ok`) |
+| `calls` | median model requests |
+| `first_in` | median `first_input` |
+| `fresh_in` | median `input` less `cached` |
+| `cached` | median `cached` |
+| `output` | median `output` |
+| `cost` | median effective tokens (`cost` of the bandit) |
+| `skill_rd` | mean `skill_reads` |
+
+A row with no `ctx_arm` (a row of before the arm) shows as `-`. It never shows as `ctx-full`.
+
+### Job record and reward check
+
+`apex-router job-record build` writes `xval_ctx_arm` on a worker row with joined xval jobs.
+
+| `xval_ctx_arm` | Meaning |
+|---|---|
+| `ctx-full` or `ctx-lean` | all joined xval jobs have this arm |
+| `mixed` | the arms differ, or 1 or more joined jobs has no arm |
+| absent | no joined xval job has an arm |
+
+Join: the codex session id in `stderr.log` of the xval job is equal to `session_id` of the run row.
+
+`apex-router rsi status` shows the block `xval by ctx_arm` in the reward check. It uses the jobs with 1 or more xval rounds.
+
+| Value | Meaning |
+|---|---|
+| `jobs` | worker jobs with this `xval_ctx_arm` (`-` = no arm) |
+| `reviews` | sum of `xval_rounds` |
+| `usd median` | median `xval_usd_est`; `n` = jobs with a cost |
+| `GO`, `NO-GO`, `no verdict` | share of the jobs by `xval_first` |
+
+### Procedure
+
+1. Run `apex-router xval stats --days 14`.
+2. Compare `first_in`, `fresh_in`, `cost` and `ok` of `ctx-lean` and `ctx-full`.
+3. Run `apex-router job-record build`.
+4. Run `apex-router rsi status --no-ledger`.
+5. Compare `usd median` and the `GO` share of the 2 arms. Use 30 or more jobs in each arm.
+6. To stop the arm, set `APEX_XVAL_LEAN=0` in the environment of the caller.

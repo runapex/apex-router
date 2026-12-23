@@ -595,3 +595,24 @@ def test_status_shows_reward_and_search_turns_for_each_arm(rc):
     assert line["notes-on"][-2:] == ["1.000", "1.0"] and line["notes-off"][-2:] == ["0.500", "9.0"]   # the values, not only the heads
     # a median of 2 counts keeps its fraction (xval kd0k P3: 0.5 showed as 0)
     assert "%.1f" % rc.jr._median([0, 1]) == "0.5"
+
+
+def test_reward_check_ctx_block(rc):
+    rows = (_rows(3, xval_rounds=1, xval_first="GO", xval_ctx_arm="ctx-lean", xval_usd_est=0.5)
+            + _rows(1, xval_rounds=2, xval_first="NO-GO", xval_ctx_arm="ctx-lean", xval_usd_est=1.5)
+            + _rows(2, xval_rounds=1, xval_first=None, xval_ctx_arm="ctx-full")
+            + _rows(1, xval_rounds=1, xval_first="GO", xval_ctx_arm="ctx-full", xval_usd_est=2.0)
+            + _rows(2, xval_rounds=1, xval_first="GO")                                   # old: no arm -> "-"
+            + _rows(1, xval_rounds=1, xval_first="GO", xval_ctx_arm=SECRET)               # bad arm -> "-"
+            + _rows(1, xval_rounds=2, xval_first="GO", xval_ctx_arm="mixed")
+            + _rows(4, xval_ctx_arm="ctx-lean")                                           # no xval round: not counted
+            + _rows(1, xval_rounds=True, xval_ctx_arm="ctx-lean"))                        # bad round count
+    b = {e["ctx_arm"]: e for e in rc.reward_check(rows)["ctx"]}
+    assert list(b) == ["ctx-full", "ctx-lean", "mixed", "-"]
+    assert b["ctx-lean"] == {"ctx_arm": "ctx-lean", "jobs": 4, "reviews": 5, "usd_n": 4, "usd_median": 0.5,
+                             "go_share": 0.75, "no_go_share": 0.25, "no_verdict_share": 0.0}
+    assert (b["ctx-full"]["jobs"], b["ctx-full"]["usd_median"], b["ctx-full"]["no_verdict_share"]) == (3, 2.0, 0.667)
+    assert (b["-"]["jobs"], b["-"]["usd_median"], b["-"]["go_share"]) == (3, None, 1.0)
+    out = "\n".join(rc.format_reward_check(rc.reward_check(rows)))
+    assert "xval by ctx_arm" in out and "ctx-lean  jobs 4  reviews 5" in out and "SECRET" not in out
+    assert rc.reward_check([])["ctx"] == [] and "    none" in rc.format_reward_check(rc.reward_check([]))
