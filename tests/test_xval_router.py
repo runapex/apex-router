@@ -181,3 +181,214 @@ def test_dry_run_and_cli_dispatch(capsys):
     out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert out["category"] == "files" and out["arm"] in xr.ARMS
     assert out["cmd"][:3] == ["codex", "exec", "-c"]
+
+
+# ---- context arm (ctx-full / ctx-lean) ------------------------------------------------------------------
+
+LEAN = ["-c", "skills.include_instructions=false", "--disable", "plugins", "--disable", "multi_agent",
+        "-c", 'web_search="disabled"']
+
+
+def test_lean_share_and_draw(monkeypatch):
+    monkeypatch.delenv(xr.LEAN_ENV, raising=False)
+    assert xr.lean_share() == 0.5
+    rng = random.Random(1)
+    picks = [xr.draw_ctx(rng) for _ in range(2000)]
+    assert 0.45 < picks.count("ctx-lean") / len(picks) < 0.55
+    for raw, want in (("0", "ctx-full"), ("1", "ctx-lean"), ("-3", "ctx-full"), ("7", "ctx-lean")):
+        monkeypatch.setenv(xr.LEAN_ENV, raw)
+        assert {xr.draw_ctx(random.Random(i)) for i in range(200)} == {want}
+    for bad in ("x", "nan", "inf"):
+        monkeypatch.setenv(xr.LEAN_ENV, bad)
+        with pytest.raises(ValueError):
+            xr.draw_ctx()
+
+
+def test_ctx_options_url_and_caller_options():
+    assert xr.ctx_options(["-s", "read-only", "do X"]) == LEAN
+    # a URL in the prompt or on stdin keeps web search on
+    assert xr.ctx_options(["check https://example.com/a"]) == LEAN[:6]
+    assert xr.ctx_options(["-"], "see http://x.test") == LEAN[:6]
+    # an option that the caller sets is not added (each form)
+    assert xr.ctx_options(["-c", "web_search=\"live\"", "p"]) == LEAN[:6]
+    assert xr.ctx_options(["--config=skills.include_instructions=true", "p"]) == LEAN[2:]
+    assert xr.ctx_options(["--enable", "plugins", "-c", "features.multi_agent=true", "p"]) == LEAN[:2] + LEAN[6:]
+    assert xr.ctx_options(["--disable=plugins", "--search", "p"]) == LEAN[:2] + LEAN[4:6]
+    # a prompt text that looks like an option value is not a caller option
+    assert xr.ctx_options(["write about -c web_search=x"]) == LEAN
+
+
+def test_build_command_lean_and_full():
+    cmd, _ = xr.build_command(["-s", "read-only", "do X"], "4000/open", ctx_arm="ctx-lean")
+    assert cmd == ["codex", "exec", "-c", "tool_output_token_limit=4000", *LEAN, "-s", "read-only", "do X"]
+    cmd, _ = xr.build_command(["review", "--uncommitted"], "2000/open", ctx_arm="ctx-lean")
+    assert cmd[4:12] == LEAN and cmd[-2:] == ["review", "--uncommitted"]
+    full, _ = xr.build_command(["do X"], "10000/open", ctx_arm="ctx-full")
+    assert full == xr.build_command(["do X"], "10000/open")[0] == ["codex", "exec", "-c", "tool_output_token_limit=10000", "do X"]
+    # the focus hint still goes on the prompt, not on a lean option
+    cmd, _ = xr.build_command(["do X"], "4000/focused", ctx_arm="ctx-lean")
+    assert cmd[-1].startswith("do X") and xr.FOCUS_HINT in cmd[-1] and cmd[4:12] == LEAN
+
+
+def test_ctx_draw_does_not_change_the_bandit_pick(monkeypatch):
+    picks = {}
+    for share in ("1", "0", "1"):    # the first pass makes the state file (a fresh state has another arm order)
+        monkeypatch.setenv(xr.LEAN_ENV, share)
+        picks[share] = []
+        for i in range(30):
+            import io
+            import contextlib
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                monkeypatch.setattr(xr.sys, "stdin", open("/dev/null"))
+                xr.run(["do X"], dry_run=True, rng=random.Random(i))
+            picks[share].append(json.loads(out.getvalue())["arm"])
+    assert picks["0"] == picks["1"]
+
+
+def test_rollout_metrics_ctx_fields(tmp_path):
+    p = tmp_path / "rollout-x-abc.jsonl"
+    rows = [
+        {"type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {
+            "input_tokens": 16400, "cached_input_tokens": 0, "output_tokens": 10}}}},
+        {"type": "response_item", "payload": {"type": "function_call", "name": "exec_command",
+                                              "arguments": json.dumps({"cmd": "cat ~/.agents/skills/x/SKILL.md"})}},
+        {"type": "response_item", "payload": {"type": "function_call", "name": "exec_command",
+                                              "arguments": json.dumps({"cmd": "rg -n foo src"})}},
+        {"type": "response_item", "payload": {"type": "custom_tool_call", "input": "sed -n 1,9p a/SKILL.md"}},
+        {"type": "response_item", "payload": {"type": "local_shell_call", "action": {"command": ["cat", "SKILL.md"]}}},
+        {"type": "response_item", "payload": {"type": "function_call_output", "output": "SKILL.md text"}},   # output: not a call
+        {"type": "response_item", "payload": {"type": "web_search_call", "status": "completed"}},
+        {"type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {
+            "input_tokens": 40000, "cached_input_tokens": 16000, "output_tokens": 50}}}},
+    ]
+    p.write_text("\n".join(json.dumps(r) for r in rows))
+    m = xr.rollout_metrics(p)
+    assert (m["first_input"], m["skill_reads"], m["web_calls"]) == (16400, 3, 1)
+    p.write_text("")
+    assert (xr.rollout_metrics(p)["first_input"], xr.rollout_metrics(p)["skill_reads"]) == (None, 0)
+
+
+def _fake_codex(tmp_path, monkeypatch, sid="11111111-2222-3333-4444-555555555555"):
+    roll = tmp_path / f"rollout-x-{sid}.jsonl"
+    roll.write_text("\n".join(json.dumps(r) for r in [
+        {"type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {
+            "input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 1}}}},
+        {"type": "response_item", "payload": {"type": "function_call", "arguments": "{\"cmd\":\"cat SKILL.md\"}"}},
+        {"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": "GO"}}]))
+    argv_log = tmp_path / "argv.txt"
+    fake = tmp_path / "codex"
+    fake.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$@\" > '{argv_log}'\necho 'session id: {sid}' >&2\ncat >/dev/null\nexit 0\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("CODEX_BIN", str(fake))
+    monkeypatch.setattr(xr, "find_rollout", lambda s: roll)
+    monkeypatch.setattr(xr.sys, "stdin", open("/dev/null"))
+    return argv_log
+
+
+def test_run_lean_row_fields_and_no_prompt_text(_home, monkeypatch, tmp_path, capfd):
+    argv_log = _fake_codex(tmp_path, monkeypatch)
+    monkeypatch.setenv(xr.LEAN_ENV, "1")
+    assert xr.run(["-s", "read-only", "SECRET-PROMPT check this"]) == 0
+    sent = argv_log.read_text().splitlines()
+    assert sent[3:11] == LEAN
+    raw = (_home / "xval_runs.jsonl").read_text()
+    row = json.loads(raw.splitlines()[-1])
+    assert (row["ctx_arm"], row["first_input"], row["skill_reads"], row["web_calls"]) == ("ctx-lean", 100, 1, 0)
+    assert "SECRET" not in raw and "ctx=ctx-lean" in capfd.readouterr().err
+    monkeypatch.setenv(xr.LEAN_ENV, "0")
+    assert xr.run(["-s", "read-only", "do X"]) == 0
+    assert "skills.include_instructions=false" not in argv_log.read_text()
+    assert json.loads((_home / "xval_runs.jsonl").read_text().splitlines()[-1])["ctx_arm"] == "ctx-full"
+
+
+@pytest.mark.parametrize("fault", ["env", "draw", "options"])
+def test_a_fault_in_the_ctx_arm_gives_ctx_full_and_the_review_runs(_home, monkeypatch, tmp_path, fault):
+    argv_log = _fake_codex(tmp_path, monkeypatch)
+    if fault == "env":
+        monkeypatch.setenv(xr.LEAN_ENV, "not-a-number")
+    elif fault == "draw":
+        monkeypatch.setattr(xr, "draw_ctx", lambda rng=None: (_ for _ in ()).throw(RuntimeError("x")))
+    else:
+        monkeypatch.setenv(xr.LEAN_ENV, "1")
+        monkeypatch.setattr(xr, "ctx_options", lambda *a: (_ for _ in ()).throw(RuntimeError("x")))
+    assert xr.run(["-s", "read-only", "do X"]) == 0
+    sent = argv_log.read_text().splitlines()
+    assert sent[3:5] == ["-s", "read-only"] and sent[5].startswith("do X")   # a focused bandit arm adds the hint
+    assert not any(o in sent for o in LEAN if o not in ("-c", "--disable"))
+    assert json.loads((_home / "xval_runs.jsonl").read_text().splitlines()[-1])["ctx_arm"] == "ctx-full"
+
+
+def test_dry_run_shows_the_ctx_arm(monkeypatch, capsys):
+    monkeypatch.setenv(xr.LEAN_ENV, "1")
+    monkeypatch.setattr(xr.sys, "stdin", open("/dev/null"))
+    assert xr.main(["--dry-run", "-s", "read-only", "do X"]) == 0
+    cap = capsys.readouterr()
+    out = json.loads(cap.out.strip().splitlines()[-1])
+    assert out["ctx_arm"] == "ctx-lean" and out["cmd"][4:12] == LEAN and "ctx=ctx-lean" in cap.err
+
+
+def test_ctx_table_groups_old_rows_as_dash_and_takes_feedback():
+    now = 2e9
+    rows = [
+        {"ts": now - 10, "run_id": "a", "arm": "10000/open", "ctx_arm": "ctx-lean", "ok": True, "calls": 4,
+         "first_input": 6000, "input": 30000, "cached": 20000, "output": 500, "cost": 14000, "skill_reads": 0},
+        {"ts": now - 20, "run_id": "b", "arm": "10000/open", "ctx_arm": "ctx-lean", "ok": True, "calls": 6,
+         "first_input": 6200, "input": 50000, "cached": 30000, "output": 700, "cost": 25800, "skill_reads": 1},
+        {"ts": now - 30, "run_id": "c", "arm": "10000/open", "ctx_arm": "ctx-full", "ok": False, "calls": 9,
+         "first_input": 16400, "input": 90000, "cached": 70000, "output": 900, "cost": 30600, "skill_reads": 2},
+        {"ts": now - 40, "run_id": "d", "arm": "4000/open", "ok": True, "calls": 3},           # old row: no ctx_arm
+        {"ts": now - 50, "run_id": "e", "arm": "4000/open", "ctx_arm": "SECRET", "ok": True},  # bad value
+        {"ts": now - 20 * 86400, "run_id": "f", "arm": "4000/open", "ctx_arm": "ctx-full", "ok": True},  # too old
+        {"ts": now, "run_id": "b", "feedback": "bad"},                                          # feedback row
+        "not a dict",
+    ]
+    tab = {e["ctx_arm"]: e for e in xr.ctx_table(rows, days=14, now=now)}
+    assert list(tab) == ["ctx-full", "ctx-lean", "-"]
+    lean = tab["ctx-lean"]
+    assert (lean["runs"], lean["ok_share"], lean["calls_med"], lean["first_input_med"]) == (2, 0.5, 5, 6100)
+    assert (lean["fresh_input_med"], lean["cached_med"], lean["output_med"], lean["cost_med"], lean["skill_reads_mean"]) == \
+        (15000, 25000, 600, 19900, 0.5)
+    assert tab["ctx-full"]["runs"] == 1 and tab["-"]["runs"] == 2 and tab["-"]["first_input_med"] is None
+    text = "\n".join(xr.format_ctx_table(list(tab.values()), 14))
+    assert "SECRET" not in text and "ctx-lean" in text
+    assert xr.format_ctx_table([], 14)[-1].strip() == "no runs"
+
+
+def test_stats_days_option(_home, capsys):
+    import time as _t
+    (_home / "xval_runs.jsonl").write_text(
+        json.dumps({"ts": _t.time() - 3 * 86400, "run_id": "a", "arm": "10000/open", "ctx_arm": "ctx-lean", "ok": True}) + "\n")
+    assert xr.main(["stats"]) == 0
+    assert "ctx-lean" in capsys.readouterr().out
+    assert xr.main(["stats", "--days", "1"]) == 0
+    out = capsys.readouterr().out
+    assert "last 1 days" in out and "no runs" in out
+    assert xr.main(["stats", "--days=2"]) == 0
+    for bad in (["--days", "x"], ["--days", "0"], ["--days"], ["--bad"]):
+        assert xr.main(["stats", *bad]) == 2
+
+
+def test_rollout_metrics_skips_a_usage_value_that_is_no_object(tmp_path):
+    """xval 66ai P2: `total_token_usage: true` before a valid usage made rollout_metrics raise."""
+    p = tmp_path / "rollout-x-bad.jsonl"
+    rows = [{"type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": bad}}}
+            for bad in (True, 7, "x", [1], None)]
+    rows += [{"type": "event_msg", "payload": {"type": "token_count", "info": bad}} for bad in (True, 7, "x", [1])]
+    rows.append({"type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {
+        "input_tokens": 900, "cached_input_tokens": 100, "output_tokens": 10}}}})
+    p.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    m = xr.rollout_metrics(p)
+    assert (m["calls"], m["first_input"], m["input"], m["cached"]) == (1, 900, 900, 100)
+
+
+def test_ctx_table_takes_a_huge_number(capsys):
+    """xval 66ai P2: an int too large for a float made `xval stats` raise in math.isfinite."""
+    now = 2e9
+    rows = [{"ts": now - 5, "run_id": "a", "arm": "10000/open", "ctx_arm": "ctx-lean", "ok": True, "calls": 10 ** 400,
+             "first_input": 10 ** 400, "input": 10 ** 400, "cached": 5, "output": float("inf"), "cost": float("nan"), "skill_reads": 10 ** 400},
+            {"ts": now - 6, "run_id": "b", "arm": "10000/open", "ctx_arm": "ctx-lean", "ok": True, "calls": 4,
+             "first_input": 6000, "input": 30000, "cached": 20000, "output": 500, "cost": 14000, "skill_reads": 0}]
+    t = xr.ctx_table(rows, now=now)
+    assert t[0]["runs"] == 2 and t[0]["first_input_med"] == 6000 and t[0]["calls_med"] == 4 and t[0]["output_med"] == 500
+    assert xr._med([10 ** 400, True, None, "x", 3]) == 3

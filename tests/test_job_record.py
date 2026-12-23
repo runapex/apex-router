@@ -936,3 +936,62 @@ def test_bash_writes_is_fast_on_a_long_command(jr):
         assert _t.perf_counter() - t < 0.5, len(cmd)
     assert jr.bash_writes("python3 - <<'E'\nopen(p, 'w').write(s)\nE") is True
     assert jr.bash_writes("python3 - <<'E'\nf = open(os.path.join(a, b), 'w')\nE") is False   # known limit: a `)` before the mode
+
+
+# ---- xval ctx: the context arm of the xval_router run row, joined by the codex session id ----------------
+
+def test_xval_ctx_arm_join_by_session(jr, monkeypatch):
+    monkeypatch.delenv("APEX_TELEMETRY", raising=False)
+    t0 = 1_000_000_000_000
+    sid = lambda n: f"cccc0000-0000-0000-0000-00000000000{n}"   # noqa: E731
+    _job(jr, "w1", cwd=WT + "w1", started=str(t0))                 # 1 review, ctx-lean
+    _xval(jr, "x1", "apexjob/w1", t0 + 10, "GO\n")
+    _stderr(jr, "x1", sid(1))
+    _job(jr, "w2", cwd=WT + "w2", started=str(t0))                 # 2 reviews, 2 arms: mixed
+    _xval(jr, "x2", "apexjob/w2", t0 + 10, "NO-GO\n")
+    _xval(jr, "x3", "apexjob/w2", t0 + 20, "GO\n")
+    _stderr(jr, "x2", sid(2))
+    _stderr(jr, "x3", sid(3))
+    _job(jr, "w3", cwd=WT + "w3", started=str(t0))                 # a run row of before the arm: no field
+    _xval(jr, "x4", "apexjob/w3", t0 + 10, "GO\n")
+    _stderr(jr, "x4", sid(4))
+    _job(jr, "w4", cwd=WT + "w4", started=str(t0))                 # 2 reviews, 1 with no arm: mixed, not ctx-full
+    _xval(jr, "x5", "apexjob/w4", t0 + 10, "GO\n")
+    _xval(jr, "x6", "apexjob/w4", t0 + 20, "GO\n")                 # no stderr.log: no session id
+    _stderr(jr, "x5", sid(5))
+    _job(jr, "w5", cwd=WT + "w5", started=str(t0))                 # a bad arm value is no arm
+    _xval(jr, "x7", "apexjob/w5", t0 + 10, "GO\n")
+    _stderr(jr, "x7", sid(7))
+    jr.HOME.mkdir(parents=True, exist_ok=True)
+    jr.XVAL_RUNS.write_text("\n".join([
+        json.dumps({"session_id": sid(1), "arm": "10000/open", "ctx_arm": "ctx-lean"}),
+        json.dumps({"session_id": sid(2), "arm": "10000/open", "ctx_arm": "ctx-lean"}),
+        json.dumps({"session_id": sid(3), "arm": "10000/open", "ctx_arm": "ctx-full"}),
+        json.dumps({"session_id": sid(4), "arm": "10000/open"}),
+        json.dumps({"session_id": sid(5), "arm": "10000/open", "ctx_arm": "ctx-full"}),
+        json.dumps({"session_id": sid(7), "arm": "10000/open", "ctx_arm": SECRET}),
+        json.dumps({"session_id": [], "arm": "10000/open", "ctx_arm": "ctx-lean"}),     # xval 66ai P2: one bad row lost all joins
+        json.dumps({"session_id": sid(1), "arm": "10000/open", "ctx_arm": ["ctx-full"]}),
+        json.dumps({"session_id": {"a": 1}, "ctx_arm": {"b": 2}}),
+        "{bad line \"ctx_arm\"", ""]))
+    res = jr.build()
+    r = _rows(jr)
+    assert r["w1"]["xval_ctx_arm"] == "ctx-lean" and r["w2"]["xval_ctx_arm"] == "mixed"
+    assert "xval_ctx_arm" not in r["w3"] and r["w4"]["xval_ctx_arm"] == "mixed" and "xval_ctx_arm" not in r["w5"]
+    assert res["with_xval_ctx"] == 3 and "SECRET" not in jr.OUT.read_text()
+    assert jr.record({"id": "z"}, None, None, None, xcost={"xval_ctx_arm": SECRET})["xval_ctx_arm"] is None
+
+
+def test_xval_ctx_arm_missing_or_bad_run_log_does_not_stop_build(jr, monkeypatch):
+    monkeypatch.delenv("APEX_TELEMETRY", raising=False)
+    t0 = 1_000_000_000_000
+    _job(jr, "w1", cwd=WT + "w1", started=str(t0))
+    _xval(jr, "x1", "apexjob/w1", t0 + 10, "GO\n")
+    _stderr(jr, "x1", "dddd0000-0000-0000-0000-000000000001")
+    jr.build()                                                     # no run log
+    assert "xval_ctx_arm" not in _rows(jr)["w1"]
+    jr.XVAL_RUNS.mkdir(parents=True)                               # a folder in place of the file
+    jr.build()
+    assert "xval_ctx_arm" not in _rows(jr)["w1"]
+    assert jr.xval_ctx_field(["a", "b"], {"a": "ctx-full", "b": "ctx-full"}) == {"xval_ctx_arm": "ctx-full"}
+    assert jr.xval_ctx_field(["a"], None) == {} and jr.xval_ctx_field(None, {"a": "ctx-lean"}) == {}

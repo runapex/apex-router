@@ -24,6 +24,9 @@ Outside sources (design section 10):
   xval cost     the proxy telemetry rows of the codex sessions of these xval jobs -> ``xval_requests``,
                 ``xval_tokens_in`` (not cached), ``xval_tokens_cached``, ``xval_tokens_out``, ``xval_usd_est``,
                 ``xval_price_src``, ``xval_join`` (session or time). Absent when the telemetry cannot be read.
+  xval ctx      the ``ctx_arm`` of the xval_router run row (``xval_runs.jsonl``) with the codex session id of each
+                joined xval job -> ``xval_ctx_arm``: ctx-full or ctx-lean when all joined jobs have that arm,
+                ``mixed`` else. Absent when no joined job has an arm (a run of before the arm).
 
 Search phase (no model call): ``search_turns`` = the count of assistant turns before the first file change of the job
 (tool ``write`` or ``edit``, or a bash command that writes a file), from ``events.jsonl``. ``first_change``: the job
@@ -60,6 +63,9 @@ RUNS = LABELS / "agent_runs.jsonl"
 OUTCOMES = LABELS / "job_outcomes.jsonl"
 OUTSIDE = LABELS / "job_outcomes_outside.jsonl"   # judge:gpt (a judge of another model family), same row format
 OUT = LABELS / "job_record.jsonl"
+XVAL_RUNS = HOME / "xval_runs.jsonl"              # xval_router run log: session_id -> ctx_arm
+XVAL_RUNS_MAX_BYTES = 200 * 1024 * 1024
+CTX_ARMS = ("ctx-full", "ctx-lean")
 # A replay job runs a finished brief again under another arm (RSI core, design sections 12 and 14). It is a copy of a
 # task, so it is no evidence for a lever of the live traffic: its row goes to this second file, not to OUT. Each reader
 # of OUT (rsi status, route-bandit, brief-value, the reports) is then free of replay rows with no filter of its own.
@@ -545,6 +551,45 @@ def xval_cost_fields(ids, costs: dict[str, dict] | None) -> dict:
             "xval_join": joins.pop() if len(joins) == 1 else "mixed"}
 
 
+def xval_ctx_arms(jobs: dict[str, tuple[dict, Path]], runs_path: Path | None = None) -> dict[str, str]:
+    """xval id -> ctx_arm, joined by the codex session id of the job and the ``session_id`` of the run row.
+    A job with no session id, no run row or no valid ctx_arm is absent. Never raises."""
+    try:
+        sids = {x: xval_session(d) for x, (_m, d) in jobs.items()}
+        want = {s for s in sids.values() if s}
+        if not want:
+            return {}
+        p = Path(runs_path or XVAL_RUNS)
+        if not p.is_file() or p.stat().st_size > XVAL_RUNS_MAX_BYTES:
+            return {}
+        arm_of: dict[str, str] = {}
+        with p.open(encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if '"ctx_arm"' not in line:
+                    continue
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                # str checks first: a list as session_id made `in want` raise, and all joins were lost (xval 66ai P2)
+                if (isinstance(r, dict) and isinstance(r.get("session_id"), str) and isinstance(r.get("ctx_arm"), str)
+                        and r["session_id"] in want and r["ctx_arm"] in CTX_ARMS):
+                    arm_of[r["session_id"]] = r["ctx_arm"]
+        return {x: arm_of[s] for x, s in sids.items() if s in arm_of}
+    except Exception:  # noqa: BLE001 — a bad run log gives no field
+        return {}
+
+
+def xval_ctx_field(ids, arms: dict[str, str] | None) -> dict:
+    """{"xval_ctx_arm": arm} when every joined xval job has the same arm; "mixed" when they differ or 1 or more
+    has no arm; {} when no joined job has an arm."""
+    ids = list(ids or ())
+    got = [arms[x] for x in ids if arms and x in arms]
+    if not got:
+        return {}
+    return {"xval_ctx_arm": got[0] if len(got) == len(ids) and len(set(got)) == 1 else "mixed"}
+
+
 # ---- search phase: assistant turns before the first file change ---------------------------------------
 
 EVENTS_MAX_BYTES = 200 * 1024 * 1024      # an events.jsonl above this is not read
@@ -693,6 +738,8 @@ def record(meta: dict, run: dict | None, label: dict | None, git: dict | None,
     for k, v in (xcost or {}).items():
         if k in ("xval_price_src", "xval_join"):
             row[k] = _token(v)
+        elif k == "xval_ctx_arm":
+            row[k] = v if v in (*CTX_ARMS, "mixed") else None
         elif k.startswith("xval_"):
             row[k] = _num(v)
     if search and search.get("search_src") in ("events", "none"):
@@ -757,8 +804,9 @@ def build(now: float | None = None) -> dict:
         costs = xval_costs({x: scan[x] for x in need}) if need else {}
     except Exception:  # noqa: BLE001 — bad telemetry or a bad price table must not stop the build: no cost fields
         costs = None
+    ctx = xval_ctx_arms({x: scan[x] for x in need}) if need else {}
     for jid, meta, git, xv, search in jobs:
-        xc = xval_cost_fields((xv or {}).get("ids"), costs)
+        xc = {**xval_cost_fields((xv or {}).get("ids"), costs), **xval_ctx_field((xv or {}).get("ids"), ctx)}
         (replay if is_replay(meta) else rows).append(record(meta, runs.get(jid), labels.get(jid), git, outside.get(jid), xv, xc, search))
     LABELS.mkdir(parents=True, exist_ok=True)
     for part, path in ((rows, OUT), (replay, REPLAY_OUT)):
@@ -770,6 +818,7 @@ def build(now: float | None = None) -> dict:
             "with_xval": sum(1 for r in rows if r.get("xval_rounds")), "xval_reads": xvals.reads,
             "xval_jobs_joined": len(need), "xval_jobs_with_cost": len(costs) if costs is not None else None,
             "with_xval_cost": sum(1 for r in rows if r.get("xval_requests")), "events_read": events_read,
+            "with_xval_ctx": sum(1 for r in rows if r.get("xval_ctx_arm")),
             "with_search": sum(1 for r in rows if r.get("search_turns") is not None), "path": str(OUT)}
 
 

@@ -289,6 +289,36 @@ def _chains(rows: list[dict]) -> dict:
             "usd_per_go_with_xval": _div(total + xtotal, n_go)}
 
 
+CTX_KEYS = ("ctx-full", "ctx-lean", "mixed")
+
+
+def _ctx_block(rows: list[dict]) -> list[dict]:
+    """The jobs with 1 or more xval rounds, by ``xval_ctx_arm`` (a job with no valid arm: "-", never ctx-full).
+    reviews = the sum of xval_rounds; usd median = the median xval_usd_est; GO, NO-GO and no-verdict shares of
+    ``xval_first`` (the earliest verdict) over the jobs."""
+    groups: dict[str, list[dict]] = {}
+    for r in rows:
+        n = _count(r.get("xval_rounds"))
+        if not n:
+            continue
+        key = r.get("xval_ctx_arm") if r.get("xval_ctx_arm") in CTX_KEYS else "-"
+        groups.setdefault(key, []).append(r)
+    out = []
+    for key in [*CTX_KEYS, "-"]:
+        rs = groups.get(key)
+        if not rs:
+            continue
+        usd = [r["xval_usd_est"] for r in rs if jr._is_num(r.get("xval_usd_est")) and r["xval_usd_est"] >= 0]
+        med = jr._median(usd)
+        go = sum(1 for r in rs if r.get("xval_first") == "GO")
+        nogo = sum(1 for r in rs if r.get("xval_first") == "NO-GO")
+        out.append({"ctx_arm": key, "jobs": len(rs), "reviews": sum(_count(r.get("xval_rounds")) for r in rs),
+                    "usd_n": len(usd), "usd_median": round(med, 4) if med is not None else None,
+                    "go_share": _r(go / len(rs)), "no_go_share": _r(nogo / len(rs)),
+                    "no_verdict_share": _r((len(rs) - go - nogo) / len(rs))})
+    return out
+
+
 def _safe_test(test, r) -> bool:
     try:
         return bool(test(r))
@@ -313,7 +343,8 @@ def reward_check(rows) -> dict:
         rs = [r for r in rows if any(_safe_test(t, r) for t in lv["_tests"])]
         coverage.append({"lever": lv["name"], "n": len(rs), "git_repo": sum(1 for r in rs if r.get("git_repo") is True),
                          "xval_first": sum(1 for r in rs if r.get("xval_first") in XVAL_VALUES)})
-    return {"review": review, "review_out": review_out, "git": git, "chains": _chains(rows), "coverage": coverage}
+    return {"review": review, "review_out": review_out, "git": git, "chains": _chains(rows), "coverage": coverage,
+            "ctx": _ctx_block(rows)}
 
 
 def format_reward_check(rc: dict) -> list[str]:
@@ -334,6 +365,12 @@ def format_reward_check(rc: dict) -> list[str]:
     lines.append(f"  chains xval cost (estimate, proxy telemetry): chains with cost {c['xval_cost_n']} of {c['n']}"
                  f"  xval usd {c['xval_usd_est']:.2f}  usd/GO with xval {f(c['usd_per_go_with_xval'], '%.2f')}")
     lines.append("  coverage: " + "  ".join(f"{e['lever']} n {e['n']} git_repo {e['git_repo']} xval {e['xval_first']}" for e in rc["coverage"]))
+    lines.append("  xval by ctx_arm (jobs with xval; verdict = xval_first; '-' = no arm):")
+    for e in rc.get("ctx") or []:
+        lines.append(f"    {e['ctx_arm']:<9} jobs {e['jobs']}  reviews {e['reviews']}  usd median {f(e['usd_median'], '%.2f')} (n {e['usd_n']})"
+                     f"  GO {f(e['go_share'], '%.2f')}  NO-GO {f(e['no_go_share'], '%.2f')}  no verdict {f(e['no_verdict_share'], '%.2f')}")
+    if not rc.get("ctx"):
+        lines.append("    none")
     lines.append("  chain cost counts the pi jobs of the worktree only; the work of the main session is not counted.")
     return lines
 

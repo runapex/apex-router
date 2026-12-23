@@ -23,6 +23,12 @@ RATIO between arms matters, not the dollar rate). `apex-router xval feedback <ru
 
 State: ~/.apex-router/xval_bandit.json (flock'd), run log ~/.apex-router/xval_runs.jsonl.
 Fail-open: any bandit/IO error runs the BASELINE arm; the wrapped codex exit code is returned as-is.
+
+Context arm (``ctx_arm``): a random draw for each review, independent of the bandit arm. It is not a bandit
+dimension: the bandit state and its reward do not see it. ``ctx-lean`` (share APEX_XVAL_LEAN, 0 to 1, default
+0.5) adds LEAN_OPTS to the codex command: no skill instructions, no plugins, no multi agent, no web search.
+Web search stays on when the prompt has a URL. An option that the caller argv already sets is not added.
+A fault in the draw gives ``ctx-full`` (the command of before). ``APEX_XVAL_LEAN=0`` stops the arm.
 """
 from __future__ import annotations
 
@@ -57,6 +63,19 @@ FOCUS_HINT = (
     "filters and `sed -n 'START,ENDp'` ranges over whole-file `cat`/`nl`; never re-read a file region "
     "you have already seen; stop exploring once the verdict is supported and answer."
 )
+
+CTX_ARMS = ("ctx-full", "ctx-lean")
+LEAN_ENV = "APEX_XVAL_LEAN"
+LEAN_DEFAULT = 0.5
+# (config key that the option sets, the option). Measured on codex 0.146.1, one-word prompt: 14,535 input tokens
+# base; skills off 10,612; plus plugins off 10,375; plus multi_agent off 10,214; plus web search off about 6,000.
+LEAN_OPTS = (
+    ("skills.include_instructions", ("-c", "skills.include_instructions=false")),
+    ("features.plugins", ("--disable", "plugins")),
+    ("features.multi_agent", ("--disable", "multi_agent")),
+    ("web_search", ("-c", 'web_search="disabled"')),
+)
+_URL_RE = re.compile(r"https?://", re.I)
 
 _REVIEW_FLAGS = ("--uncommitted", "--base", "--commit")
 _FILE_RE = re.compile(r"(?:^|[\s'\"(])(?:\.{0,2}/)?[\w.-]+(?:/[\w.-]+)*\.(?:py|rb|ts|tsx|js|jsx|go|rs|java|kt|c|cc|cpp|h|hpp|sh|ya?ml|toml|sql)\b")
@@ -229,8 +248,22 @@ def find_rollout(session_id: str) -> Path | None:
     return Path(max(hits, key=os.path.getmtime)) if hits else None
 
 
+def _tool_command(p: dict) -> str:
+    """The command text of one tool call of the rollout (function_call arguments, custom_tool_call input,
+    local_shell_call action). Only searched for SKILL.md, never stored."""
+    for k in ("arguments", "input"):
+        if isinstance(p.get(k), str):
+            return p[k]
+    act = p.get("action")
+    if isinstance(act, dict):
+        c = act.get("command")
+        return " ".join(map(str, c)) if isinstance(c, list) else str(c or "")
+    return ""
+
+
 def rollout_metrics(path: Path) -> dict:
     total, calls, ok, truncated, model = None, 0, False, 0, None
+    first_input, skill_reads, web_calls = None, 0, 0
     for line in path.open():
         try:
             d = json.loads(line)
@@ -239,16 +272,25 @@ def rollout_metrics(path: Path) -> dict:
         t, p = d.get("type"), d.get("payload") or {}
         if t == "turn_context":
             model = p.get("model") or model
-        elif t == "event_msg" and p.get("type") == "token_count" and (p.get("info") or {}).get("total_token_usage"):
-            total = p["info"]["total_token_usage"]
+        elif (t == "event_msg" and p.get("type") == "token_count" and isinstance(p.get("info"), dict)
+              and isinstance(p["info"].get("total_token_usage"), dict) and p["info"]["total_token_usage"]):
+            total = p["info"]["total_token_usage"]  # a usage value that is not an object is skipped (xval 66ai P2)
             calls += 1
+            if first_input is None:  # the total after the first request = the input of the first request
+                first_input = total.get("input_tokens")
         elif t == "event_msg" and p.get("type") == "task_complete":
             ok = bool(p.get("last_agent_message"))
         elif t == "response_item" and p.get("type") in ("function_call_output", "custom_tool_call_output"):
             o = p.get("output")
             if isinstance(o, str) and "Warning: truncated output" in o[:400]:
                 truncated += 1
-    m = {"model": model, "calls": calls, "ok": ok, "truncated_outputs": truncated}
+        elif t == "response_item" and p.get("type") in ("function_call", "custom_tool_call", "local_shell_call"):
+            if "SKILL.md" in _tool_command(p):
+                skill_reads += 1
+        elif t == "response_item" and p.get("type") == "web_search_call":
+            web_calls += 1
+    m = {"model": model, "calls": calls, "ok": ok, "truncated_outputs": truncated,
+         "first_input": first_input, "skill_reads": skill_reads, "web_calls": web_calls}
     if total:
         cached = total.get("cached_input_tokens", 0)
         m.update(input=total.get("input_tokens", 0), cached=cached, output=total.get("output_tokens", 0))
@@ -258,12 +300,71 @@ def rollout_metrics(path: Path) -> dict:
 
 # --------------------------------------------------------------------------- run
 
+def lean_share() -> float:
+    """The ctx-lean share from APEX_XVAL_LEAN: unset or empty -> LEAN_DEFAULT; clamped to 0..1.
+    Raises ValueError for a value that is not a finite number (the caller then uses ctx-full)."""
+    raw = os.environ.get(LEAN_ENV, "").strip()
+    if not raw:
+        return LEAN_DEFAULT
+    v = float(raw)
+    if not math.isfinite(v):
+        raise ValueError(LEAN_ENV)
+    return min(1.0, max(0.0, v))
+
+
+def draw_ctx(rng: random.Random | None = None) -> str:
+    """ctx-lean with probability lean_share(), else ctx-full. Its own RNG: the bandit draw is not touched."""
+    share = lean_share()
+    return "ctx-lean" if (rng or random.Random()).random() < share else "ctx-full"
+
+
+def _caller_keys(argv: list[str]) -> set[str]:
+    """The config keys that the caller argv sets: `-c k=v`, `--config k=v`, `--config=k=v`, `-ck=v`,
+    `--enable f` / `--disable f` (= features.f), `--search` (= web_search)."""
+    keys: set[str] = set()
+    for i, a in enumerate(argv):
+        if a == "--":
+            break
+        val = None
+        if a in ("-c", "--config", "--enable", "--disable") and i + 1 < len(argv):
+            val = argv[i + 1]
+        elif a.startswith(("--config=", "--enable=", "--disable=")):
+            val = a.split("=", 1)[1]
+        elif a.startswith("-c") and len(a) > 2 and not a.startswith("--"):
+            val = a[2:]
+        if a == "--search":
+            keys.add("web_search")
+        if val is None:
+            continue
+        if a.startswith(("--enable", "--disable")):
+            keys.add(f"features.{val.strip()}")
+        else:
+            keys.add(val.split("=", 1)[0].strip())
+    return keys
+
+
+def ctx_options(argv: list[str], stdin_text: str = "") -> list[str]:
+    """The ctx-lean options for this argv: LEAN_OPTS less the keys that the caller sets, and less the web
+    search option when the prompt (positional or stdin) has http:// or https://."""
+    have = _caller_keys(argv)
+    url = bool(_URL_RE.search(_prompt_of(argv)) or _URL_RE.search(stdin_text or ""))
+    out: list[str] = []
+    for key, opt in LEAN_OPTS:
+        if key in have or (key == "web_search" and url):
+            continue
+        out += list(opt)
+    return out
+
+
 def build_command(argv: list[str], arm: str, stdin_text: str = "",
-                  codex_bin: str = "codex") -> tuple[list[str], str]:
+                  codex_bin: str = "codex", ctx_arm: str = "ctx-full") -> tuple[list[str], str]:
     """(command, stdin) for an arm. The focus hint goes on the prompt — the positional argument, or
-    stdin when the prompt is `-`/piped. `review` mode only gets the output cap (its prompt is Codex's)."""
+    stdin when the prompt is `-`/piped. `review` mode only gets the output cap (its prompt is Codex's).
+    ctx_arm ctx-lean adds ctx_options() after the output cap."""
     limit, scope = arm.split("/")
     cmd = [codex_bin, "exec", "-c", f"tool_output_token_limit={int(limit)}"]
+    if ctx_arm == "ctx-lean":
+        cmd += ctx_options(argv, stdin_text)
     rest = list(argv)
     if scope == "focused" and "review" not in rest[:3]:
         idx = _prompt_index(rest)
@@ -277,7 +378,8 @@ def build_command(argv: list[str], arm: str, stdin_text: str = "",
 _SID_RE = re.compile(r"session id:\s*([0-9a-f-]{36})")
 
 
-def run(argv: list[str], *, dry_run: bool = False, rng: random.Random | None = None) -> int:
+def run(argv: list[str], *, dry_run: bool = False, rng: random.Random | None = None,
+        ctx_rng: random.Random | None = None) -> int:
     stdin_text = ""
     if not sys.stdin.isatty():
         try:
@@ -292,10 +394,17 @@ def run(argv: list[str], *, dry_run: bool = False, rng: random.Random | None = N
             arm, why = select(st["categories"][category], rng)
     except Exception as exc:  # noqa: BLE001 — bandit failure never blocks a review
         arm, why = BASELINE, {"fallback": type(exc).__name__}
-    cmd, stdin_text = build_command(argv, arm, stdin_text, os.environ.get("CODEX_BIN", "codex"))
-    print(f"[xval {run_id}] category={category} arm={arm} {json.dumps(why)}", file=sys.stderr)
+    codex_bin = os.environ.get("CODEX_BIN", "codex")
+    raw_stdin = stdin_text
+    try:  # the context arm: a fault here never blocks a review, it gives ctx-full
+        ctx_arm = draw_ctx(ctx_rng)
+        cmd, stdin_text = build_command(argv, arm, raw_stdin, codex_bin, ctx_arm)
+    except Exception:  # noqa: BLE001
+        ctx_arm = "ctx-full"
+        cmd, stdin_text = build_command(argv, arm, raw_stdin, codex_bin)
+    print(f"[xval {run_id}] category={category} arm={arm} ctx={ctx_arm} {json.dumps(why)}", file=sys.stderr)
     if dry_run:
-        print(json.dumps({"run_id": run_id, "category": category, "arm": arm, "cmd": cmd}))
+        print(json.dumps({"run_id": run_id, "category": category, "arm": arm, "ctx_arm": ctx_arm, "cmd": cmd}))
         return 0
 
     t0 = time.time()
@@ -332,7 +441,7 @@ def run(argv: list[str], *, dry_run: bool = False, rng: random.Random | None = N
         except OSError:
             metrics = {}
     ok = bool(metrics.get("ok")) and rc == 0
-    row = {"ts": t0, "run_id": run_id, "session_id": sid, "category": category, "arm": arm,
+    row = {"ts": t0, "run_id": run_id, "session_id": sid, "category": category, "arm": arm, "ctx_arm": ctx_arm,
            "rc": rc, "seconds": round(time.time() - t0, 1), **metrics,
            "rollout_ok": metrics.get("ok"), "ok": ok}  # `ok` = exactly what the bandit learned
     try:
@@ -345,7 +454,7 @@ def run(argv: list[str], *, dry_run: bool = False, rng: random.Random | None = N
             f.write(json.dumps(row) + "\n")
     except Exception:  # noqa: BLE001
         pass
-    print(f"[xval {run_id}] ok={ok} calls={metrics.get('calls')} cost={metrics.get('cost')}", file=sys.stderr)
+    print(f"[xval {run_id}] ok={ok} ctx={ctx_arm} calls={metrics.get('calls')} cost={metrics.get('cost')}", file=sys.stderr)
     return rc
 
 
@@ -381,7 +490,82 @@ def feedback(run_id: str, verdict: str) -> int:
     return 0
 
 
-def stats() -> int:
+def _med(xs: list) -> float | None:
+    # abs(x) < 1e18: an int too large for a float made math.isfinite raise (xval 66ai P2)
+    xs = sorted(x for x in xs if isinstance(x, (int, float)) and not isinstance(x, bool)
+                and (isinstance(x, int) or math.isfinite(x)) and abs(x) < 1e18)
+    if not xs:
+        return None
+    m = len(xs) // 2
+    return xs[m] if len(xs) % 2 else (xs[m - 1] + xs[m]) / 2
+
+
+def ctx_table(rows: list[dict], days: float = 14.0, now: float | None = None) -> list[dict]:
+    """Pure: one entry for each ctx_arm over the run rows of the last ``days`` days. A row with no valid
+    ctx_arm (a row of before the arm) goes to the group "-", never to ctx-full. `ok` takes the last feedback."""
+    now = time.time() if now is None else now
+    fb: dict[str, bool] = {}
+    for r in rows:
+        if isinstance(r, dict) and "feedback" in r and "arm" not in r:
+            fb[str(r.get("run_id"))] = r.get("feedback") == "ok"
+    groups: dict[str, list[dict]] = {}
+    for r in rows:
+        if not isinstance(r, dict) or "arm" not in r:
+            continue
+        ts = r.get("ts")
+        if not isinstance(ts, (int, float)) or ts < now - days * 86400:
+            continue
+        key = r.get("ctx_arm") if r.get("ctx_arm") in CTX_ARMS else "-"
+        groups.setdefault(key, []).append(r)
+    out = []
+    for key in [*CTX_ARMS, "-"]:
+        rs = groups.get(key)
+        if not rs:
+            continue
+        oks = [fb.get(str(r.get("run_id")), bool(r.get("ok"))) for r in rs]
+        fresh = [r["input"] - r["cached"] for r in rs
+                 if isinstance(r.get("input"), (int, float)) and isinstance(r.get("cached"), (int, float))]
+        sr = [r["skill_reads"] for r in rs if isinstance(r.get("skill_reads"), int) and not isinstance(r.get("skill_reads"), bool)
+              and 0 <= r["skill_reads"] < 10 ** 9]
+        out.append({"ctx_arm": key, "runs": len(rs), "ok_share": round(sum(oks) / len(rs), 3),
+                    "calls_med": _med([r.get("calls") for r in rs]),
+                    "first_input_med": _med([r.get("first_input") for r in rs]),
+                    "fresh_input_med": _med(fresh), "cached_med": _med([r.get("cached") for r in rs]),
+                    "output_med": _med([r.get("output") for r in rs]), "cost_med": _med([r.get("cost") for r in rs]),
+                    "skill_reads_mean": round(sum(sr) / len(sr), 2) if sr else None})
+    return out
+
+
+def format_ctx_table(tab: list[dict], days: float) -> list[str]:
+    f = lambda v, spec="%.0f": "-" if v is None else spec % v   # noqa: E731
+    lines = [f"context arm (last {days:g} days; medians; cost = effective tokens; '-' = row of before the arm)",
+             f"   {'ctx_arm':10}{'runs':>6}{'ok':>7}{'calls':>7}{'first_in':>10}{'fresh_in':>10}{'cached':>10}"
+             f"{'output':>8}{'cost':>10}{'skill_rd':>9}"]
+    for e in tab:
+        lines.append(f"   {e['ctx_arm']:10}{e['runs']:>6}{f(e['ok_share'], '%.2f'):>7}{f(e['calls_med'], '%.1f'):>7}"
+                     f"{f(e['first_input_med']):>10}{f(e['fresh_input_med']):>10}{f(e['cached_med']):>10}"
+                     f"{f(e['output_med']):>8}{f(e['cost_med']):>10}{f(e['skill_reads_mean'], '%.2f'):>9}")
+    if not tab:
+        lines.append("   no runs")
+    return lines
+
+
+def _read_runs() -> list[dict]:
+    out = []
+    try:
+        for line in (home() / "xval_runs.jsonl").read_text(errors="replace").splitlines():
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(d, dict):
+                out.append(d)
+    except OSError:
+        pass
+    return out
+
+
+def stats(days: float = 14.0) -> int:
     with _locked_state(home() / "xval_bandit.json") as st:
         for c in CATEGORIES:
             cat = st["categories"][c]
@@ -393,13 +577,28 @@ def stats() -> int:
                 p_ok = x["alpha"] / (x["alpha"] + x["beta"])
                 cost = f"{x['cost'] / 1e3:7.0f}k" if x["cost"] else "      ?"
                 print(f"   {a:14} pi={pi[a]:.3f}  p_ok={p_ok:.2f}  cost={cost}  rel={_rel_cost(cat, a):.2f}  n={x['n']}")
+    print("\n".join(format_ctx_table(ctx_table(_read_runs(), days), days)))
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] == ["stats"]:
-        return stats()
+        days = 14.0
+        rest = argv[1:]
+        if rest[:1] == ["--days"] and len(rest) == 2:
+            rest = [f"--days={rest[1]}"]
+        if rest:
+            try:
+                if len(rest) != 1 or not rest[0].startswith("--days="):
+                    raise ValueError
+                days = float(rest[0].split("=", 1)[1])
+                if not (math.isfinite(days) and days > 0):
+                    raise ValueError
+            except ValueError:
+                print("usage: apex-router xval stats [--days N]  (N > 0)", file=sys.stderr)
+                return 2
+        return stats(days)
     if argv[:1] == ["feedback"] and len(argv) == 3 and argv[2] in ("ok", "bad"):
         return feedback(argv[1], argv[2])
     dry = False
@@ -408,7 +607,7 @@ def main(argv: list[str] | None = None) -> int:
     if argv[:1] == ["--"]:
         argv = argv[1:]
     if not argv:
-        print("usage: apex-router xval [--dry-run] <codex exec args…> | stats | feedback <run_id> ok|bad",
+        print("usage: apex-router xval [--dry-run] <codex exec args…> | stats [--days N] | feedback <run_id> ok|bad",
               file=sys.stderr)
         return 2
     return run(argv, dry_run=dry)
