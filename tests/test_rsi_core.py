@@ -591,3 +591,7 @@ def test_status_shows_reward_and_search_turns_for_each_arm(rc):
     assert e["level"] == "L1"                                                  # the level gates did not change
     text = rc.format_status(rep)
     assert "rew" in text and "search" in text
+    line = {ln.split()[0]: ln.split() for ln in text.splitlines() if ln.strip().startswith("notes-o")}
+    assert line["notes-on"][-2:] == ["1.000", "1.0"] and line["notes-off"][-2:] == ["0.500", "9.0"]   # the values, not only the heads
+    # a median of 2 counts keeps its fraction (xval kd0k P3: 0.5 showed as 0)
+    assert "%.1f" % rc.jr._median([0, 1]) == "0.5"

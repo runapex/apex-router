@@ -136,8 +136,10 @@ def _now_iso() -> str:
 # ---- read and write one repo store ---------------------------------------------------------------------------------
 
 def _valid_row(r) -> bool:
+    # the text must be a string: None == clean_text(None) took a row with no text, and `collect` stopped (xval kd0k P1)
     return (isinstance(r, dict) and isinstance(r.get("id"), str) and ID_RE.fullmatch(r["id"]) is not None
-            and clean_text(r.get("text")) == r.get("text") and r.get("state") in STATES)
+            and isinstance(r.get("text"), str) and clean_text(r["text"]) == r["text"]
+            and isinstance(r.get("state"), str) and r["state"] in STATES)
 
 
 def read_store(key: str) -> dict:

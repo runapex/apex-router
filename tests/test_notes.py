@@ -205,3 +205,26 @@ def test_nightly_step_gives_counts_only(nt):
     _job(nt, "j2", "NOTE: OTHERFACT\n", ended=4_000_000_000_000)
     out = nightly._notes_section()
     assert "added=1" in out and "FACT" not in out
+
+
+@pytest.mark.parametrize("row", [
+    {"id": "aaaaaaaaaa", "state": "candidate", "text": None}, {"id": "aaaaaaaaaa", "state": "candidate"},
+    {"id": "aaaaaaaaaa", "state": "candidate", "text": 7}, {"id": "aaaaaaaaaa", "state": ["active"], "text": "x"},
+    {"id": "aaaaaaaaaa", "state": "active", "text": ["x"]}, {"id": None, "state": "active", "text": "x"},
+])
+def test_a_row_with_no_text_does_not_stop_a_command(nt, capsys, row):
+    """xval kd0k P1: a row with `text: null` passed the check (None == None); `collect` then stopped with an
+    AttributeError for each repo."""
+    _job(nt, "j1", "NOTE: good fact\n")
+    nt.cmd_collect()
+    p = nt.root() / KEY / "notes.jsonl"
+    p.write_text(p.read_text() + json.dumps(row) + "\n")
+    _job(nt, "j2", "NOTE: second fact\n")
+    assert nt.main(["collect", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["bad_lines"] == 1
+    for cmd in (["list", "--json"], ["show", "--key", KEY, "--json"] if False else ["list", "--key", KEY, "--json"]):
+        assert nt.main(cmd) == 0
+        out = json.loads(capsys.readouterr().out)
+        assert out["bad_lines"] == 1 and len(out["notes"]) == 2
+    nid = out["notes"][0]["id"]
+    assert nt.main(["accept", KEY, nid]) == 0 and nt.main(["retire", KEY, nid]) == 0

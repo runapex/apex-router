@@ -464,6 +464,10 @@ def test_search_phase_refuses_a_huge_or_symlinked_file(jr, monkeypatch, tmp_path
     ("ls 2>/dev/null", False), ("cmd 2>&1 | head", False), ("grep 'a>b' f", False), ("git diff", False),
     ("awk '{if($1>2)print}' f", False), ("python3 - <<'E'\nif a > 3: print(1)\nE", False), ("rg -n x src", False),
     (None, False),
+    # xval kd0k P2: an inline script is a quoted argument; its write was not seen
+    ("python -c \"open('f', 'w').write('x')\"", True), ("cd x && python3 -c 'from pathlib import Path; Path(\"f\").write_text(\"x\")'", True),
+    ("node -e \"fs.writeFileSync('f', 'x')\"", True), ("bash -c 'echo a > f'", False),          # a shell script in quotes: not read (known limit)
+    ("python3 -c \"print(open('f').read())\"", False), ("python3 -c 'print(1 > 0)'", False), ("echo \"open('f', 'w')\"", False),
 ])
 def test_bash_writes(jr, cmd, writes):
     assert jr.bash_writes(cmd) is writes

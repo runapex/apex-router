@@ -551,6 +551,9 @@ EVENTS_MAX_BYTES = 200 * 1024 * 1024      # an events.jsonl above this is not re
 _EV_TYPE_RE = re.compile(r'^\{\s*"type"\s*:\s*"(message_end|tool_execution_start)"')
 _HEREDOC_BODY_RE = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1[^\n]*\n(.*?)(?:\n\2[ \t]*(?=\n|$)|\Z)", re.S)
 _QUOTED_RE = re.compile(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"")
+# the quoted script of `python -c`, `python3 -c`, `node -e`, `ruby -e`, `perl -e`, `bash -c`, `sh -c`
+_INLINE_SCRIPT_RE = re.compile(r"(?:^|[\s;|&(])(?:python[0-9.]*|node|ruby|perl|bash|sh|zsh)\s+(?:-[A-Za-z]+\s+)*-[A-Za-z]*[ce]\s+"
+                               r"(['\"])((?:(?!\1)[^\\]|\\.)*)\1", re.S)
 # a redirect to a file (not to /dev/null and not to a file descriptor), tee, in-place edit, file copy or move, a patch
 _SHELL_WRITE_RE = re.compile(r"(?:^|[^0-9&<>=-])>>?\s*(?!&|/dev/null\b)[^\s|;&<>]"
                              r"|(?:^|[\s;|&(])(?:tee|cp|mv|install|touch|patch|truncate)\s"
@@ -567,8 +570,12 @@ def bash_writes(cmd) -> bool:
     if not isinstance(cmd, str):
         return False
     bodies = [m.group(3) for m in _HEREDOC_BODY_RE.finditer(cmd)]
-    shell = _QUOTED_RE.sub("S", _HEREDOC_BODY_RE.sub(lambda m: m.group(0).split("\n", 1)[0] + "\n", cmd))
-    return bool(_SHELL_WRITE_RE.search(shell) or any(_SCRIPT_WRITE_RE.search(b) for b in bodies))
+    no_heredoc = _HEREDOC_BODY_RE.sub(lambda m: m.group(0).split("\n", 1)[0] + "\n", cmd)
+    # an inline script (python -c "...", node -e '...') is a quoted argument: read it as a script body before the
+    # quoted strings are removed (xval kd0k P2: `python -c "open('f', 'w').write('x')"` gave False)
+    inline = [m.group(2) for m in _INLINE_SCRIPT_RE.finditer(no_heredoc)]
+    shell = _QUOTED_RE.sub("S", no_heredoc)
+    return bool(_SHELL_WRITE_RE.search(shell) or any(_SCRIPT_WRITE_RE.search(b) for b in bodies + inline))
 
 
 def _file_change(ev: dict) -> bool:

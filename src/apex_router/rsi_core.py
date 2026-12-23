@@ -391,7 +391,7 @@ def format_status(rep: dict) -> str:
                          f"{f(a['cost_median'], '%.2f'):>8}{f(a['cost_per_success'], '%.2f'):>8}{f(a['cost_not_success'], '%.2f'):>10}"
                          f"{a['outside']:>5}{a['outside_kept']:>5}{a['out_git']:>5}{a['out_xval']:>5}{a['out_gpt']:>5}"
                          f"{f(a['outside_success_share']):>7}{f(a['proposed_share'], '%.4f'):>8}"
-                         f"{f(a['reward_mean']):>7}{f(a['search_turns_median'], '%.0f'):>7}")
+                         f"{f(a['reward_mean']):>7}{f(a['search_turns_median'], '%.1f'):>7}")
         lines.append(f"  agree inside/judge:gpt {e['agree']} of {e['agree_n']}  share {f(e['agree_share'])}")
     if rep.get("reward_check"):
         lines += format_reward_check(rep["reward_check"])
