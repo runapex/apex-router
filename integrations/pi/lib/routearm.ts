@@ -44,6 +44,11 @@
  *   longer bash result to head, tail and a file path). Else arm "tool-keep". All other spawns: arm "none". An
  *   exception gives "error". Measured in 14 days: results of 8,000 characters or more are 54 % of the characters.
  *
+ * Notes arm (pickNotesArm, a fifth, independent random number r5, drawn after the tool arm): agent "worker", kind "pi",
+ *   a repo value, 1 or more active notes of that repo (lib/notes.ts), APEX_ROUTE_AB not "0": r5 < worker_notes (0.5) ->
+ *   arm "notes-on": the notes go into the system prompt of the child. Else arm "notes-off". All other spawns, and
+ *   each failure: arm "none" (system prompt without notes).
+ *
  * Route table (data): the model ids and the probabilities come from a RouteTable. The built-in constants below are
  * the defaults (DEFAULT_ROUTE_TABLE, equal to `route_arms` in apex_router.model_registry.DEFAULTS). lib/routetable.ts
  * reads `route_arms` from ~/.apex-router/models.json. resolveRouteTable uses the default for each bad or missing field.
@@ -66,6 +71,7 @@ export const TURN_STEER_AT = 60;
 export const P_TOOL_LIMIT = 0.5;
 /** APEX_TOOL_LIMIT of a child in the arm "tool-limit" (lib/toollimit.ts). */
 export const TOOL_LIMIT_AT = 8000;
+export const P_NOTES = 0.5;
 
 /** Model ids and probabilities of the A/B test. Keys are equal to `route_arms` in model_registry.DEFAULTS. */
 export type RouteTable = {
@@ -80,6 +86,7 @@ export type RouteTable = {
 	worker_think_medium: number;
 	worker_turn_steer: number;
 	worker_tool_limit: number;
+	worker_notes: number;
 };
 
 export const DEFAULT_ROUTE_TABLE: Readonly<RouteTable> = Object.freeze({
@@ -94,10 +101,11 @@ export const DEFAULT_ROUTE_TABLE: Readonly<RouteTable> = Object.freeze({
 	worker_think_medium: P_THINK_MEDIUM,
 	worker_turn_steer: P_TURN_STEER,
 	worker_tool_limit: P_TOOL_LIMIT,
+	worker_notes: P_NOTES,
 });
 
 const TABLE_MODELS = ["model_sonnet", "model_opus", "model_fable", "model_haiku"] as const;
-const TABLE_PROBS = ["scout_haiku", "scout_sonnet", "worker_sonnet_test", "heavy_opus", "worker_think_medium", "worker_turn_steer", "worker_tool_limit"] as const;
+const TABLE_PROBS = ["scout_haiku", "scout_sonnet", "worker_sonnet_test", "heavy_opus", "worker_think_medium", "worker_turn_steer", "worker_tool_limit", "worker_notes"] as const;
 
 /** A complete, valid table from any value. A probability is a finite number from 0 to 1; a model id is a non-empty
  *  string. Each bad or missing field gets the built-in value. Never throws. */
@@ -322,6 +330,46 @@ export function pickToolArm(input: ToolInput, table?: Partial<RouteTable> | null
 /** The tool arm limits the bash results of the child: agent_spawn then adds one line to its text. */
 export function toolNote(t: ToolResult): string {
 	return t?.arm === "tool-limit" ? `tool arm tool-limit: bash results above ${t.toolLimit ?? TOOL_LIMIT_AT} characters are cut to head, tail and a file path (A/B test; APEX_ROUTE_AB=0 to stop)` : "";
+}
+
+export type NotesInput = {
+	agent: string;
+	kind: string;
+	/** git common dir of the cwd (meta.json `repo`); undefined when the cwd is not in a git repo. */
+	repo?: string;
+	/** Count of active notes of the repo (lib/notes.ts readActiveNotes). */
+	notes: number;
+	/** Uniform random number in [0,1), independent of the route, thinking, turn and tool numbers. */
+	random: number;
+	env: Record<string, string | undefined>;
+};
+
+/** n: count of note lines given to the child (0 for "notes-off" and "none"). */
+export type NotesResult = { arm: "notes-on" | "notes-off" | "none"; n: number };
+
+function decideNotes(i: NotesInput, t: RouteTable): NotesResult {
+	if (i.kind !== "pi" || i.agent !== "worker") return { arm: "none", n: 0 };
+	if (i.env.APEX_ROUTE_AB === "0") return { arm: "none", n: 0 };
+	if (typeof i.repo !== "string" || i.repo === "") return { arm: "none", n: 0 };
+	const n = i.notes;
+	if (typeof n !== "number" || !Number.isInteger(n) || n < 1) return { arm: "none", n: 0 };
+	const r = i.random;
+	if (typeof r !== "number" || !(r >= 0 && r < 1)) throw new RangeError(`random must be in [0,1), got ${r}`);
+	return r < t.worker_notes ? { arm: "notes-on", n } : { arm: "notes-off", n: 0 };
+}
+
+/** Pick the notes arm. Never throws: an exception gives arm "none" (no notes). */
+export function pickNotesArm(input: NotesInput, table?: Partial<RouteTable> | null): NotesResult {
+	try {
+		return decideNotes(input, table == null ? DEFAULT_ROUTE_TABLE : resolveRouteTable(table));
+	} catch {
+		return { arm: "none", n: 0 };
+	}
+}
+
+/** The notes arm gives the child the repo notes: agent_spawn then adds one line to its text (the count only). */
+export function notesNote(t: NotesResult): string {
+	return t?.arm === "notes-on" ? `notes arm notes-on: ${t.n} repo note(s) in the system prompt (A/B test; APEX_ROUTE_AB=0 to stop)` : "";
 }
 
 /** The model changed against the old behaviour: agent_spawn then adds one line to its text (D7). */

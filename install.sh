@@ -36,8 +36,9 @@
 #         --agent-route-log-hook  DEPRECATED (retired in 0.4.2): the datapce plugin logs every Agent and Workflow dispatch
 #         --pi-integration  install the pi per-task router extension + models.json wiring (needs `pi`),
 #                       plus apex-ste (STE format), apex-hangguard (bash hang guard), apex-compact (compaction
-#                       ledger + guard rules), apex-agents (sub-agents), apex-toollimit (bash result
-#                       limit; off until APEX_TOOL_LIMIT is set)
+#                       ledger + guard rules), apex-coldmask (mask old tool output after a long gap),
+#                       apex-agents (sub-agents), apex-toollimit (bash result limit; off until
+#                       APEX_TOOL_LIMIT is set)
 #         --no-ste      do not add the ASD-STE100 format block to ~/.claude/CLAUDE.md
 #         --books-index  install the local booksearch tool ([books] extra + wrapper + pi/claude commands)
 #         --proxy-config F  wire Claude Code through a proxy via ~/.claude/settings.json
@@ -726,9 +727,10 @@ install_pi() {
     warn "pi install failed — add it manually: pi install $src/apex-route.ts"
   fi
   # STE default format, hang guard, sub-agents (docs/DESIGN-pi-subagents.md). Each one is opt-out by env:
-  # APEX_STE=0, APEX_HANGGUARD=0; apex-agents adds tools only; apex-toollimit acts only with APEX_TOOL_LIMIT.
+  # APEX_STE=0, APEX_HANGGUARD=0, APEX_COLDMASK=0; apex-agents adds tools only; apex-toollimit acts only with
+  # APEX_TOOL_LIMIT.
   local ext
-  for ext in apex-ste apex-hangguard apex-compact apex-agents apex-playbook apex-toollimit; do
+  for ext in apex-ste apex-hangguard apex-compact apex-coldmask apex-agents apex-playbook apex-toollimit; do
     if pi install "$src/$ext.ts" >/dev/null 2>&1; then ok "$ext extension installed"
     else warn "pi install failed — add it manually: pi install $src/$ext.ts"; fi
   done
