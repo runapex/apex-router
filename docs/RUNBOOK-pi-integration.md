@@ -603,7 +603,7 @@ Each result character goes to the prompt cache one time. Each later turn reads i
 | Trigger | the text of the result has more than N characters |
 | New result | the first 40 % of N, one marker line, the last 40 % of N |
 | Cut | at a line end when one is within 200 characters (the head and the tail never pass 40 % of N); never inside a surrogate pair |
-| Full text file | `$APEX_AGENT_JOB_DIR/tool-out/` for a job, else `~/.apex-router/pi-toolout/<session id>/`. Mode 0600, folder 0700. |
+| Full text file | `~/.apex-router/pi-toolout/<session id>/` (a job too: its session id is `apexjob-<job id>`). Mode 0600, folder 0700. |
 | Clean-up | at session start, files older than 14 days are deleted |
 | Log | `~/.apex-router/pi-toollimit/YYYY-MM-DD-<pid>.jsonl`, mode 0600, 14 days. Fields: `ts`, `chars_before`, `chars_after`. No text, no path. |
 | Unchanged | the error flag, `details`, and each result at or below N |

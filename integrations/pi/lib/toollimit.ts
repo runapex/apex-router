@@ -13,7 +13,7 @@
  * A failure (no file) gives null: the caller keeps the result unchanged. No function here throws.
  */
 import { chmodSync, mkdirSync, readdirSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 
 export const TOOL_LIMIT_ENV = "APEX_TOOL_LIMIT";
 export const TOOL_LIMIT_MIN = 2000;
@@ -97,12 +97,11 @@ const safeName = (s: unknown, fb: string) => {
 	return v && v !== "." && v !== ".." ? v : fb;
 };
 
-/** Folder of the full texts: <job dir>/tool-out for a job (the dir must belong to APEX_AGENT_JOB), else
- *  <root>/<session id>. */
-export function toolOutDir(env: Record<string, string | undefined>, root: string, sessionId: unknown): string {
-	const dir = env.APEX_AGENT_JOB_DIR;
-	const id = env.APEX_AGENT_JOB;
-	if (dir && id && dir.startsWith("/") && basename(dir) === id) return join(dir, "tool-out");
+/** Folder of the full texts: <root>/<session id>, for a job too (its session id is apexjob-<job id>). One root for
+ *  all: the path in a marker line stays valid when the job folder moves to the archive, and one prune of the root
+ *  covers each folder (xval wpdy P2: a path below the job folder broke after 7 days, and old job folders were never
+ *  pruned). */
+export function toolOutDir(root: string, sessionId: unknown): string {
 	return join(root, safeName(sessionId, "no-session"));
 }
 

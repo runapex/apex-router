@@ -2,7 +2,7 @@
  * apex-toollimit — limit for long bash results (lib/toollimit.ts). Active only when APEX_TOOL_LIMIT is a whole number
  * N >= 2000. A bash result with more than N text characters becomes: the first 40 % of N, one marker line (total
  * characters, total lines, the file path), and the last 40 % of N. The full text goes to a file (mode 0600):
- * $APEX_AGENT_JOB_DIR/tool-out for a job, else ~/.apex-router/pi-toolout/<session id>. Files older than 14 days are
+ * ~/.apex-router/pi-toolout/<session id> (a job too: its session id is apexjob-<job id>). Files older than 14 days are
  * deleted at session start. The error flag, `details` and each result at or below N stay unchanged. A write failure
  * keeps the result. The handler never throws.
  * Log: ~/.apex-router/pi-toollimit/YYYY-MM-DD-<pid>.jsonl (mode 0600, 14 days): time, characters before and after.
@@ -26,8 +26,6 @@ export default function (pi: ExtensionAPI) {
 			const now = Date.now();
 			pruneLogs(LOG_DIR, now);
 			pruneToolOut(OUT_ROOT, now);
-			const jobDir = toolOutDir(process.env, OUT_ROOT, "");
-			if (jobDir.startsWith(`${process.env.APEX_AGENT_JOB_DIR ?? "\0"}`)) pruneToolOut(jobDir, now);
 		} catch {
 			/* never blocks the session */
 		}
@@ -44,7 +42,7 @@ export default function (pi: ExtensionAPI) {
 				sid = "";
 			}
 			const now = Date.now();
-			const r = limitResult(event, limit, toolOutDir(process.env, OUT_ROOT, sid), now);
+			const r = limitResult(event, limit, toolOutDir(OUT_ROOT, sid), now);
 			if (!r) return undefined;
 			appendLog(LOG_DIR, { ts: now, chars_before: r.before, chars_after: r.after }, now);
 			return event.structuredContent !== undefined ? { content: r.content as never, structuredContent: event.structuredContent } : { content: r.content as never };

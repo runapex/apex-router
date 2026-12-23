@@ -123,13 +123,12 @@ test("limitResult: a write failure keeps the result; bad input never throws", ()
 	}
 });
 
-test("toolOutDir: the job folder only when it belongs to APEX_AGENT_JOB; else the session folder", () => {
-	assert.equal(toolOutDir({ APEX_AGENT_JOB: "j1", APEX_AGENT_JOB_DIR: "/r/j1" }, "/root", "s"), "/r/j1/tool-out");
-	assert.equal(toolOutDir({ APEX_AGENT_JOB: "j2", APEX_AGENT_JOB_DIR: "/r/j1" }, "/root", "s"), "/root/s");
-	assert.equal(toolOutDir({ APEX_AGENT_JOB_DIR: "/r/j1" }, "/root", "abc-1"), "/root/abc-1");
-	assert.equal(toolOutDir({}, "/root", "../../etc"), "/root/.._.._etc");
-	assert.equal(toolOutDir({}, "/root", ".."), "/root/no-session");
-	assert.equal(toolOutDir({}, "/root", undefined), "/root/no-session");
+test("toolOutDir: one root for all, the session folder (a job too: the path must hold after the job folder moves)", () => {
+	assert.equal(toolOutDir("/root", "apexjob-20261223185654-ml2l"), "/root/apexjob-20261223185654-ml2l");
+	assert.equal(toolOutDir("/root", "abc-1"), "/root/abc-1");
+	assert.equal(toolOutDir("/root", "../../etc"), "/root/.._.._etc");
+	assert.equal(toolOutDir("/root", ".."), "/root/no-session");
+	assert.equal(toolOutDir("/root", undefined), "/root/no-session");
 });
 
 test("pruneToolOut: deletes files older than 14 days and empty old session folders", () => {
@@ -200,18 +199,20 @@ test("extension: off without APEX_TOOL_LIMIT; on, it cuts, keeps isError and det
 			assert.deepEqual(Object.keys(row).sort(), ["chars_after", "chars_before", "ts"]);
 			assert.equal(row.chars_before, big.length);
 		}
-		// a job: the full text goes to <job dir>/tool-out
+		// a job: the full text goes to the session folder too, not below the job folder (xval wpdy P2)
 		const jd = join(tmp("apextl-jobs-"), "j9");
 		mkdirSync(jd);
 		process.env.APEX_AGENT_JOB = "j9";
 		process.env.APEX_AGENT_JOB_DIR = jd;
-		await h.tool_result!(ev, ctx);
-		assert.equal(readdirSync(join(jd, "tool-out")).length, 1);
+		const jobCtx = { sessionManager: { getSessionId: () => "apexjob-j9" } };
+		const rj = (await h.tool_result!(ev, jobCtx)) as Record<string, unknown>;
+		const jobOut = join(HOME, ".apex-router", "pi-toolout", "apexjob-j9");
+		assert.equal(readdirSync(jobOut).length, 1);
+		assert.ok((rj.content as { text: string }[])[0]!.text.includes(jobOut));
+		assert.deepEqual(readdirSync(jd), []);
 		// a bad ctx and a write failure never throw and keep the result
-		process.env.APEX_AGENT_JOB_DIR = join(jd, "nofile.txt", "j9");
-		writeFileSync(join(jd, "nofile.txt"), "x");
-		process.env.APEX_AGENT_JOB = "j9";
-		assert.equal(await h.tool_result!(ev, null), undefined);
+		writeFileSync(join(HOME, ".apex-router", "pi-toolout", "sess-file"), "x"); // a file where the folder must be
+		assert.equal(await h.tool_result!(ev, { sessionManager: { getSessionId: () => "sess-file" } }), undefined);
 		assert.equal(await h.tool_result!(null, null), undefined);
 		// session_start prunes and never throws
 		await h.session_start!({}, ctx);
