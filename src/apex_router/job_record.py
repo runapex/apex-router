@@ -571,7 +571,9 @@ def xval_ctx_arms(jobs: dict[str, tuple[dict, Path]], runs_path: Path | None = N
                     r = json.loads(line)
                 except ValueError:
                     continue
-                if isinstance(r, dict) and r.get("session_id") in want and r.get("ctx_arm") in CTX_ARMS:
+                # str checks first: a list as session_id made `in want` raise, and all joins were lost (xval 66ai P2)
+                if (isinstance(r, dict) and isinstance(r.get("session_id"), str) and isinstance(r.get("ctx_arm"), str)
+                        and r["session_id"] in want and r["ctx_arm"] in CTX_ARMS):
                     arm_of[r["session_id"]] = r["ctx_arm"]
         return {x: arm_of[s] for x, s in sids.items() if s in arm_of}
     except Exception:  # noqa: BLE001 — a bad run log gives no field

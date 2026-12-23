@@ -970,6 +970,9 @@ def test_xval_ctx_arm_join_by_session(jr, monkeypatch):
         json.dumps({"session_id": sid(4), "arm": "10000/open"}),
         json.dumps({"session_id": sid(5), "arm": "10000/open", "ctx_arm": "ctx-full"}),
         json.dumps({"session_id": sid(7), "arm": "10000/open", "ctx_arm": SECRET}),
+        json.dumps({"session_id": [], "arm": "10000/open", "ctx_arm": "ctx-lean"}),     # xval 66ai P2: one bad row lost all joins
+        json.dumps({"session_id": sid(1), "arm": "10000/open", "ctx_arm": ["ctx-full"]}),
+        json.dumps({"session_id": {"a": 1}, "ctx_arm": {"b": 2}}),
         "{bad line \"ctx_arm\"", ""]))
     res = jr.build()
     r = _rows(jr)

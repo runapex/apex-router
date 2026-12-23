@@ -359,7 +359,8 @@ def main(argv=None) -> int:
     sub.add_parser("pressure", help="upstream rate-limit pressure (GREEN/AMBER/RED) before a "
                                     "fan-out; --check exits 0/1/2/3 (4=usage)", add_help=False)
     sub.add_parser("xval", help="adaptive `codex exec` for cross-validation (per-category P2C over "
-                                "output-cap/scope arms); `xval stats`, `xval feedback <run> ok|bad`",
+                                "output-cap/scope arms; random context arm ctx-lean/ctx-full, APEX_XVAL_LEAN); "
+                                "`xval stats [--days N]`, `xval feedback <run> ok|bad`",
                    add_help=False)
     sub.add_parser("labels", help="task outcome labels: rules + local judge + hand-labeled gold; "
                                   "`labels build [--judge N] [--rejudge]|report|review [-n N]|"

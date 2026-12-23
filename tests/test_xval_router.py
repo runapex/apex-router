@@ -367,3 +367,28 @@ def test_stats_days_option(_home, capsys):
     assert xr.main(["stats", "--days=2"]) == 0
     for bad in (["--days", "x"], ["--days", "0"], ["--days"], ["--bad"]):
         assert xr.main(["stats", *bad]) == 2
+
+
+def test_rollout_metrics_skips_a_usage_value_that_is_no_object(tmp_path):
+    """xval 66ai P2: `total_token_usage: true` before a valid usage made rollout_metrics raise."""
+    p = tmp_path / "rollout-x-bad.jsonl"
+    rows = [{"type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": bad}}}
+            for bad in (True, 7, "x", [1], None)]
+    rows += [{"type": "event_msg", "payload": {"type": "token_count", "info": bad}} for bad in (True, 7, "x", [1])]
+    rows.append({"type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {
+        "input_tokens": 900, "cached_input_tokens": 100, "output_tokens": 10}}}})
+    p.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    m = xr.rollout_metrics(p)
+    assert (m["calls"], m["first_input"], m["input"], m["cached"]) == (1, 900, 900, 100)
+
+
+def test_ctx_table_takes_a_huge_number(capsys):
+    """xval 66ai P2: an int too large for a float made `xval stats` raise in math.isfinite."""
+    now = 2e9
+    rows = [{"ts": now - 5, "run_id": "a", "arm": "10000/open", "ctx_arm": "ctx-lean", "ok": True, "calls": 10 ** 400,
+             "first_input": 10 ** 400, "input": 10 ** 400, "cached": 5, "output": float("inf"), "cost": float("nan"), "skill_reads": 10 ** 400},
+            {"ts": now - 6, "run_id": "b", "arm": "10000/open", "ctx_arm": "ctx-lean", "ok": True, "calls": 4,
+             "first_input": 6000, "input": 30000, "cached": 20000, "output": 500, "cost": 14000, "skill_reads": 0}]
+    t = xr.ctx_table(rows, now=now)
+    assert t[0]["runs"] == 2 and t[0]["first_input_med"] == 6000 and t[0]["calls_med"] == 4 and t[0]["output_med"] == 500
+    assert xr._med([10 ** 400, True, None, "x", 3]) == 3

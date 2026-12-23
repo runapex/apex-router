@@ -272,8 +272,9 @@ def rollout_metrics(path: Path) -> dict:
         t, p = d.get("type"), d.get("payload") or {}
         if t == "turn_context":
             model = p.get("model") or model
-        elif t == "event_msg" and p.get("type") == "token_count" and (p.get("info") or {}).get("total_token_usage"):
-            total = p["info"]["total_token_usage"]
+        elif (t == "event_msg" and p.get("type") == "token_count" and isinstance(p.get("info"), dict)
+              and isinstance(p["info"].get("total_token_usage"), dict) and p["info"]["total_token_usage"]):
+            total = p["info"]["total_token_usage"]  # a usage value that is not an object is skipped (xval 66ai P2)
             calls += 1
             if first_input is None:  # the total after the first request = the input of the first request
                 first_input = total.get("input_tokens")
@@ -490,7 +491,9 @@ def feedback(run_id: str, verdict: str) -> int:
 
 
 def _med(xs: list) -> float | None:
-    xs = sorted(x for x in xs if isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x))
+    # abs(x) < 1e18: an int too large for a float made math.isfinite raise (xval 66ai P2)
+    xs = sorted(x for x in xs if isinstance(x, (int, float)) and not isinstance(x, bool)
+                and (isinstance(x, int) or math.isfinite(x)) and abs(x) < 1e18)
     if not xs:
         return None
     m = len(xs) // 2
@@ -522,7 +525,8 @@ def ctx_table(rows: list[dict], days: float = 14.0, now: float | None = None) ->
         oks = [fb.get(str(r.get("run_id")), bool(r.get("ok"))) for r in rs]
         fresh = [r["input"] - r["cached"] for r in rs
                  if isinstance(r.get("input"), (int, float)) and isinstance(r.get("cached"), (int, float))]
-        sr = [r["skill_reads"] for r in rs if isinstance(r.get("skill_reads"), int) and not isinstance(r.get("skill_reads"), bool)]
+        sr = [r["skill_reads"] for r in rs if isinstance(r.get("skill_reads"), int) and not isinstance(r.get("skill_reads"), bool)
+              and 0 <= r["skill_reads"] < 10 ** 9]
         out.append({"ctx_arm": key, "runs": len(rs), "ok_share": round(sum(oks) / len(rs), 3),
                     "calls_med": _med([r.get("calls") for r in rs]),
                     "first_input_med": _med([r.get("first_input") for r in rs]),
