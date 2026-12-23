@@ -1,0 +1,148 @@
+# Metrics check, public research and roadmap
+
+Date: 2026-12-23. Owner order: "check metrics, see for errors/warnings and improvements. propose new roadmap of changes. do public research to find most significant improvements in terms of cost reduction, better local models/tools quality".
+
+USD values are price-table estimates. "Checked" = I ran the command or read the source page. "Reported" = a scout job gave the value and I did not check it.
+
+## 1. Metrics (14 days by message time, pi sessions of this machine)
+
+| Metric | Value | State |
+|---|---|---|
+| Cost | USD 3,745 for 22,006 turns | checked |
+| Main sessions | 9,201 turns, USD 1,930 (USD 0.210 for each turn) | checked |
+| Sub-agent jobs | 12,805 turns, USD 1,815 (USD 0.142 for each turn) | checked |
+| Cost parts | cache write 40 % (USD 1,497), cache read 31 % (USD 1,161), output 29 % (USD 1,086) | checked |
+| Context for each turn | median 127,797 tokens, p90 289,128 | checked |
+| Turns after a gap above 60 minutes (full context written again) | 65 turns, USD 287 | checked |
+| Tool results | 86.6 M characters; bash 77 %, read 20 % | checked |
+| Tool results of 8,000 characters or more | 12 % of the results, 54 % of the characters | checked |
+| Worker turns before the first file change | 1,700 of 4,450 (38 %) | checked |
+| Cache read share of input tokens (proxy, 7 days) | 91.87 %, 0 cache busts in 15,494 requests | reported |
+
+## 2. Faults in the metrics
+
+| # | Fault | Evidence | Effect |
+|---|---|---|---|
+| M1 | The price table (`~/.pi/agent/models.json`) has `cacheWrite` = 2 x input. This is the price of the 1-hour cache. pi uses the 5-minute cache (`PI_CACHE_RETENTION` is not set; no `ttl: "1h"` in the code). The public price of a 5-minute write is 1.25 x input. | pi code, public price page | The cache write cost is too high by a factor of 1.6. With 1.25 x: write about USD 936, total about USD 3,184, parts: read 36 %, output 34 %, write 29 %. Not checked against a bill. |
+| M2 | The cost of an xval job is not recorded: each xval job shows USD 0. | Proxy telemetry, 7 days, client `codex`: 2,873 requests, 97.3 M input tokens (84.5 M from the cache), 1.3 M output tokens | At the table price of `it-entra-gpt-6.1-sol`: about USD 400 in 7 days (my estimate; `it-entra-gpt-6-astra` has no price in the table). "USD for each GO" does not hold this cost. |
+| M3 | `scripts/cache_report.py` counts the cached input of `codex` as fresh input. | Same telemetry rows | "Fresh input share 5.8 %" is wrong. |
+| M4 | The inside label `success` is too generous. | 5 of 11 jobs with the label got GO at the first review; public result: stronger tests reject 19.71 % of passing patches (arXiv 2603.00520) | A lever that learns from the label learns the wrong thing. |
+
+## 3. Errors and warnings
+
+| # | Item | Value | State |
+|---|---|---|---|
+| E1 | `apex-router brief-value --help` gave a ValueError | corrected in commit `e8001eb` | checked |
+| E2 | `apex-router telemetry-reservoir` fails: module `httpx` is missing in the installed tool | open | checked |
+| E3 | launchd job `com.apex-router.serve` (the proxy): last exit -9; it runs now. Its error log holds `httpx.ReadError` lines (2 events in 7 days). | cause not known | checked (exit code), reported (counts) |
+| E4 | `az-token-keepwarm`: 589 "refresh failed" lines from 2026-12-16 to 2026-12-21 10:18; no line after that | no action now | checked |
+| E5 | `com.apex.ollama-keepwarm.plist` is in `~/Library/LaunchAgents` and is not loaded | owner decision | reported |
+| E6 | Ollama log: 127 WARN or ERROR lines in 7 days | cause not known | reported |
+| E7 | Agent inbox: 116 items in the state "need you" | most are old | reported |
+| E8 | Sub-agent jobs, 7 days: 6 stopped at the cost limit, 2 at the time limit | cause not known | reported |
+| E9 | `retry-ab`: 0 randomised rows; no result is possible | open | reported |
+
+## 4. Public research
+
+Read on 2026-12-23. A number is from the source page or abstract. I checked the rows marked "checked"; the other rows are from scout jobs that read the abstract or the page.
+
+### 4.1 Cost
+
+| Method | Result in the source | Source | State | Fit for this harness |
+|---|---|---|---|---|
+| Cache prices | 5-minute write 1.25 x, 1-hour write 2 x; read 0.1 x, 0.05 x for Opus 5.5 and Sonnet 5.5, 0.025 x for Fable 5.2 | platform.claude.com/docs/en/build-with-claude/prompt-caching | checked | Fault M1. A read is cheap; a write is not. |
+| Hide old tool output (observation masking) | Halves the cost of the agent, with the solve rate of an LLM summary | arXiv 2508.21433 | checked | High, if the change does not break the cache. |
+| Token cut is not a cost cut | Tool output -38.4 %, billed cost +6.8 % | arXiv 2607.12161 | title checked | Rule: measure billed cost, not tokens. A cut in the middle of the context writes the cache again. |
+| Grep with ranking and no repeated hits | Cost 40.3 % of plain grep, calls -42.2 % (LocBench) | arXiv 2612.13150 | checked | Medium: acts on the search phase. |
+| Lower effort for easy phases | -17 to -40 % cost | arXiv 2612.11850 | reported | The lever `think` exists and is at L1. |
+| Server-side tool result clearing (`clear_tool_uses`) | -84 % tokens in one 100-turn test; no cost number | anthropic.com/news/context-management | reported | Not known if the provider has it. |
+| Batch API | -50 % for work that can wait | vendor batch page | reported | Labels, judge and nightly work only. Not known if the provider has it. |
+| Code that calls tools (one call for a loop of calls) | -21.8 % and -16.6 % on one suite, no gain on another, +101 % for one model | arXiv 2612.15434 | reported | Mixed. Pilot only. |
+| Multi-agent | about 15 x the tokens of a chat, for research work | anthropic.com/engineering/multi-agent-research-system | reported | Start a sub-agent for wide parallel reading only. |
+
+### 4.2 Quality and tools
+
+| Method | Result in the source | Source | State | Fit |
+|---|---|---|---|---|
+| Stronger tests before "solved" | 19.71 % of passing patches rejected; top score 78.80 % to 62.20 % | arXiv 2603.00520 | checked | Fault M4. Hold-out tests before the label. |
+| Stored procedures and failure notes | +24.6 % and +51.1 % (web tasks); +10.6 % (AppWorld) | arXiv 2409.07429, 2510.04618 | reported | Supports the notes loop. No number for code work. |
+| Code graph or repo map for search | 92.7 % file-level hit, about 86 % lower cost (with a tuned model) | arXiv 2503.09089 | reported | Medium. |
+| Edit format | Exact replace is good for large models; the best format changes with the model | arXiv 2510.12487 | reported | No change. |
+| LLM summary of the context | Not better than masking | arXiv 2508.21433 | checked | Do not add more summary steps. |
+
+No source found for: language-server tools, AST search, bandits over prompts, test impact selection, self-review before an outside review.
+
+### 4.3 Local models (Apple M4 Pro, 48 GB)
+
+No public speed number for this machine was found. Each speed and each 4-bit size below is an estimate of the scout job. Quality numbers are from vendor model cards.
+
+| Job | Now | Candidate | Note |
+|---|---|---|---|
+| Route class, job label (JSON) | `ornith-1.5:9b` | the same model with the Ollama `format` JSON schema | Valid output by construction. No download. |
+| Code search and summary | none local | `Qwen4-35B-A3B` or `Nemotron-Labs-Cascade-3-30B-A3B` (3B active) | About 19 to 21 GB at 4-bit (estimate): above the 16 GB target, below the 24 GB limit. |
+| Embeddings | `nomic-embed-text` (2024) | `Qwen3-Embedding-0.6B`, plus `Qwen3-Reranker-0.6B` | Needs a new index. Measure on the own notes first. |
+| Server | Ollama | Ollama v0.40.25 (MLX runner, conversation cache) | Release notes claim more speed on Apple silicon. |
+
+## 5. Roadmap
+
+Each change needs a measure that the loop did not write (billed cost, review result, hold-out tests). A token count is not a measure (arXiv 2607.12161).
+
+### Phase 0: correct the measures (first, small)
+
+| Id | Change | Why |
+|---|---|---|
+| R0.1 | Price table: `cacheWrite` = 1.25 x input (decision D4) | M1 |
+| R0.2 | Record the tokens and an estimated cost of each xval job (join the proxy telemetry by session); correct `cache_report.py` for cached GPT input | M2, M3 |
+| R0.3 | Install `httpx` for the tool; find the cause of the proxy exit -9; decide on `ollama-keepwarm` | E2, E3, E5 |
+
+### Phase 1: lower the cost of each turn (low risk)
+
+| Id | Change | Upper limit of the saving | Test |
+|---|---|---|---|
+| R1.1 | Cold resume: after a gap above the cache life, compact or mask old tool output before the first request | USD 287 in 14 days (65 turns) | cost of the first turn after a gap |
+| R1.2 | Tool output limit: a bash result above 8,000 characters gives the head, the tail and a file path | results of 8,000 characters or more are 54 % of the result characters | arm on and off: billed cost and review result |
+| R1.3 | At compaction, mask old tool results; keep the LLM summary only as a second step | source: halves cost; own value not known | cost for each session-day, review result |
+| R1.4 | Lever `think`: a test arm with lower effort for scout jobs and for the search phase | source: -17 to -40 % | `rsi status`, outside result |
+| R1.5 | xval: send the diff and the claims only; measure the input tokens for each review | 34,000 input tokens for each request now | tokens and findings for each review |
+
+### Phase 2: fewer turns (the 38 % search phase)
+
+| Id | Change | Test |
+|---|---|---|
+| R2.1 | Notes for each repo in the brief, as the arm `notes-on` against `notes-off` (decision D1) | turns before the first change, cost, outside result |
+| R2.2 | Search tool that ranks hits and does not show a hit two times | calls and cost in the search phase |
+| R2.3 | Store entries from `playbook mine`, 5 each week, each with a use count | `playbook report` |
+
+### Phase 3: reward that can be trusted
+
+| Id | Change | Test |
+|---|---|---|
+| R3.1 | Hold-out tests before the label `success` (tests that the job did not write) | share of label `success` with GO at the first review (now 5 of 11) |
+| R3.2 | Larger paired replay (owner order, 20 units) with the tool as a store entry | sign test at task level |
+| R3.3 | Lever `notes` in `rsi status`; L3 only with 30 outside results for each arm | `rsi status` |
+
+### Phase 4: local models
+
+| Id | Change | Test |
+|---|---|---|
+| R4.1 | JSON schema output for the classifier and the label job | share of valid outputs, agreement with the current labels |
+| R4.2 | Bench on this machine: 2 code models (3B active) and 1 embedding model against the current models (decision D6) | tokens/s at a 2,000-token prompt, memory, task score of `skill-bench` |
+| R4.3 | Local model for the first search pass of a worker, only if R4.2 passes | cost and review result |
+
+## 6. Owner decisions
+
+| Id | Question | Proposal |
+|---|---|---|
+| D4 | Correct `cacheWrite` in the price table to 1.25 x input? Each USD value and each cost limit of a job changes (a job gets more work for the same limit). | Yes, after one check against a bill or the provider usage page |
+| D5 | Start order: Phase 0, then R1.1 and R1.2? | Yes |
+| D6 | Permit the download of 3 models (about 20 GB + 20 GB + 1 GB) and the Ollama update for the bench R4.2? | Yes, after Phase 1 |
+
+Decisions P, D1, D2 and D3 of 2026-12-22 are still open.
+
+## 7. Limits
+
+1. The 14-day numbers are for one machine and one user.
+2. The saving limits of Phase 1 are upper limits from counts. The real saving is not known before the test.
+3. Most research rows are from abstracts. Vendor posts and model cards are not independent.
+4. No public speed number for the M4 Pro was found: Phase 4 needs the own bench.
+5. The research did not find if the provider has the batch API, tool result clearing or the 1-hour cache.
