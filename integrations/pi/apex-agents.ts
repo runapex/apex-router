@@ -274,19 +274,25 @@ export default function (pi: ExtensionAPI) {
 			let notesArm: NotesResult = { arm: "none", n: 0 };
 			let notesLines: string[] = [];
 			let jobRepo: string | undefined;
+			let notesOk = false; // true only when the repo is known and the notes reader did not fail
 			try {
 				const r5 = Math.random();
 				if (kind === "pi" && def.name === "worker") {
 					jobRepo = notesRepo(cwd, runGit, GIT_META_TIMEOUT_MS);
-					notesLines = (jobRepo ? readActiveNotes(jobRepo) : null) ?? [];
+					const read = jobRepo ? readActiveNotes(jobRepo) : null;
+					notesOk = read !== null;
+					notesLines = read ?? [];
 				}
 				notesArm = pickNotesArm({ agent: def.name, kind, repo: jobRepo, notes: notesLines.length, random: r5, env: process.env }, table);
 			} catch {
 				notesArm = { arm: "none", n: 0 };
+				notesOk = false;
 			}
 			let notesText = "";
 			try {
-				notesText = notesPrompt(kind, def.name, notesArm.arm, notesLines);
+				// a reader failure (or no repo) changes nothing in the system prompt: no notes and no NOTE request (xval dcfq P2)
+				notesText = notesOk ? notesPrompt(kind, def.name, notesArm.arm, notesLines) : "";
+				if (!notesOk) notesArm = { arm: "none", n: 0 };
 			} catch {
 				notesArm = { arm: "none", n: 0 };
 				notesText = "";

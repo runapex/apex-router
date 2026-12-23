@@ -140,6 +140,24 @@ test("apex-agents.ts: the notes draw comes after the tool draw; the notes go to 
 	assert.ok(src.includes("systemPrompt(def, notesText)"));
 	assert.ok(src.includes("notes_arm: notesArm.arm, notes_n: notesArm.n"));
 	assert.ok(!/notes_text|notesLines\s*[,}]/.test(src.slice(src.indexOf("manager().spawn({"))), "no note text in the spawn spec");
+	// xval dcfq P2: the spawn spec uses the note text one time only, for the system prompt; the task has no note text
+	const at = src.indexOf("manager().spawn({");
+	const spec = src.slice(at, src.indexOf("});", at));
+	assert.equal(spec.split("notesText").length - 1, 1, "notesText is in the spawn spec one time");
+	assert.ok(spec.includes('task: kind === "xval" ? withPolicy(withEvidence(p.task), xclass) : p.task, agent: def.name'), "the task is the brief only");
+	assert.ok(!/notes(Text|Lines|Block)/.test(spec.replace("systemPrompt(def, notesText)", "")), "no other use of note text in the spec");
+	// a reader failure: no notes and no NOTE request
+	assert.ok(src.includes('notesText = notesOk ? notesPrompt(kind, def.name, notesArm.arm, notesLines) : "";'));
+});
+
+test("readActiveNotes: a FIFO with no writer does not block and gives null (xval dcfq P1)", () => {
+	const root = tmp("apexnotesfifo-");
+	const key = repoKey(REPO)!;
+	mkdirSync(join(root, key), { recursive: true });
+	execFileSync("mkfifo", [join(root, key, "active.md")]);
+	const t = Date.now();
+	assert.equal(readActiveNotes(REPO, { APEX_NOTES_DIR: root }), null);
+	assert.ok(Date.now() - t < 2000);
 });
 
 function mgr() {

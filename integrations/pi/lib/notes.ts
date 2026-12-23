@@ -66,7 +66,8 @@ export function readActiveNotes(repo: unknown, env: Record<string, string | unde
 		const p = join(dir, "active.md");
 		let fd: number;
 		try {
-			fd = openSync(p, constants.O_RDONLY | constants.O_NOFOLLOW);
+			// O_NONBLOCK: a FIFO with no writer must not stop the spawn (xval dcfq P1); the regular-file check comes next
+			fd = openSync(p, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
 		} catch (e) {
 			return (e as NodeJS.ErrnoException)?.code === "ENOENT" ? [] : null;
 		}
