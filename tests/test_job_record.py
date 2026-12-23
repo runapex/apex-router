@@ -361,6 +361,22 @@ def test_turn_arm_and_turn_steer_at_reach_the_row_and_the_report(jr):
     assert {g["turn_arm"] for g in rep["groups"]} == {"turn-steer", "turn-keep", "-"}
 
 
+# --- tool arm (A/B test: bash result limit APEX_TOOL_LIMIT=8000) ---
+
+def test_tool_arm_reaches_the_row_and_the_report(jr):
+    _job(jr, "j1", tool_arm="tool-limit")
+    _job(jr, "j2", tool_arm="tool-keep")
+    _job(jr, "j3", tool_arm="PRIVATE BRIEF /srv/x.txt")
+    _job(jr, "j4")
+    jr.build()
+    rows = _rows(jr)
+    assert (rows["j1"]["tool_arm"], rows["j2"]["tool_arm"]) == ("tool-limit", "tool-keep")
+    assert "tool_arm" not in rows["j3"] and "tool_arm" not in rows["j4"]
+    assert "tool_arm" in jr.BY and "tool_arm" in jr.META_FIELDS
+    rep = jr.report(by="tool_arm")
+    assert {g["tool_arm"] for g in rep["groups"]} == {"tool-limit", "tool-keep", "-"}
+
+
 # ---- outside sources: judge:gpt and outcome:xval (design section 10) -------------------------------------
 
 WT = "/x/.apex-router/pi-jobs-wt/"

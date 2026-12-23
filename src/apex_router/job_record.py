@@ -29,7 +29,7 @@ Privacy: a row holds ids, enums, counts and numbers. No brief, answer, path, com
 The folder of a job is stored as a short hash (``cwd_key``), for grouping only.
 
 Usage:  apex-router job-record build  [--json]
-        apex-router job-record report [--by route_arm|think_arm|turn_arm|model|agent|xclass|end|git|pred_test_oracle|pred_xclass]
+        apex-router job-record report [--by route_arm|think_arm|turn_arm|tool_arm|model|agent|xclass|end|git|pred_test_oracle|pred_xclass]
                                        [--since DAYS] [--json]
         apex-router job-record units  [--since DAYS] [--min-n N] [--all] [--json]
 """
@@ -70,7 +70,7 @@ FIX_RE = re.compile(r"^\s*(?:fix|bugfix|hotfix|revert)\b|\bregression\b|^\s*Reve
 REVERTS_RE = re.compile(r"This reverts commit ([0-9a-f]{7,40})")
 SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
 GIT_CLASSES = ("no_commit", "not_merged", "reverted", "fixed_later", "kept")
-BY = ("route_arm", "think_arm", "turn_arm", "model", "agent", "xclass", "end", "git", "pred_test_oracle", "pred_xclass")
+BY = ("route_arm", "think_arm", "turn_arm", "tool_arm", "model", "agent", "xclass", "end", "git", "pred_test_oracle", "pred_xclass")
 
 # The no-text rule is ENFORCED, not assumed (xval waf6): a string goes to a row only when it has the form of an
 # enum word or an id. A space, a path or a sentence gives None. A model id and a labeler id may have one "/".
@@ -96,8 +96,8 @@ def _token(v, pattern: re.Pattern = TOKEN_RE):
 
 
 # meta.json fields copied when they pass _token (enums, numbers and ids only)
-META_FIELDS = ("route_arm", "route_eligible", "think_arm", "turn_arm", "turn_steer_at", "parent_model", "brief_steps",
-               "brief_chars", "resumes", "resume_cause", "no_resume", "pred_xclass", "pred_test_oracle", "pred_task_type",
+META_FIELDS = ("route_arm", "route_eligible", "think_arm", "turn_arm", "turn_steer_at", "tool_arm", "parent_model",
+               "brief_steps", "brief_chars", "resumes", "resume_cause", "no_resume", "pred_xclass", "pred_test_oracle", "pred_task_type",
                "pred_source")
 
 

@@ -44,9 +44,13 @@ def _lever(rep, name):
 
 def test_registry(rc):
     names = [lv["name"] for lv in rc.LEVERS]
-    assert names == ["scout", "worker_test", "heavy", "think", "turn", "brief_xclass"]
+    assert names == ["scout", "worker_test", "heavy", "think", "turn", "tool", "brief_xclass"]
     turn = next(lv for lv in rc.LEVERS if lv["name"] == "turn")
     assert (turn["kind"], turn["field"], turn["arms"]) == ("arm", "turn_arm", ("turn-steer", "turn-keep"))
+    tool = next(lv for lv in rc.LEVERS if lv["name"] == "tool")
+    assert (tool["kind"], tool["field"], tool["arms"], tool["scope"]) == ("arm", "tool_arm", ("tool-limit", "tool-keep"), ("worker",))
+    assert [t({"tool_arm": "tool-limit"}) for t in tool["_tests"]] == [True, False]
+    assert [t({"tool_arm": "tool-keep"}) for t in tool["_tests"]] == [False, True]
     sh = next(lv for lv in rc.LEVERS if lv["name"] == "brief_xclass")
     assert (sh["kind"], sh["field"], sh["label"]) == ("shadow", "pred_xclass", "xclass")
     assert all(lv["scope"] for lv in rc.LEVERS)

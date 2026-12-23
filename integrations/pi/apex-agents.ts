@@ -25,7 +25,7 @@ import { loadAgents, THINKING, type AgentDef } from "./lib/agentdefs.ts";
 import { childCostCap, childSelfSteer, codeHash, costAdviceLine, effectiveMaxCost, FINAL, JobManager, softCapGate, spawnGate, STALE_CODE_NOTE, makeTurnSteer, withEvidence, withPolicy, XCLASS_HELP, type Meta } from "./lib/agents.ts";
 import { briefAdvice, briefSize, type BriefSize } from "./lib/briefsize.ts";
 import { InboxOverlay, InboxStore, makeCliRunner, overlayOptionsFor, REFRESH_MS, startPoller, TOGGLE_KEY, widgetLine, widgetText, type TuiFns } from "./lib/inbox.ts";
-import { DEFAULT_ROUTE_TABLE, legacyRoute, pickRouteArm, pickThinkArm, pickTurnArm, routeNote, thinkNote, turnNote, type RouteInput, type RouteResult, type RouteTable, type ThinkResult, type TurnResult } from "./lib/routearm.ts";
+import { DEFAULT_ROUTE_TABLE, legacyRoute, pickRouteArm, pickThinkArm, pickToolArm, pickTurnArm, routeNote, thinkNote, toolNote, turnNote, type RouteInput, type RouteResult, type RouteTable, type ThinkResult, type ToolResult, type TurnResult } from "./lib/routearm.ts";
 import { NoticeGate } from "./lib/notice.ts";
 import { loadRouteTable } from "./lib/routetable.ts";
 import { predictBrief, type Prediction } from "./lib/routeclassifier.ts";
@@ -34,7 +34,7 @@ import { briefText, rulesText, steEnabled } from "./lib/ste.ts";
 const MAX_WAIT_S = 600;
 // C1b: pi loads an extension once per session. Hash the code at load; agent_spawn warns when the files changed.
 const HERE = dirname(fileURLToPath(import.meta.url));
-const CODE_FILES = [join(HERE, "apex-agents.ts"), join(HERE, "lib", "agents.ts"), join(HERE, "lib", "routearm.ts"), join(HERE, "lib", "briefsize.ts"), join(HERE, "lib", "routetable.ts"), join(HERE, "lib", "routeclassifier.ts")];
+const CODE_FILES = [join(HERE, "apex-agents.ts"), join(HERE, "lib", "agents.ts"), join(HERE, "lib", "routearm.ts"), join(HERE, "lib", "briefsize.ts"), join(HERE, "lib", "routetable.ts"), join(HERE, "lib", "routeclassifier.ts"), join(HERE, "lib", "toollimit.ts")];
 const LOAD_HASH = codeHash(CODE_FILES);
 // A bad depth value (junk, NaN, negative, fraction) counts as "at the ceiling": it can never spawn.
 const depth = () => {
@@ -258,6 +258,14 @@ export default function (pi: ExtensionAPI) {
 			} catch {
 				turnArm = { arm: "error" };
 			}
+			// Tool arm (A/B test, lib/routearm.ts): a fourth, independent random number, drawn after the other three, so
+			// it changes no other draw. A failure gives "error" (no limit).
+			let toolArm: ToolResult;
+			try {
+				toolArm = pickToolArm({ agent: def.name, kind, random: Math.random(), env: process.env }, table);
+			} catch {
+				toolArm = { arm: "error" };
+			}
 			// Brief size (lib/briefsize.ts): counts for meta.json and one advice line. A failure never stops the spawn.
 			let brief: BriefSize | undefined;
 			try {
@@ -278,7 +286,7 @@ export default function (pi: ExtensionAPI) {
 				gate_override: gate.override,
 				...(xclass ? { xclass } : {}),
 				...(kind === "xval" && place ? { repo: place.repo, branch: place.branch, head: place.head } : {}),
-				model: route.model, provider: route.provider, thinking: think.thinking, think_arm: think.arm, turn_arm: turnArm.arm,
+				model: route.model, provider: route.provider, thinking: think.thinking, think_arm: think.arm, turn_arm: turnArm.arm, tool_arm: toolArm.arm,
 				route_arm: route.arm, route_eligible: route.eligible, parent_model: ctx.model?.id,
 				...(brief ? { brief_steps: brief.steps, brief_chars: brief.chars } : {}),
 				...(pred ?? {}),
@@ -292,7 +300,8 @@ export default function (pi: ExtensionAPI) {
 			const briefLine = briefAdvice(def.name, kind, brief); // never refuses; "" for a small brief
 			const thinkLine = thinkNote(think);
 			const turnLine = turnNote(turnArm);
-			const advice = [routeLine, thinkLine, turnLine, briefLine, advice0, budget.note, stale, ...gate.warnings].filter(Boolean).join("\n");
+			const toolLine = toolNote(toolArm);
+			const advice = [routeLine, thinkLine, turnLine, toolLine, briefLine, advice0, budget.note, stale, ...gate.warnings].filter(Boolean).join("\n");
 			const wait = Math.min(Math.max(p.wait_s ?? 0, 0), MAX_WAIT_S);
 			if (wait > 0) {
 				const [r] = await holdWait([m.id], () => manager().wait([m.id], wait * 1000, "all", signal));

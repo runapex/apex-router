@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
-	DEFAULT_ROUTE_TABLE, MODEL_FABLE, MODEL_HAIKU, MODEL_OPUS, MODEL_SONNET, P_OPUS, P_SCOUT_HAIKU, P_SCOUT_SONNET, P_THINK_MEDIUM, P_TURN_STEER, P_WORKER_SONNET_TEST,
+	DEFAULT_ROUTE_TABLE, MODEL_FABLE, MODEL_HAIKU, MODEL_OPUS, MODEL_SONNET, P_OPUS, P_SCOUT_HAIKU, P_SCOUT_SONNET, P_THINK_MEDIUM, P_TOOL_LIMIT, P_TURN_STEER, P_WORKER_SONNET_TEST,
 	pickRouteArm, pickThinkArm, resolveRouteTable, type RouteInput,
 } from "../lib/routearm.ts";
 import { loadRouteTable, registryPath } from "../lib/routetable.ts";
@@ -34,18 +34,18 @@ test("routetable: the built-in table uses the old constants", () => {
 	assert.deepEqual({ ...DEFAULT_ROUTE_TABLE }, {
 		model_sonnet: MODEL_SONNET, model_opus: MODEL_OPUS, model_fable: MODEL_FABLE, model_haiku: MODEL_HAIKU,
 		scout_haiku: P_SCOUT_HAIKU, scout_sonnet: P_SCOUT_SONNET, worker_sonnet_test: P_WORKER_SONNET_TEST, heavy_opus: P_OPUS, worker_think_medium: P_THINK_MEDIUM,
-		worker_turn_steer: P_TURN_STEER,
+		worker_turn_steer: P_TURN_STEER, worker_tool_limit: P_TOOL_LIMIT,
 	});
 	assert.ok(Object.isFrozen(DEFAULT_ROUTE_TABLE));
 });
 
 test("routetable: resolveRouteTable keeps good fields and uses the built-in value for each bad or missing field", () => {
 	for (const raw of [undefined, null, 1, "x", true, [], [0.1]]) assert.deepEqual(resolveRouteTable(raw), { ...DEFAULT_ROUTE_TABLE }, JSON.stringify(raw));
-	const good = { model_sonnet: "s", model_opus: "o", model_fable: "f", model_haiku: "h", scout_haiku: 0.5, scout_sonnet: 0, worker_sonnet_test: 1, heavy_opus: 0.25, worker_think_medium: 0.75, worker_turn_steer: 0.1 };
+	const good = { model_sonnet: "s", model_opus: "o", model_fable: "f", model_haiku: "h", scout_haiku: 0.5, scout_sonnet: 0, worker_sonnet_test: 1, heavy_opus: 0.25, worker_think_medium: 0.75, worker_turn_steer: 0.1, worker_tool_limit: 0.2 };
 	assert.deepEqual(resolveRouteTable(good), good);
 	const bad = {
 		model_sonnet: "", model_opus: "   ", model_fable: 42, model_haiku: "",
-		scout_haiku: 1.01, scout_sonnet: -0.1, worker_sonnet_test: 1.0001, heavy_opus: "0.2", worker_think_medium: Number.NaN, worker_turn_steer: 1.5,
+		scout_haiku: 1.01, scout_sonnet: -0.1, worker_sonnet_test: 1.0001, heavy_opus: "0.2", worker_think_medium: Number.NaN, worker_turn_steer: 1.5, worker_tool_limit: -1,
 	};
 	assert.deepEqual(resolveRouteTable(bad), { ...DEFAULT_ROUTE_TABLE });
 	for (const v of [Number.POSITIVE_INFINITY, null, true, [0.5], { v: 0.5 }]) {

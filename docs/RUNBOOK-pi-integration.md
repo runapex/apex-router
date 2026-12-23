@@ -303,6 +303,7 @@ Those units read `ornith.env` at startup — no plist edits required.
 | `apex-ste.ts` | Adds the ASD-STE100 rules to the system prompt (see `docs/STE.md`). `/ste` shows them. | `APEX_STE=0` |
 | `apex-hangguard.ts` | Changes bash calls that can hang (see below). Log: `~/.apex-router/pi-hangguard/YYYY-MM-DD-<pid>.jsonl` (no command text, 14 days). | `APEX_HANGGUARD=0`, or `# apex-hangguard: off` in one command |
 | `apex-agents.ts` | Tools `agent_spawn`, `agent_status`, `agent_wait`, `agent_cancel`, `agent_result`, and `/agents`. | remove the package |
+| `apex-toollimit.ts` | Cuts a long bash result to head, tail and a file path (see "Tool output limit"). Log: `~/.apex-router/pi-toollimit/YYYY-MM-DD-<pid>.jsonl` (counts only, 14 days). | off by default; on with `APEX_TOOL_LIMIT=<N>` (N ≥ 2000) |
 | `apex-playbook.ts` | Adds the index of the playbook store to the system prompt (section `playbooks`; see "Playbook store"). `/playbooks` shows it. | `APEX_PLAYBOOK=0` |
 | `apex-filter.ts` | Opt-in, not in `install.sh`. Rewrites a final report that needs your decision, so the decision comes first (see "Message filter" below). `/filter`. | off by default; `APEX_MSG_FILTER=0` |
 
@@ -522,6 +523,18 @@ A bad value (not a whole number from 1 to 10000) gives no steer. An error in the
 For `turn-steer`, the `agent_spawn` text has one more line: `turn arm turn-steer: one check message at turn 60 (…)`.
 Compare the arms with `apex-router job-record report --by turn_arm`.
 
+Tool arm (`pickToolArm` in `lib/routearm.ts`, with a fourth, independent random number). The draw comes after the other three draws, so it changes none of them:
+
+| Condition | Arm | Effect |
+|---|---|---|
+| agent `worker`, kind `pi`, random < `worker_tool_limit` (0.5) | `tool-limit` | the child gets `APEX_TOOL_LIMIT=8000` |
+| the same condition, random ≥ `worker_tool_limit` | `tool-keep` | no change |
+| `APEX_ROUTE_AB=0`, or all other spawns | `none` | no change |
+| an error in the choice | `error` | no change |
+
+For `tool-limit`, the `agent_spawn` text has one more line: `tool arm tool-limit: bash results above 8000 characters are cut (…)`.
+Compare the arms with `apex-router job-record report --by tool_arm`. The section "Tool output limit" gives the limit rules.
+
 Route table: the model ids and the probabilities are data. The built-in table is `DEFAULT_ROUTE_TABLE` in `lib/routearm.ts`. It is equal to `route_arms` in `src/apex_router/model_registry.py` (`DEFAULTS`). A node test makes sure that the two are equal.
 `lib/routetable.ts` reads `route_arms` from `~/.apex-router/models.json` (`APEX_MODEL_REGISTRY` moves the file) at each spawn.
 
@@ -537,6 +550,7 @@ Route table: the model ids and the probabilities are data. The built-in table is
 | `heavy_opus` | 0.5 | probability of rule g |
 | `worker_think_medium` | 0.5 | probability of `think-medium` |
 | `worker_turn_steer` | 0.5 | probability of `turn-steer` |
+| `worker_tool_limit` | 0.5 | probability of `tool-limit` |
 
 A probability must be a number from 0 to 1. A model id must be a string that is not empty. Each bad or missing key gets the built-in value. A file that is missing or bad gives the built-in table.
 
@@ -554,6 +568,7 @@ Fields in `meta.json`:
 | `think_arm` | `think-medium`, `think-keep`, `none` or `error` |
 | `turn_arm` | `turn-steer`, `turn-keep`, `none` or `error` |
 | `turn_steer_at` | the time (ms) of the turn-check steer (`turn-steer` jobs that reached turn 60) |
+| `tool_arm` | `tool-limit`, `tool-keep`, `none` or `error` |
 | `brief_steps` | the number of numbered steps in the task (`pi` jobs) |
 | `brief_chars` | the number of characters in the task (`pi` jobs) |
 
@@ -574,6 +589,44 @@ Procedure:
 3. To change a probability or a model id, set the key under `route_arms` in `~/.apex-router/models.json`.
 4. To stop the test, set `APEX_ROUTE_AB=0` in the environment of the parent pi.
 5. Run `/reload` or start pi again after a change of the code.
+
+### Tool output limit
+
+The extension `apex-toollimit.ts` (logic in `lib/toollimit.ts`) cuts a long bash result.
+Measured in 14 days: results of 8,000 characters or more were 12 % of the results and 54 % of the result characters. Bash gave 77 % of the characters.
+Each result character goes to the prompt cache one time. Each later turn reads it again.
+
+| Item | Value |
+|---|---|
+| Switch | `APEX_TOOL_LIMIT=<N>`. N must be a whole number of 2000 or more. Another value (or no value) gives no limit. |
+| Tool | `bash` only. Other tools stay unchanged. |
+| Trigger | the text of the result has more than N characters |
+| New result | the first 40 % of N, one marker line, the last 40 % of N |
+| Cut | at a line end when one is within 200 characters (the head and the tail never pass 40 % of N); never inside a surrogate pair |
+| Full text file | `~/.apex-router/pi-toolout/<session id>/` (a job too: its session id is `apexjob-<job id>`). Mode 0600, folder 0700. |
+| Clean-up | at session start, files older than 14 days are deleted |
+| Log | `~/.apex-router/pi-toollimit/YYYY-MM-DD-<pid>.jsonl`, mode 0600, 14 days. Fields: `ts`, `chars_before`, `chars_after`. No text, no path. |
+| Unchanged | the error flag, `details`, and each result at or below N |
+
+The marker line has this form:
+
+```
+[apex-toollimit: output cut. Total 52,310 characters, 1,204 lines. Shown: lines 1-80 and 1150-1204. Full text: <path> . Read a part with the read tool (offset, limit) or with grep.]
+```
+
+Rules:
+
+1. A failure to write the file keeps the result unchanged.
+2. The handler never stops a tool call. An error gives the result unchanged.
+3. A child job gets `APEX_TOOL_LIMIT` only from its tool arm (`tool-limit`: 8000). A child never passes it to its own sub-agents.
+4. A value that you set in the main session stays in that session. Child jobs do not get it.
+
+Procedure: use the limit in one main session.
+
+1. Start pi with `APEX_TOOL_LIMIT=8000 pi`.
+2. Run a command with a long output.
+3. Make sure that the result shows the marker line.
+4. Read the full text with `read` (offset, limit) or `grep` on the path of the marker line.
 
 ### Job end: resume, partial result, git head
 
@@ -741,6 +794,7 @@ Design: `docs/research/2026-12-21-rsi-core.md`. The output holds codes and numbe
 |---|---|---|---|
 | `scout`, `worker_test`, `heavy`, `think` | `arm` | `route_arm`, `think_arm` | the arms of the route bandit points |
 | `turn` | `arm` | `turn_arm` | `turn-steer`, `turn-keep` |
+| `tool` | `arm` | `tool_arm` | `tool-limit`, `tool-keep` |
 | `brief_xclass` | `shadow` | `pred_xclass` | none; label `xclass` |
 
 | Level | Gate |

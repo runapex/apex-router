@@ -24,7 +24,8 @@ import { closeSync, existsSync, fstatSync, mkdirSync, opendirSync, openSync, rea
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 
-import { TURN_STEER_AT } from "./routearm.ts";
+import { TOOL_LIMIT_AT, TURN_STEER_AT } from "./routearm.ts";
+import { parseToolLimit, TOOL_LIMIT_ENV } from "./toollimit.ts";
 
 export type JobState = "queued" | "queued(pressure)" | "running" | "done" | "failed" | "killed" | "timed_out(idle)" | "timed_out(wall)" | "killed(cost)";
 export const FINAL: ReadonlySet<string> = new Set(["done", "failed", "killed", "timed_out(idle)", "timed_out(wall)", "killed(cost)"]);
@@ -62,6 +63,8 @@ export type Spec = {
 	think_arm?: string;
 	/** Turn arm of the A/B test (lib/routearm.ts pickTurnArm). "turn-steer" gives the child APEX_AGENT_TURN_STEER. */
 	turn_arm?: string;
+	/** Tool arm of the A/B test (lib/routearm.ts pickToolArm). "tool-limit" gives the child APEX_TOOL_LIMIT. */
+	tool_arm?: string;
 	/** Local brief classifier, shadow mode (lib/routeclassifier.ts): recorded, used by no decision. */
 	pred_xclass?: string;
 	pred_test_oracle?: string;
@@ -166,6 +169,8 @@ export type Meta = {
 	think_arm?: string;
 	/** Turn arm of the A/B test (lib/routearm.ts pickTurnArm). "turn-steer" gives the child APEX_AGENT_TURN_STEER. */
 	turn_arm?: string;
+	/** Tool arm of the A/B test (lib/routearm.ts pickToolArm). "tool-limit" gives the child APEX_TOOL_LIMIT. */
+	tool_arm?: string;
 	/** Local brief classifier, shadow mode (lib/routeclassifier.ts): recorded, used by no decision. */
 	pred_xclass?: string;
 	pred_test_oracle?: string;
@@ -454,7 +459,7 @@ export function readPressure(path = join(homedir(), ".apex-router", "pressure.js
  *  inherited env: a plain child (no maxDepth) gets max = its depth, so it cannot spawn; a child with
  *  maxDepth N may nest N - 1 more levels. Hard ceiling MAX_TREE_DEPTH, and bad inputs mean "leaf". */
 export const MAX_TREE_DEPTH = 3;
-export function childEnv(env: NodeJS.ProcessEnv, jobId: string, maxDepth?: number, jobDir?: string, maxCost?: number, turnSteer?: number): NodeJS.ProcessEnv {
+export function childEnv(env: NodeJS.ProcessEnv, jobId: string, maxDepth?: number, jobDir?: string, maxCost?: number, turnSteer?: number, toolLimit?: number): NodeJS.ProcessEnv {
 	const parent = Number(env.APEX_AGENT_DEPTH ?? "0");
 	const depth = Math.min((Number.isInteger(parent) && parent >= 0 ? parent : MAX_TREE_DEPTH) + 1, MAX_TREE_DEPTH + 1);
 	const extra = maxDepth !== undefined && Number.isInteger(maxDepth) && maxDepth > 1 ? maxDepth - 1 : 0;
@@ -466,6 +471,10 @@ export function childEnv(env: NodeJS.ProcessEnv, jobId: string, maxDepth?: numbe
 	else delete out.APEX_AGENT_MAX_COST; // never inherit the parent's budget
 	if (turnSteer !== undefined && Number.isInteger(turnSteer) && turnSteer > 0) out[TURN_STEER_ENV] = String(turnSteer);
 	else delete out[TURN_STEER_ENV]; // never inherit the parent's turn arm (a grandchild gets only its own)
+	// Tool arm: only the child's own arm sets APEX_TOOL_LIMIT. A value of the parent (its arm, or a value that the user
+	// set in the main session) never goes to a child.
+	if (toolLimit !== undefined && parseToolLimit(String(toolLimit)) === toolLimit) out[TOOL_LIMIT_ENV] = String(toolLimit);
+	else delete out[TOOL_LIMIT_ENV];
 	return out;
 }
 
@@ -739,6 +748,7 @@ export class JobManager {
 			...(spec.brief_chars !== undefined ? { brief_chars: spec.brief_chars } : {}),
 			...(spec.think_arm !== undefined ? { think_arm: spec.think_arm } : {}),
 			...(spec.turn_arm !== undefined ? { turn_arm: spec.turn_arm } : {}),
+			...(spec.tool_arm !== undefined ? { tool_arm: spec.tool_arm } : {}),
 			...(spec.pred_xclass !== undefined ? { pred_xclass: spec.pred_xclass } : {}),
 			...(spec.pred_test_oracle !== undefined ? { pred_test_oracle: spec.pred_test_oracle } : {}),
 			...(spec.pred_task_type !== undefined ? { pred_task_type: spec.pred_task_type } : {}),
@@ -791,7 +801,8 @@ export class JobManager {
 		try {
 			const child = spawn(cmd!, args, {
 				cwd: m.cwd, detached: true, stdio: ["ignore", out, err],
-				env: childEnv(process.env, m.id, m.max_depth, dir, m.max_cost, m.kind === "pi" && m.turn_arm === "turn-steer" ? TURN_STEER_AT : undefined),
+				env: childEnv(process.env, m.id, m.max_depth, dir, m.max_cost, m.kind === "pi" && m.turn_arm === "turn-steer" ? TURN_STEER_AT : undefined,
+					m.kind === "pi" && m.tool_arm === "tool-limit" ? TOOL_LIMIT_AT : undefined),
 			});
 			pid = child.pid;
 			child.on("error", e => {

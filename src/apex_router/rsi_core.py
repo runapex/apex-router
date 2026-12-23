@@ -65,6 +65,9 @@ def _levers() -> tuple[dict, ...]:
     turn = ("turn-steer", "turn-keep")
     out.append({"name": "turn", "kind": "arm", "scope": ("worker",), "field": "turn_arm", "arms": turn,
                 "_tests": tuple(_arm_test("turn_arm", a) for a in turn), "point": None})
+    tool = ("tool-limit", "tool-keep")
+    out.append({"name": "tool", "kind": "arm", "scope": ("worker",), "field": "tool_arm", "arms": tool,
+                "_tests": tuple(_arm_test("tool_arm", a) for a in tool), "point": None})
     out.append({"name": "brief_xclass", "kind": "shadow", "scope": ("all",), "field": "pred_xclass", "label": "xclass",
                 "arms": (), "_tests": (), "point": None})
     return tuple(out)
