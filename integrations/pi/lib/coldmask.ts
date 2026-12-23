@@ -8,7 +8,8 @@
  * Stable text: the stub depends only on the stored row (tool name, character count), so each request after the
  * mask sends the same bytes.
  * Match: a request message has no session entry id. A stored row therefore names one result by toolCallId,
- * tool name, character count and message timestamp (`ts`; rows without `ts` match on the first 3 only). Each
+ * tool name, character count and message timestamp (`ts`). A row with no `ts`, or a result with no timestamp,
+ * is never masked: such a row has no anchor and can take a new result with a reused id (xval cneg P1). Each
  * row masks only the first result in the list that matches. A new result with the same toolCallId as an old
  * masked result stays unchanged.
  */
@@ -75,7 +76,7 @@ const keyOf = (it: MaskItem): string => JSON.stringify([it.id, it.tool, it.chars
 
 function matches(m: Msg, it: MaskItem): boolean {
 	if (m?.role !== "toolResult" || m.isError === true || m.toolCallId !== it.id || toolOf(m) !== it.tool) return false;
-	if (typeof it.ts === "number" && m.timestamp !== it.ts) return false;
+	if (typeof it.ts !== "number" || !Number.isFinite(it.ts) || m.timestamp !== it.ts) return false; // no anchor: no mask
 	return textChars(m) === it.chars;
 }
 
@@ -121,8 +122,8 @@ export function select(messages: Msg[], cfg: Config, done: readonly MaskItem[] =
 		if (typeof id !== "string" || !id) continue;
 		const chars = textChars(m);
 		if (!(chars > cfg.minChars)) continue;
-		const it: MaskItem = { id, tool: toolOf(m), chars };
-		if (typeof m.timestamp === "number" && Number.isFinite(m.timestamp)) it.ts = m.timestamp;
+		if (typeof m.timestamp !== "number" || !Number.isFinite(m.timestamp)) continue; // no anchor: not masked
+		const it: MaskItem = { id, tool: toolOf(m), chars, ts: m.timestamp };
 		const k = keyOf(it);
 		if (keys.has(k)) continue; // two results with the same row: an ambiguous match, mask the first only
 		keys.add(k);
@@ -140,8 +141,8 @@ export function maskFromEntries(entries: Msg[]): MaskItem[] {
 		if (e?.type !== "custom" || e.customType !== MASK_ENTRY || !Array.isArray(e.data?.items)) continue;
 		for (const r of e.data.items) {
 			if (typeof r?.id !== "string" || typeof r.tool !== "string" || typeof r.chars !== "number") continue;
-			const it: MaskItem = { id: r.id, tool: r.tool, chars: r.chars };
-			if (typeof r.ts === "number" && Number.isFinite(r.ts)) it.ts = r.ts;
+			if (typeof r.ts !== "number" || !Number.isFinite(r.ts)) continue; // a row with no anchor is not used
+			const it: MaskItem = { id: r.id, tool: r.tool, chars: r.chars, ts: r.ts };
 			const k = keyOf(it);
 			if (keys.has(k)) continue;
 			keys.add(k);

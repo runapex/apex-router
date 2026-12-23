@@ -59,7 +59,7 @@ test("select: only old, long, ok tool results; last 10 turns are kept", () => {
 
 test("applyMask: same stub each time, only tool results, unchanged list gives undefined", () => {
 	const msgs = session(15, 0, { errorAt: 1 });
-	const mask = [{ id: "c0", tool: "bash", chars: 5000 }, { id: "c1", tool: "bash", chars: 5000 }];
+	const mask = [{ id: "c0", tool: "bash", chars: 5000, ts: 1 }, { id: "c1", tool: "bash", chars: 5000, ts: 1001 }];
 	const a = applyMask(msgs, mask)!;
 	const b = applyMask(structuredClone(msgs), mask)!;
 	assert.equal(JSON.stringify(a), JSON.stringify(b));
@@ -68,9 +68,10 @@ test("applyMask: same stub each time, only tool results, unchanged list gives un
 	assert.equal(a[4], msgs[4]); // error flag: unchanged
 	assert.equal(msgs[2].content[0].text.length, 5000); // input not changed
 	assert.equal(applyMask(msgs, []), undefined);
-	assert.equal(applyMask(msgs, [{ id: "zz", tool: "t", chars: 1 }]), undefined);
-	assert.equal(applyMask(msgs, [{ id: "c0", tool: "read", chars: 5000 }]), undefined); // other tool name
-	assert.equal(applyMask(msgs, [{ id: "c0", tool: "bash", chars: 4999 }]), undefined); // other size
+	assert.equal(applyMask(msgs, [{ id: "zz", tool: "t", chars: 1, ts: 1 }]), undefined);
+	assert.equal(applyMask(msgs, [{ id: "c0", tool: "read", chars: 5000, ts: 1 }]), undefined); // other tool name
+	assert.equal(applyMask(msgs, [{ id: "c0", tool: "bash", chars: 4999, ts: 1 }]), undefined); // other size
+	assert.equal(applyMask(msgs, [{ id: "c0", tool: "bash", chars: 5000 }]), undefined); // no time: no anchor
 	assert.equal(applyMask(msgs, [{ id: "c0", tool: "bash", chars: 5000, ts: 7 }]), undefined); // other time
 });
 
@@ -78,24 +79,29 @@ test("matchIndexes: a row masks only the first result that matches; a new result
 	const msgs = session(15, 0);
 	const late = { ...msgs[2], content: [{ type: "text", text: big() }], timestamp: 99_000 };
 	msgs.push(late); // same id c0, same tool, same size, later time
-	assert.deepEqual([...matchIndexes(msgs, [{ id: "c0", tool: "bash", chars: 5000 }]).keys()], [2]); // no ts: first only
+	assert.deepEqual([...matchIndexes(msgs, [{ id: "c0", tool: "bash", chars: 5000 }]).keys()], []); // no ts: no anchor, no mask (xval cneg P1)
+	// the old result is gone (compaction) and a new result reuses the id and the size: a row with no ts must not take it
+	const reused = [{ role: "toolResult", toolCallId: "c0", toolName: "bash", content: [{ type: "text", text: "N".repeat(5000) }], timestamp: 500_000 }];
+	assert.deepEqual([...matchIndexes(reused, [{ id: "c0", tool: "bash", chars: 5000 }]).keys()], []);
+	assert.equal(applyMask(reused, [{ id: "c0", tool: "bash", chars: 5000 }]), undefined);
+	assert.deepEqual([...matchIndexes(reused, [{ id: "c0", tool: "bash", chars: 5000, ts: 1 }]).keys()], []);
 	assert.deepEqual([...matchIndexes(msgs, [{ id: "c0", tool: "bash", chars: 5000, ts: 99_000 }]).keys()], [msgs.length - 1]);
 	assert.deepEqual([...matchIndexes(msgs, [{ id: "c0", tool: "bash", chars: 5000, ts: 1 }]).keys()], [2]);
 });
 
 test("maskFromEntries: first copy of a row wins; other entries ignored", () => {
 	const m = maskFromEntries([
-		{ type: "custom", customType: MASK_ENTRY, data: { items: [{ id: "a", tool: "bash", chars: 3000 }] } },
-		{ type: "custom", customType: "other", data: { items: [{ id: "b", tool: "bash", chars: 3000 }] } },
-		{ type: "custom", customType: MASK_ENTRY, data: { items: [{ id: "a", tool: "read", chars: 9 }, { id: "c", tool: "read", chars: 4000 }, { bad: 1 }] } },
+		{ type: "custom", customType: MASK_ENTRY, data: { items: [{ id: "a", tool: "bash", chars: 3000, ts: 1 }, { id: "old", tool: "bash", chars: 3000 }] } },
+		{ type: "custom", customType: "other", data: { items: [{ id: "b", tool: "bash", chars: 3000, ts: 2 }] } },
+		{ type: "custom", customType: MASK_ENTRY, data: { items: [{ id: "a", tool: "read", chars: 9, ts: 3 }, { id: "c", tool: "read", chars: 4000, ts: 4 }, { bad: 1 }] } },
 		{ type: "custom", customType: MASK_ENTRY, data: null },
 	]);
-	assert.deepEqual(m, [{ id: "a", tool: "bash", chars: 3000 }, { id: "a", tool: "read", chars: 9 }, { id: "c", tool: "read", chars: 4000 }]);
+	assert.deepEqual(m, [{ id: "a", tool: "bash", chars: 3000, ts: 1 }, { id: "a", tool: "read", chars: 9, ts: 3 }, { id: "c", tool: "read", chars: 4000, ts: 4 }]); // the row with no ts is not used
 	const t = maskFromEntries([
 		{ type: "custom", customType: MASK_ENTRY, data: { items: [{ id: "a", tool: "bash", chars: 3000, ts: 5 }] } },
 		{ type: "custom", customType: MASK_ENTRY, data: { items: [{ id: "a", tool: "bash", chars: 3000, ts: 5 }, { id: "a", tool: "bash", chars: 3000, ts: "x" }] } },
 	]);
-	assert.deepEqual(t, [{ id: "a", tool: "bash", chars: 3000, ts: 5 }, { id: "a", tool: "bash", chars: 3000 }]);
+	assert.deepEqual(t, [{ id: "a", tool: "bash", chars: 3000, ts: 5 }]); // the row with a bad ts is not used
 });
 
 test("logRow: counts only", () => {

@@ -361,7 +361,7 @@ Method:
 
 1. At `before_agent_start`, the extension writes one `custom` entry `apex-coldmask` to the session file. The entry has one row for each masked result: toolCallId, tool name, character count and message timestamp. It holds no output text.
 2. At each request, the `context_with_system` handler reads all `apex-coldmask` entries of the active branch. It puts the same stub on each masked result.
-3. A request message has no session entry id. A row masks only the first result that matches all its fields. A new result with the toolCallId of an old masked result stays unchanged.
+3. A request message has no session entry id. A row masks only the first result that matches all its fields. A new result with the toolCallId of an old masked result stays unchanged. A row with no timestamp, and a result with no timestamp, are never masked.
 4. The handler changes only tool results. Each system message (the leading prompt and later patches) keeps its place. A `context` handler is not used: a changed list from `context` makes pi move later system patches into the leading system message, and the prompt prefix changes.
 5. The stub depends only on the stored entry. Each later request sends the same text, so the new cache prefix is stable.
 
