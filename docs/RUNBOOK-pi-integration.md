@@ -917,6 +917,7 @@ Design: `docs/research/2026-12-21-rsi-core.md`. The output holds codes and numbe
 | `scout`, `worker_test`, `heavy`, `think` | `arm` | `route_arm`, `think_arm` | the arms of the route bandit points |
 | `turn` | `arm` | `turn_arm` | `turn-steer`, `turn-keep` |
 | `tool` | `arm` | `tool_arm` | `tool-limit`, `tool-keep` |
+| `notes` | `arm` | `notes_arm` | `notes-on`, `notes-off` |
 | `brief_xclass` | `shadow` | `pred_xclass` | none; label `xclass` |
 
 | Level | Gate |
@@ -1218,6 +1219,92 @@ A candidate needs 3 or more calls (`--min`) in 2 or more sessions. The order is 
 
 `mine` prints counts only and writes no file. `--show` prints the text of one sample to the terminal.
 
+
+## Notes store
+
+The notes store keeps short facts about a repo for the next worker jobs in the same repo.
+Measured: 38 % of the turns of a worker job come before its first file change. The notes aim at this search phase.
+The store is local. It calls no model and no network.
+
+| Item | Value |
+|---|---|
+| Module | `src/apex_router/notes.py` |
+| Store root | `~/.apex-router/notes` (`APEX_NOTES_DIR` replaces it) |
+| Repo key | first 12 hex characters of the SHA-256 of the absolute path of the git common dir (`repo` in `meta.json`) |
+| Notes file | `<key>/notes.jsonl`; row fields `id`, `text`, `state`, `created`, `src_job` |
+| Note id | first 10 hex characters of the SHA-256 of the text in lower case, with spaces joined |
+| State | `candidate`, `active` or `retired` |
+| Active file | `<key>/active.md`; one line `- <text>` for each active note |
+| Modes | folder 0700, file 0600; each write is an atomic replace under the lock `<key>/.lock` |
+| Text | 160 characters or fewer, one line, no control character, no `<`, `>` or backtick |
+| Active notes | 12 for each repo at most |
+
+| Command | Result |
+|---|---|
+| `apex-router notes collect [--days N]` | adds the `NOTE:` lines of ended worker jobs as candidates |
+| `apex-router notes list [--repo PATH \| --key K] [--state S]` | notes of one repo or of all repos |
+| `apex-router notes accept KEY ID...` | sets the notes to `active`; writes `active.md` again |
+| `apex-router notes retire KEY ID...` | sets the notes to `retired`; writes `active.md` again |
+| `apex-router notes add --repo PATH TEXT` | adds one `active` note; writes `active.md` again |
+| `apex-router notes show --repo PATH` | the key and the active notes of the repo |
+
+Each command takes `--json`. `PATH` is a work tree or a git dir. The command gets the git common dir from `git rev-parse`.
+
+Flow:
+
+1. A worker job ends its report with lines `NOTE: <one fact>`.
+2. The nightly step `notes collect` (`--days 3`) reads `result.md` of the ended worker jobs.
+3. Find the candidates: `apex-router notes list --state candidate`.
+4. Accept a good candidate: `apex-router notes accept <key> <id>`.
+5. Retire an old note: `apex-router notes retire <key> <id>`.
+6. A job of the arm `notes-on` gets the lines of `active.md` of its repo (pi side).
+
+Rules:
+
+| Rule | Behavior |
+|---|---|
+| `NOTE:` lines | the first 3 lines of each job; a line can start with spaces |
+| Text in the store | skipped (compare in lower case, spaces joined), in each state |
+| Text that breaks a limit | skipped and counted (`bad_text`) |
+| Job with no `repo` or `git_dir` in `meta.json` | skipped and counted (`no_repo`) |
+| Two runs of `collect` | the second run gives the same store |
+| `accept` or `add` of the 13th active note | refused (exit 2) with the count and the limit |
+| Bad `notes.jsonl` line | skipped and counted (`bad_lines`); a write keeps the line as it is |
+| Missing store file | an empty store |
+| Symlinked store folder or file | skipped and counted (`skipped_repos`); `accept`, `retire`, `add` refuse it (exit 2) |
+| Key that does not match `[0-9a-f]{12}` | refused (exit 2) |
+
+WARNING: A note text must not go into the job record, a label row or a log. These files hold ids and counts only.
+
+### Notes store: lever `notes` and reward
+
+| Item | Value |
+|---|---|
+| Lever | `notes`, kind `arm`, scope `worker`, field `notes_arm`, arms `notes-on`, `notes-off` |
+| `meta.json` fields (pi side) | `notes_arm` (`notes-on`, `notes-off`, `none`), `notes_n` (count of note lines given) |
+| Job record fields | `notes_arm`, `notes_n`, `search_turns`, `first_change`, `search_src` |
+| `search_turns` | count of assistant turns before the first file change (`write`, `edit`, or a bash command that writes a file) |
+| `first_change` | `true` when the job made a file change; with no change, `search_turns` counts all assistant turns |
+| `search_src` | `events`, or `none` when `events.jsonl` is missing, bad, a symlink or above 200 MB |
+| Read of `events.jsonl` | one time for a job in a final state; the next build takes the fields from the old row |
+| Test arm | `notes_arm` is in `TEST_ARMS` of `scripts/job_outcome_labels.py` |
+
+The graded reward `rsi_core.reward(row)` uses the first outside source of the row:
+
+| Source | Reward |
+|---|---|
+| `outcome:git` | 1.0 for `kept`, else 0.0 |
+| `outcome:xval` | 1.0 for a GO at review round 1, 0.5 for a GO at round 2, else 0.0; `xval_last` must be GO |
+| `judge:gpt` | 1.0 for `success`, else 0.0 |
+| no source | no reward |
+
+`apex-router rsi status` shows `rew` (mean reward) and `search` (median `search_turns`) for each arm of each arm lever.
+The reward is report only. It does not change a level gate.
+
+1. Run `apex-router job-record build`.
+2. Run `apex-router job-record report --by notes_arm`.
+3. Run `apex-router rsi status --no-ledger`.
+4. Compare `rew` and `search` of `notes-on` and `notes-off`. Use 30 or more jobs in each arm.
 
 ## xval cost
 

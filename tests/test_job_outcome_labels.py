@@ -794,3 +794,8 @@ def test_is_test_arm_agrees_with_the_lever_arms_of_the_rsi_core(mod):
         m = {k: v for k, v in {"agent": agent, "tool_arm": to}.items() if v is not None}
         in_lever = any(t(m) for lv in rc.LEVERS if lv["kind"] == "arm" for t in lv["_tests"])
         assert mod.is_test_arm(m) is in_lever, m
+    assert {"notes-on", "notes-off"} <= lever
+    for agent, no in itertools.product(("worker", "reviewer", "scout"), every):       # the notes arm field (lever `notes`)
+        m = {k: v for k, v in {"agent": agent, "notes_arm": no}.items() if v is not None}
+        in_lever = any(t(m) for lv in rc.LEVERS if lv["kind"] == "arm" for t in lv["_tests"])
+        assert mod.is_test_arm(m) is in_lever, m

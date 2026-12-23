@@ -377,6 +377,101 @@ def test_tool_arm_reaches_the_row_and_the_report(jr):
     assert {g["tool_arm"] for g in rep["groups"]} == {"tool-limit", "tool-keep", "-"}
 
 
+# --- notes arm and search phase ---
+
+def test_notes_arm_reaches_the_row_and_the_report(jr):
+    _job(jr, "j1", notes_arm="notes-on", notes_n=4)
+    _job(jr, "j2", notes_arm="notes-off", notes_n=0)
+    _job(jr, "j3", notes_arm="PRIVATE BRIEF /srv/x.txt", notes_n="a b c")
+    jr.build()
+    rows = _rows(jr)
+    assert (rows["j1"]["notes_arm"], rows["j1"]["notes_n"], rows["j2"]["notes_n"]) == ("notes-on", 4, 0)
+    assert "notes_arm" not in rows["j3"] and "notes_n" not in rows["j3"]
+    assert "notes_arm" in jr.BY and {"notes_arm", "notes_n"} <= set(jr.META_FIELDS)
+    rep = jr.report(by="notes_arm")
+    assert {g["notes_arm"] for g in rep["groups"]} == {"notes-on", "notes-off", "-"}
+    assert "search" in jr.format_report(rep)
+
+
+def _events(d, *evs, raw=""):
+    (d / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in evs) + raw)
+
+
+def _asst():
+    return {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": SECRET}]}}
+
+
+def _tool(name, **args):
+    return {"type": "tool_execution_start", "toolName": name, "args": args}
+
+
+def test_search_turns_count_the_turns_before_the_first_file_change(jr):
+    d = jr.JOB_DIRS[0]
+    _job(jr, "j1")
+    _events(d / "j1", {"type": "session"}, _asst(), _tool("bash", command="rg -n x 2>/dev/null | head"), _asst(),
+            _tool("bash", command="python3 - <<'E'\nif a > 3: print(a)\nE"), _asst(), _tool("read", path="/x"),
+            _asst(), _tool("edit", path="/x"), _asst(), _tool("write", path="/y"), raw="not json\n{\"type\":\"message_end\",\n")
+    _job(jr, "j2")
+    _events(d / "j2", _asst(), _asst(), _tool("bash", command="echo hi > out.txt"))
+    _job(jr, "j3")
+    _events(d / "j3", _asst(), _tool("read", path="/x"), _asst())
+    _job(jr, "j4")                                         # no events file
+    _job(jr, "j5")
+    _events(d / "j5", raw="garbage\n\x00\x01")
+    res = jr.build()
+    rows = _rows(jr)
+    assert (rows["j1"]["search_turns"], rows["j1"]["first_change"], rows["j1"]["search_src"]) == (3, True, "events")
+    assert (rows["j2"]["search_turns"], rows["j2"]["first_change"]) == (1, True)
+    assert (rows["j3"]["search_turns"], rows["j3"]["first_change"]) == (2, False)
+    for j in ("j4", "j5"):
+        assert rows[j]["search_src"] == "none" and "search_turns" not in rows[j]
+    assert res["events_read"] == 5 and res["with_search"] == 3
+    assert "SECRET" not in jr.OUT.read_text()
+
+
+def test_search_turns_are_read_one_time_for_a_final_job(jr, monkeypatch):
+    d = jr.JOB_DIRS[0]
+    _job(jr, "j1")
+    _events(d / "j1", _asst(), _tool("write", path="/y"))
+    _job(jr, "j2", state="running", ended=None)
+    _events(d / "j2", _asst(), _asst())
+    assert jr.build()["events_read"] == 2
+    _events(d / "j1", _asst(), _asst(), _asst(), _tool("write", path="/y"))   # a final job is not read again
+    res = jr.build()
+    assert res["events_read"] == 1 and _rows(jr)["j1"]["search_turns"] == 0
+    assert _rows(jr)["j2"]["search_turns"] == 2
+
+
+def test_search_phase_refuses_a_huge_or_symlinked_file(jr, monkeypatch, tmp_path):
+    d = jr.JOB_DIRS[0]
+    _job(jr, "j1")
+    _events(d / "j1", _asst(), _tool("write", path="/y"))
+    monkeypatch.setattr(jr, "EVENTS_MAX_BYTES", 10)
+    assert jr.search_phase(d / "j1" / "events.jsonl") == {"search_src": "none"}
+    monkeypatch.setattr(jr, "EVENTS_MAX_BYTES", 10 ** 9)
+    real = tmp_path / "ev.jsonl"
+    real.write_text((d / "j1" / "events.jsonl").read_text())
+    (d / "j1" / "events.jsonl").unlink()
+    (d / "j1" / "events.jsonl").symlink_to(real)
+    assert jr.search_phase(d / "j1" / "events.jsonl") == {"search_src": "none"}
+    assert jr.search_phase(tmp_path) == {"search_src": "none"}                 # a folder, not a file
+
+
+@pytest.mark.parametrize("cmd,writes", [
+    ("echo a > /tmp/x", True), ("cat >> f.txt", True), ("cmd | tee log", True), ("sed -i '' s/a/b/ f", True),
+    ("cp a b", True), ("mv a b", True), ("git apply p.diff", True), ("cat > f <<EOF\nx > y\nEOF", True),
+    ("python3 - <<'E'\nopen(p, 'w').write(s)\nE", True), ("python3 - <<'E'\nPath(p).write_text(s)\nE", True),
+    ("ls 2>/dev/null", False), ("cmd 2>&1 | head", False), ("grep 'a>b' f", False), ("git diff", False),
+    ("awk '{if($1>2)print}' f", False), ("python3 - <<'E'\nif a > 3: print(1)\nE", False), ("rg -n x src", False),
+    (None, False),
+    # known limit (xval kd0k P2, 2dpb): a script in a quoted argument is not read
+    ("python -c \"open('f', 'w').write('x')\"", False), ("bash -c 'echo a > f'", False),
+    ("echo \"example: python -c 'Path(1).write_text(2)'\"", False), ("python3 -c 'print(1 > 0)'", False),
+])
+def test_bash_writes(jr, cmd, writes):
+    assert jr.bash_writes(cmd) is writes
+
+
 # ---- outside sources: judge:gpt and outcome:xval (design section 10) -------------------------------------
 
 WT = "/x/.apex-router/pi-jobs-wt/"
@@ -829,3 +924,15 @@ def test_xval_cost_refuses_a_count_or_a_price_that_is_not_possible(jr, tmp_path,
         (tmp_path / "models.json").write_text(bad)                  # a bad price table through the real reader (P3)
         jr.build()
         assert _rows(jr)["w1"]["xval_usd_est"] is None and _rows(jr)["w1"]["xval_tokens_in"] == 600_000
+
+
+def test_bash_writes_is_fast_on_a_long_command(jr):
+    """xval 2dpb P1: many `open(` with no `)` made the script pattern quadratic (2 s for 200,000 characters)."""
+    import time as _t
+    for cmd in ("python3 - <<'E'\n# " + "open(" * 40000 + "\nE", "python3 - <<'E'\n" + "open(x, " * 30000 + "\nE",
+                "echo " + "'a' " * 60000, "x" * 1_000_000, "cat <<E\n" + "> f\n" * 50000 + "E"):
+        t = _t.perf_counter()
+        jr.bash_writes(cmd)
+        assert _t.perf_counter() - t < 0.5, len(cmd)
+    assert jr.bash_writes("python3 - <<'E'\nopen(p, 'w').write(s)\nE") is True
+    assert jr.bash_writes("python3 - <<'E'\nf = open(os.path.join(a, b), 'w')\nE") is False   # known limit: a `)` before the mode

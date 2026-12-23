@@ -20,6 +20,9 @@ Outside sources, in order (design section 4). A job is outside-labelled when it 
   judge:gpt     ``outcome_out``, only when ``labeler_out`` is not the family of the model of the job
                 (the rule of ``route_bandit._same_judge``)
 An outside success: the first source of the job, in this order, says kept, GO or success.
+Graded reward (``reward``, report only; no gate uses it): outcome:xval gives 1.0 for a GO at review round 1, 0.5
+for a GO at round 2, else 0.0 (the chain must end in GO); outcome:git and judge:gpt give 1.0 or 0.0. Each arm
+shows the mean reward (``reward_mean``) and the median ``search_turns``.
 ``agree`` (each arm lever): of the jobs with an inside label and a judge:gpt label, the count where both are equal.
 
 Next requirement (code): ``need_labelled:<arm>:<k>``, ``need_outside:<arm>:<k>``, ``owner_decision``, ``none``.
@@ -68,6 +71,9 @@ def _levers() -> tuple[dict, ...]:
     tool = ("tool-limit", "tool-keep")
     out.append({"name": "tool", "kind": "arm", "scope": ("worker",), "field": "tool_arm", "arms": tool,
                 "_tests": tuple(_arm_test("tool_arm", a) for a in tool), "point": None})
+    notes = ("notes-on", "notes-off")
+    out.append({"name": "notes", "kind": "arm", "scope": ("worker",), "field": "notes_arm", "arms": notes,
+                "_tests": tuple(_arm_test("notes_arm", a) for a in notes), "point": None})
     out.append({"name": "brief_xclass", "kind": "shadow", "scope": ("all",), "field": "pred_xclass", "label": "xclass",
                 "arms": (), "_tests": (), "point": None})
     return tuple(out)
@@ -133,6 +139,21 @@ def _outside_success(r: dict) -> bool | None:
     return None
 
 
+def reward(r: dict) -> float | None:
+    """Graded outside reward of a row, from the first outside source (the order of ``_sources``).
+    outcome:xval: 1.0 for a GO at review round 1, 0.5 for a GO at round 2, else 0.0. The chain must end in GO
+    (``xval_last``): a GO that a later round takes back is 0.0. Each other source: 1.0 or 0.0 as ``_outside_success``.
+    None when the row has no outside source. Report only: no gate uses it."""
+    git, xval, _gpt_ok = _sources(r)
+    if xval and not git:
+        g = _count(r.get("xval_go_round"))
+        if r.get("xval_last") != "GO" or g not in (1, 2):
+            return 0.0
+        return 1.0 if g == 1 else 0.5
+    ok = _outside_success(r)
+    return None if ok is None else (1.0 if ok else 0.0)
+
+
 def _r(v, d=3):
     return None if v is None else round(v, d)
 
@@ -147,6 +168,8 @@ def _arm_evidence(arm: str, rs: list[dict]) -> dict:
     src = [_sources(r) for r in rs]
     out = [r for r, s in zip(rs, src) if any(s)]
     out_ok = sum(1 for r in out if _outside_success(r))
+    rew = [x for x in (reward(r) for r in out) if x is not None]
+    search = [r["search_turns"] for r in rs if jr._is_num(r.get("search_turns"))]
     return {
         "arm": arm, "n": len(rs), "labelled": len(lab), "success": len(ok),
         "success_share": _r(len(ok) / len(lab)) if lab else None,
@@ -158,6 +181,8 @@ def _arm_evidence(arm: str, rs: list[dict]) -> dict:
         "outside_kept": sum(1 for r in out if r.get("git") == "kept"),
         "out_git": sum(1 for s in src if s[0]), "out_xval": sum(1 for s in src if s[1]), "out_gpt": sum(1 for s in src if s[2]),
         "outside_success": out_ok, "outside_success_share": _r(out_ok / len(out)) if out else None,
+        "reward_n": len(rew), "reward_mean": _r(sum(rew) / len(rew)) if rew else None,
+        "search_n": len(search), "search_turns_median": jr._median(search),
     }
 
 
@@ -359,13 +384,14 @@ def format_status(rep: dict) -> str:
             lines.append(f"  pred {e['n_pred']}  pred+label {e['n']}  agree {e['agree']}  share {f(e['agree_share'])}")
             continue
         lines.append(f"  {'arm':<22}{'n':>6}{'lab':>6}{'succ':>6}{'share':>7}{'ci95':>12}{'$med':>8}{'$/succ':>8}"
-                     f"{'$notsucc':>10}{'out':>5}{'kept':>5}{'git':>5}{'xval':>5}{'gpt':>5}{'osucc':>7}{'prop':>8}")
+                     f"{'$notsucc':>10}{'out':>5}{'kept':>5}{'git':>5}{'xval':>5}{'gpt':>5}{'osucc':>7}{'prop':>8}{'rew':>7}{'search':>7}")
         for a in e["arms"]:
             ci = f"{a['ci'][0]:.2f}-{a['ci'][1]:.2f}" if a["ci"] else "-"
             lines.append(f"  {a['arm']:<22}{a['n']:>6}{a['labelled']:>6}{a['success']:>6}{f(a['success_share']):>7}{ci:>12}"
                          f"{f(a['cost_median'], '%.2f'):>8}{f(a['cost_per_success'], '%.2f'):>8}{f(a['cost_not_success'], '%.2f'):>10}"
                          f"{a['outside']:>5}{a['outside_kept']:>5}{a['out_git']:>5}{a['out_xval']:>5}{a['out_gpt']:>5}"
-                         f"{f(a['outside_success_share']):>7}{f(a['proposed_share'], '%.4f'):>8}")
+                         f"{f(a['outside_success_share']):>7}{f(a['proposed_share'], '%.4f'):>8}"
+                         f"{f(a['reward_mean']):>7}{f(a['search_turns_median'], '%.1f'):>7}")
         lines.append(f"  agree inside/judge:gpt {e['agree']} of {e['agree_n']}  share {f(e['agree_share'])}")
     if rep.get("reward_check"):
         lines += format_reward_check(rep["reward_check"])
@@ -373,7 +399,8 @@ def format_status(rep: dict) -> str:
         lines.append("reward check: none")
     lines.append("report only: no route table changed. L1 < 10 labelled, L2 >= 10 labelled, L3-ready >= 30 outside for each arm. "
                  "out = jobs with 1 or more outside sources; osucc = share where the first source (git, xval, gpt) says kept, GO "
-                 "or success. same_judge is a flag only.")
+                 "or success. rew = mean graded reward (xval: GO at round 1 = 1.0, round 2 = 0.5, else 0.0; git, gpt: 1.0 or 0.0). "
+                 "search = median assistant turns before the first file change. same_judge is a flag only.")
     return "\n".join(lines)
 
 
