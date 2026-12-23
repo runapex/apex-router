@@ -24,7 +24,7 @@ change needs an outside label. After the inside pass, in the same run and lock, 
 --max-seconds, a judge of a second model family (APEX_OUTCOME_JUDGE_OUTSIDE, default it-entra-gpt-6.1-sol, pi provider
 `foundry-gpt`, Responses API) labels the ended jobs of a test arm a second time, into labels/job_outcomes_outside.jsonl.
 Opt-in: the pass runs only when labels/job_outcomes_outside.on exists (the text goes to a second upstream). A test arm
-job is a job in an arm of a lever (TEST_ARMS: route arm, think arm, turn arm; see is_test_arm). --outside-limit
+job is a job in an arm of a lever (TEST_ARMS: route arm, think arm, turn arm, tool arm; see is_test_arm). --outside-limit
 (default 60). A judge of the same family as the inside judge is refused. A failure of the outside pass never changes
 the exit code and never touches the inside labels.
 
@@ -68,6 +68,7 @@ TEST_ARMS = {
                   "reviewer-opus", "reviewer-inherit"},
     "think_arm": {"think-medium", "think-keep"},
     "turn_arm": {"turn-steer", "turn-keep"},
+    "tool_arm": {"tool-limit", "tool-keep"},
 }
 BRIEF_MAX, REPORT_MAX = 2500, 3000
 RETRY_WAIT = 45.0  # seconds before the second try of a failed judge call (--retry-wait, 0 = no retry)
