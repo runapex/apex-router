@@ -65,6 +65,10 @@ export type Spec = {
 	turn_arm?: string;
 	/** Tool arm of the A/B test (lib/routearm.ts pickToolArm). "tool-limit" gives the child APEX_TOOL_LIMIT. */
 	tool_arm?: string;
+	/** Notes arm of the A/B test (lib/routearm.ts pickNotesArm): notes-on, notes-off or none. */
+	notes_arm?: string;
+	/** Count of repo note lines in the system prompt of the child (0 for notes-off and none). Never the note text. */
+	notes_n?: number;
 	/** Local brief classifier, shadow mode (lib/routeclassifier.ts): recorded, used by no decision. */
 	pred_xclass?: string;
 	pred_test_oracle?: string;
@@ -171,6 +175,10 @@ export type Meta = {
 	turn_arm?: string;
 	/** Tool arm of the A/B test (lib/routearm.ts pickToolArm). "tool-limit" gives the child APEX_TOOL_LIMIT. */
 	tool_arm?: string;
+	/** Notes arm of the A/B test (lib/routearm.ts pickNotesArm): notes-on, notes-off or none. */
+	notes_arm?: string;
+	/** Count of repo note lines in the system prompt of the child (0 for notes-off and none). Never the note text. */
+	notes_n?: number;
 	/** Local brief classifier, shadow mode (lib/routeclassifier.ts): recorded, used by no decision. */
 	pred_xclass?: string;
 	pred_test_oracle?: string;
@@ -749,6 +757,8 @@ export class JobManager {
 			...(spec.think_arm !== undefined ? { think_arm: spec.think_arm } : {}),
 			...(spec.turn_arm !== undefined ? { turn_arm: spec.turn_arm } : {}),
 			...(spec.tool_arm !== undefined ? { tool_arm: spec.tool_arm } : {}),
+			...(spec.notes_arm !== undefined ? { notes_arm: spec.notes_arm } : {}),
+			...(spec.notes_n !== undefined ? { notes_n: spec.notes_n } : {}),
 			...(spec.pred_xclass !== undefined ? { pred_xclass: spec.pred_xclass } : {}),
 			...(spec.pred_test_oracle !== undefined ? { pred_test_oracle: spec.pred_test_oracle } : {}),
 			...(spec.pred_task_type !== undefined ? { pred_task_type: spec.pred_task_type } : {}),

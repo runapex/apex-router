@@ -22,10 +22,11 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
 import { loadAgents, THINKING, type AgentDef } from "./lib/agentdefs.ts";
-import { childCostCap, childSelfSteer, codeHash, costAdviceLine, effectiveMaxCost, FINAL, JobManager, softCapGate, spawnGate, STALE_CODE_NOTE, makeTurnSteer, withEvidence, withPolicy, XCLASS_HELP, type Meta } from "./lib/agents.ts";
+import { childCostCap, childSelfSteer, codeHash, costAdviceLine, effectiveMaxCost, FINAL, GIT_META_TIMEOUT_MS, JobManager, runGit, softCapGate, spawnGate, STALE_CODE_NOTE, makeTurnSteer, withEvidence, withPolicy, XCLASS_HELP, type Meta } from "./lib/agents.ts";
 import { briefAdvice, briefSize, type BriefSize } from "./lib/briefsize.ts";
 import { InboxOverlay, InboxStore, makeCliRunner, overlayOptionsFor, REFRESH_MS, startPoller, TOGGLE_KEY, widgetLine, widgetText, type TuiFns } from "./lib/inbox.ts";
-import { DEFAULT_ROUTE_TABLE, legacyRoute, pickRouteArm, pickThinkArm, pickToolArm, pickTurnArm, routeNote, thinkNote, toolNote, turnNote, type RouteInput, type RouteResult, type RouteTable, type ThinkResult, type ToolResult, type TurnResult } from "./lib/routearm.ts";
+import { DEFAULT_ROUTE_TABLE, legacyRoute, notesNote, pickNotesArm, pickRouteArm, pickThinkArm, pickToolArm, pickTurnArm, routeNote, thinkNote, toolNote, turnNote, type NotesResult, type RouteInput, type RouteResult, type RouteTable, type ThinkResult, type ToolResult, type TurnResult } from "./lib/routearm.ts";
+import { notesPrompt, notesRepo, readActiveNotes } from "./lib/notes.ts";
 import { NoticeGate } from "./lib/notice.ts";
 import { loadRouteTable } from "./lib/routetable.ts";
 import { predictBrief, type Prediction } from "./lib/routeclassifier.ts";
@@ -34,7 +35,7 @@ import { briefText, rulesText, steEnabled } from "./lib/ste.ts";
 const MAX_WAIT_S = 600;
 // C1b: pi loads an extension once per session. Hash the code at load; agent_spawn warns when the files changed.
 const HERE = dirname(fileURLToPath(import.meta.url));
-const CODE_FILES = [join(HERE, "apex-agents.ts"), join(HERE, "lib", "agents.ts"), join(HERE, "lib", "routearm.ts"), join(HERE, "lib", "briefsize.ts"), join(HERE, "lib", "routetable.ts"), join(HERE, "lib", "routeclassifier.ts"), join(HERE, "lib", "toollimit.ts")];
+const CODE_FILES = [join(HERE, "apex-agents.ts"), join(HERE, "lib", "agents.ts"), join(HERE, "lib", "routearm.ts"), join(HERE, "lib", "briefsize.ts"), join(HERE, "lib", "routetable.ts"), join(HERE, "lib", "routeclassifier.ts"), join(HERE, "lib", "toollimit.ts"), join(HERE, "lib", "notes.ts")];
 const LOAD_HASH = codeHash(CODE_FILES);
 // A bad depth value (junk, NaN, negative, fraction) counts as "at the ceiling": it can never spawn.
 const depth = () => {
@@ -63,8 +64,9 @@ function line(m: Meta): string {
 		+ (m.state === "running" && m.last_tool ? ` · now: ${m.last_tool.slice(0, 80)}` : "");
 }
 
-function systemPrompt(def: AgentDef): string {
-	return [def.prompt, steEnabled() ? rulesText() : "", "Give your final answer as the last message. Keep it short. The parent agent reads only the final message."]
+/** `notes`: the notes text of lib/notes.ts notesPrompt ("" for each job that is not a pi worker). */
+function systemPrompt(def: AgentDef, notes = ""): string {
+	return [def.prompt, steEnabled() ? rulesText() : "", notes, "Give your final answer as the last message. Keep it short. The parent agent reads only the final message."]
 		.filter(Boolean).join("\n\n");
 }
 
@@ -266,6 +268,29 @@ export default function (pi: ExtensionAPI) {
 			} catch {
 				toolArm = { arm: "error" };
 			}
+			// Notes arm (A/B test, lib/routearm.ts, lib/notes.ts): a fifth, independent random number, drawn after the tool arm,
+			// so it changes no other draw. Only a pi worker reads its repo notes. A failure gives "none" and no notes.
+			// The note text goes to the system prompt only: meta.json gets the arm and the count.
+			let notesArm: NotesResult = { arm: "none", n: 0 };
+			let notesLines: string[] = [];
+			let jobRepo: string | undefined;
+			try {
+				const r5 = Math.random();
+				if (kind === "pi" && def.name === "worker") {
+					jobRepo = notesRepo(cwd, runGit, GIT_META_TIMEOUT_MS);
+					notesLines = (jobRepo ? readActiveNotes(jobRepo) : null) ?? [];
+				}
+				notesArm = pickNotesArm({ agent: def.name, kind, repo: jobRepo, notes: notesLines.length, random: r5, env: process.env }, table);
+			} catch {
+				notesArm = { arm: "none", n: 0 };
+			}
+			let notesText = "";
+			try {
+				notesText = notesPrompt(kind, def.name, notesArm.arm, notesLines);
+			} catch {
+				notesArm = { arm: "none", n: 0 };
+				notesText = "";
+			}
 			// Brief size (lib/briefsize.ts): counts for meta.json and one advice line. A failure never stops the spawn.
 			let brief: BriefSize | undefined;
 			try {
@@ -286,12 +311,14 @@ export default function (pi: ExtensionAPI) {
 				gate_override: gate.override,
 				...(xclass ? { xclass } : {}),
 				...(kind === "xval" && place ? { repo: place.repo, branch: place.branch, head: place.head } : {}),
+				...(kind === "pi" && jobRepo ? { repo: jobRepo } : {}),
+				notes_arm: notesArm.arm, notes_n: notesArm.n,
 				model: route.model, provider: route.provider, thinking: think.thinking, think_arm: think.arm, turn_arm: turnArm.arm, tool_arm: toolArm.arm,
 				route_arm: route.arm, route_eligible: route.eligible, parent_model: ctx.model?.id,
 				...(brief ? { brief_steps: brief.steps, brief_chars: brief.chars } : {}),
 				...(pred ?? {}),
 				maxDepth: def.kind === "xval" ? undefined : def.max_depth,
-				tools: def.tools, systemPrompt: def.kind === "xval" ? undefined : systemPrompt(def),
+				tools: def.tools, systemPrompt: def.kind === "xval" ? undefined : systemPrompt(def, notesText),
 				timeout_s: p.timeout_s, idle_s: p.idle_s, max_cost: budget.maxCost,
 			});
 			const advice0 = m.kind === "pi" ? costAdviceLine(m.max_cost, m.agent, argOf(m.argv, "--model"), argOf(m.argv, "--thinking")) : "";
@@ -301,7 +328,8 @@ export default function (pi: ExtensionAPI) {
 			const thinkLine = thinkNote(think);
 			const turnLine = turnNote(turnArm);
 			const toolLine = toolNote(toolArm);
-			const advice = [routeLine, thinkLine, turnLine, toolLine, briefLine, advice0, budget.note, stale, ...gate.warnings].filter(Boolean).join("\n");
+			const notesLine = notesNote(notesArm);
+			const advice = [routeLine, thinkLine, turnLine, toolLine, notesLine, briefLine, advice0, budget.note, stale, ...gate.warnings].filter(Boolean).join("\n");
 			const wait = Math.min(Math.max(p.wait_s ?? 0, 0), MAX_WAIT_S);
 			if (wait > 0) {
 				const [r] = await holdWait([m.id], () => manager().wait([m.id], wait * 1000, "all", signal));
