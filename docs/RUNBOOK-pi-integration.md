@@ -302,6 +302,7 @@ Those units read `ornith.env` at startup — no plist edits required.
 |---|---|---|
 | `apex-ste.ts` | Adds the ASD-STE100 rules to the system prompt (see `docs/STE.md`). `/ste` shows them. | `APEX_STE=0` |
 | `apex-hangguard.ts` | Changes bash calls that can hang (see below). Log: `~/.apex-router/pi-hangguard/YYYY-MM-DD-<pid>.jsonl` (no command text, 14 days). | `APEX_HANGGUARD=0`, or `# apex-hangguard: off` in one command |
+| `apex-coldmask.ts` | After a long gap, puts a short stub on old long tool results (see "Cold mask" below). | `APEX_COLDMASK=0` |
 | `apex-agents.ts` | Tools `agent_spawn`, `agent_status`, `agent_wait`, `agent_cancel`, `agent_result`, and `/agents`. | remove the package |
 | `apex-playbook.ts` | Adds the index of the playbook store to the system prompt (section `playbooks`; see "Playbook store"). `/playbooks` shows it. | `APEX_PLAYBOOK=0` |
 | `apex-filter.ts` | Opt-in, not in `install.sh`. Rewrites a final report that needs your decision, so the decision comes first (see "Message filter" below). `/filter`. | off by default; `APEX_MSG_FILTER=0` |
@@ -330,6 +331,59 @@ Sub-agents:
 8. Agents: `scout`, `worker`, `reviewer`, `xval` (Codex review). Add more in `~/.pi/agent/agents/*.md`.
 
 After an install or an update, run `/reload` in each open pi session.
+
+### Cold mask
+
+The provider prompt cache is lost after a long gap. The next request then writes the full context again.
+`apex-coldmask.ts` makes this context smaller one time, before the first request of the run.
+In a warm session it does nothing, because a cut in a warm context writes the cache again.
+
+Conditions (all must be true at the start of a run):
+
+| Item | Value | Env |
+|---|---|---|
+| Gap since the last assistant message | more than 3,600 s | `APEX_COLDMASK_GAP_S` |
+| Context tokens (`ctx.getContextUsage()`) | more than 60,000 | fixed |
+| Extension on | yes | `APEX_COLDMASK=0` stops it |
+
+Mask rule for one message:
+
+| Item | Rule | Env |
+|---|---|---|
+| Role | `toolResult` only. User, assistant, compaction summary and custom messages stay unchanged. | - |
+| Age | older than the last 10 assistant turns | `APEX_COLDMASK_KEEP_TURNS` |
+| Size | more than 2,000 text characters | `APEX_COLDMASK_MIN_CHARS` |
+| Error flag or image | never masked | - |
+
+Stub text: `[apex-coldmask] <tool> output (<N> characters) removed after a long gap; run the command again if you need the output.`
+
+Method:
+
+1. At `before_agent_start`, the extension writes one `custom` entry `apex-coldmask` to the session file. The entry holds the toolCallIds, tool names and character counts. It holds no output text.
+2. At each request, the `context` handler reads all `apex-coldmask` entries of the active branch. It puts the same stub on each masked result.
+3. The stub depends only on the stored entry. Each later request sends the same text, so the new cache prefix is stable.
+
+Pi does not let an extension write a `context_edit` entry before the first request (only at `turn_end` and `agent_before_settle`). This is the reason for the custom entry and the `context` handler.
+
+Persistence:
+
+| Event | Result |
+|---|---|
+| Restart of pi, `/resume`, `/reload` | Mask stays (it is in the session file). |
+| `/tree` to a point before the entry | Original output is visible again (the entry is branch-relative). |
+| `APEX_COLDMASK=0` | No new mask. Old masks are not applied, so the next request writes the cache again. |
+| Handler error | No mask. The context stays unchanged. |
+
+Log: `~/.apex-router/pi-coldmask/YYYY-MM-DD-<pid>.jsonl`. Mode 0600. Files older than 14 days are deleted.
+
+| Field | Value |
+|---|---|
+| `ts` | time of the mask (ms) |
+| `masked` | count of masked results |
+| `chars_removed` | original characters minus stub characters |
+| `tokens_before` | context tokens before the mask |
+
+Test: `node --test integrations/pi/tests/coldmask.test.ts`.
 
 ### wait_until
 
