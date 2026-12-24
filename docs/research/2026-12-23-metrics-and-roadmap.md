@@ -158,10 +158,10 @@ Decisions P, D1, D2 and D3 of 2026-12-22 are still open.
 | R1.1 cold mask | built, on by default (`APEX_COLDMASK=0` is the off switch) | no value yet: needs a session that continues after 60 minutes |
 | R1.2 tool output limit | built; test arm `tool-limit` against `tool-keep` for worker jobs; off in a main session unless `APEX_TOOL_LIMIT` is set | no value yet |
 | R2.1 notes arm | built; arm `notes-on` against `notes-off` for worker jobs in a repo with active notes | no value yet. Base value: median `search_turns` 7 (973 worker jobs). |
-| R1.5 shorter review input | built (2026-12-23): arm `ctx-lean` against `ctx-full`, share 0.5, off switch `APEX_XVAL_LEAN=0` | First input of one real review: 6,597 tokens (`ctx-lean`) against 15,656 (`ctx-full`). No verdict numbers yet. See section 6b. |
+| R1.5 shorter review input | built (2026-12-23): arm `ctx-lean` against `ctx-full`, share 0.5, off switch `APEX_XVAL_LEAN=0` | 2 days: 38 `ctx-lean` and 36 `ctx-full` reviews. Median first input 7,092 against 16,151 tokens. Median cost 56,949 against 78,352 effective tokens (lower by 27 %). Final-answer share 1.00 for each arm. NO-GO share of the 72 replay reviews: 0.82 against 0.94. The rule of section 6b needs 40 reviews for each arm: no decision yet. |
 | R1.4 lower effort for search work | not built; see section 6c | no cache-safe way inside a job; the scout jobs are too small a cost |
 | D6 local bench | done: `docs/research/2026-12-24-local-bench.md` | keep `ornith-1.5:9b` and `nomic-embed-text` |
-| Larger paired replay | running: design section 14 of `2026-12-21-rsi-core.md` | result in section 15 of that page |
+| Larger paired replay | done: sections 14 and 15 of `2026-12-21-rsi-core.md` | 9 tasks, 18 units, 72 reviews: no difference in P1 findings between opus-5-5 and fable-5-2 as worker (sign test p = 1.0). fable-5-2 cost 1.85 times as much (median of the units). No lever change. |
 | R1.3, R2.2, R2.3, Phase 3, Phase 4 | open | |
 
 The arms get their first jobs after `/reload` in the open sessions. `apex-router rsi status` shows the levers `tool` and `notes` (level L1, 0 jobs).
