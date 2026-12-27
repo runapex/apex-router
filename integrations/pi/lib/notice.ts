@@ -32,6 +32,15 @@ export interface NoticePart {
 	id: string;
 }
 
+/** The first n characters of s. A cut between the 2 halves of a surrogate pair drops the first half: the text stays
+ *  well formed (xval qvz3 P1). */
+export function cutText(s: string, n: number): string {
+	if (s.length <= n) return s;
+	const c = s.slice(0, Math.max(0, n));
+	const last = c.charCodeAt(c.length - 1);
+	return last >= 0xd800 && last <= 0xdbff ? c.slice(0, -1) : c;
+}
+
 /** The message text of a job-done notice for the jobs ps. Pure; never throws. A text that is not a string is empty. */
 export function noticeText(ps: NoticePart[], budget: number = NOTICE_BUDGET): string {
 	try {
@@ -39,6 +48,7 @@ export function noticeText(ps: NoticePart[], budget: number = NOTICE_BUDGET): st
 		const n = Math.max(1, list.length);
 		const b = Number.isFinite(budget) && budget >= 0 ? budget : NOTICE_BUDGET;
 		const share = Math.min(NOTICE_JOB_MAX, Math.floor(b / n));
+		const many = list.length > 3;
 		let cut = false;
 		const parts = list.map(p => {
 			const status = String(p?.status ?? "");
@@ -46,15 +56,17 @@ export function noticeText(ps: NoticePart[], budget: number = NOTICE_BUDGET): st
 			const t = typeof p?.text === "string" ? p.text : "";
 			if (share >= NOTICE_JOB_MIN) {
 				if (t.length > share) cut = true;
-				return `${status}\n\n${t.slice(0, share)}\n\nFull result: agent_result ${id}`;
+				// 1 to 3 jobs: the cut of before (slice). More jobs: a cut that does not split a surrogate pair.
+				const shown = many ? cutText(t, share) : t.slice(0, share);
+				return `${status}\n\n${shown}\n\nFull result: agent_result ${id}`;
 			}
-			const last = t.split("\n").map(l => l.trim()).filter(l => l !== "").pop() ?? "";
-			if (last !== t.trim() || last.length > NOTICE_LAST_LINE) cut = true;
-			return `${status}\n\n${last.slice(0, NOTICE_LAST_LINE)}`;
+			const last = cutText(t.split("\n").map(l => l.trim()).filter(l => l !== "").pop() ?? "", NOTICE_LAST_LINE);
+			if (last !== t) cut = true; // each character of the result that the message does not show is a cut (also white space)
+			return `${status}\n\n${last}`;
 		});
 		const body = parts.join(NOTICE_SEP);
 		// 1 to 3 jobs: the text stays as before (no cut line), also when a result is longer than NOTICE_JOB_MAX.
-		return cut && list.length > 3 ? `${body}\n\n${NOTICE_CUT_LINE}` : body;
+		return cut && many ? `${body}\n\n${NOTICE_CUT_LINE}` : body;
 	} catch {
 		return NOTICE_CUT_LINE;
 	}

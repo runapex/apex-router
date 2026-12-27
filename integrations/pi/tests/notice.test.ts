@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { NOTICE_BUDGET, NOTICE_CUT_LINE, NOTICE_JOB_MAX, NOTICE_JOB_MIN, NOTICE_LAST_LINE, NoticeGate, noticeText } from "../lib/notice.ts";
+import { NOTICE_BUDGET, NOTICE_CUT_LINE, NOTICE_JOB_MAX, NOTICE_JOB_MIN, NOTICE_LAST_LINE, NoticeGate, cutText, noticeText } from "../lib/notice.ts";
 
 const gate = () => {
 	const sent: [string, boolean][] = []; // one item = one message: the job ids (joined with "+"), the trigger
@@ -132,7 +132,25 @@ test("noticeText: a result of spaces only gives an empty text", () => {
 	assert.equal(noticeText(jobs(1, () => "   ")), oldText(jobs(1, () => "   ") as { status: string; text: string; id: string }[]));
 	const t = noticeText(jobs(40, () => "  \n   \n"));
 	assert.equal(t.split("\n\n---\n\n")[0], `${jobs(1, () => "")[0].status}\n\n`);
-	assert.ok(!t.includes(NOTICE_CUT_LINE));
+	assert.ok(t.endsWith(`\n\n${NOTICE_CUT_LINE}`)); // the white space is left out: the cut line says so (xval qvz3 P1)
+	assert.ok(noticeText(jobs(31, () => "\r\n\r\n")).endsWith(NOTICE_CUT_LINE));
+	assert.ok(!noticeText(jobs(40, () => "")).includes(NOTICE_CUT_LINE)); // an empty result: nothing is left out
+	assert.ok(!noticeText(jobs(40, () => "VERDICT: GO")).includes(NOTICE_CUT_LINE)); // the full result is shown
+});
+
+test("noticeText: a cut does not split a surrogate pair (more than 3 jobs)", () => {
+	const face = "\u{1F600}";
+	assert.equal(cutText("ab" + face, 3), "ab");
+	assert.equal(cutText("ab" + face, 4), "ab" + face);
+	assert.equal(cutText("abc", 5), "abc");
+	const short = noticeText(jobs(31, () => "x".repeat(199) + face)); // short form, cut at 200
+	const long = noticeText(jobs(4, () => "x".repeat(2999) + face + "tail")); // share 3,000
+	for (const t of [short, long]) {
+		assert.ok((t as unknown as { isWellFormed(): boolean }).isWellFormed());
+		assert.ok(t.endsWith(NOTICE_CUT_LINE));
+	}
+	assert.ok(short.includes(`\n\n${"x".repeat(199)}\n\n---`));
+	assert.ok(long.includes(`\n\n${"x".repeat(2999)}\n\nFull result:`));
 });
 
 test("noticeText: a result that is not a string counts as an empty text; bad input does not throw", () => {
