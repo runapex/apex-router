@@ -75,6 +75,10 @@ export type Spec = {
 	pred_task_type?: string;
 	/** The path that gave the pred_* classes: "embed" (Ollama embedding) or "tfidf" (local fallback). */
 	pred_source?: string;
+	/** xval reviewer (lib/reviewer.ts): backend "codex" or "pi-claude", and the family of the author (gpt | claude |
+	 *  other | none). Tokens only. */
+	review_backend?: string;
+	review_author_family?: string;
 };
 
 export type Usage = { turns: number; input: number; output: number; cost: number };
@@ -185,6 +189,10 @@ export type Meta = {
 	pred_task_type?: string;
 	/** The path that gave the pred_* classes: "embed" (Ollama embedding) or "tfidf" (local fallback). */
 	pred_source?: string;
+	/** xval reviewer (lib/reviewer.ts): backend "codex" or "pi-claude", and the family of the author (gpt | claude |
+	 *  other | none). Tokens only. */
+	review_backend?: string;
+	review_author_family?: string;
 };
 
 /** G1: time limit of each git call for the git_* fields. */
@@ -763,6 +771,8 @@ export class JobManager {
 			...(spec.pred_test_oracle !== undefined ? { pred_test_oracle: spec.pred_test_oracle } : {}),
 			...(spec.pred_task_type !== undefined ? { pred_task_type: spec.pred_task_type } : {}),
 			...(spec.pred_source !== undefined ? { pred_source: spec.pred_source } : {}),
+			...(spec.review_backend !== undefined ? { review_backend: spec.review_backend } : {}),
+			...(spec.review_author_family !== undefined ? { review_author_family: spec.review_author_family } : {}),
 		};
 		m.argv = this.o.argv(spec, m, dir);
 		if (m.kind === "pi") m.resume = `cd ${JSON.stringify(m.cwd)} && pi --session-id ${m.session_id}`;

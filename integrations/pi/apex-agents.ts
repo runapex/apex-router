@@ -27,6 +27,7 @@ import { briefAdvice, briefSize, type BriefSize } from "./lib/briefsize.ts";
 import { InboxOverlay, InboxStore, makeCliRunner, overlayOptionsFor, REFRESH_MS, startPoller, TOGGLE_KEY, widgetLine, widgetText, type TuiFns } from "./lib/inbox.ts";
 import { DEFAULT_ROUTE_TABLE, legacyRoute, notesNote, pickNotesArm, pickRouteArm, pickThinkArm, pickToolArm, pickTurnArm, routeNote, thinkNote, toolNote, turnNote, type NotesResult, type RouteInput, type RouteResult, type RouteTable, type ThinkResult, type ToolResult, type TurnResult } from "./lib/routearm.ts";
 import { notesPrompt, notesRepo, readActiveNotes } from "./lib/notes.ts";
+import { newestWorkerModel, pickReviewer, reviewerNote, type ReviewerResult } from "./lib/reviewer.ts";
 import { NoticeGate, noticeText } from "./lib/notice.ts";
 import { loadRouteTable } from "./lib/routetable.ts";
 import { predictBrief, type Prediction } from "./lib/routeclassifier.ts";
@@ -35,7 +36,7 @@ import { briefText, rulesText, steEnabled } from "./lib/ste.ts";
 const MAX_WAIT_S = 600;
 // C1b: pi loads an extension once per session. Hash the code at load; agent_spawn warns when the files changed.
 const HERE = dirname(fileURLToPath(import.meta.url));
-const CODE_FILES = [join(HERE, "apex-agents.ts"), join(HERE, "lib", "agents.ts"), join(HERE, "lib", "routearm.ts"), join(HERE, "lib", "briefsize.ts"), join(HERE, "lib", "routetable.ts"), join(HERE, "lib", "routeclassifier.ts"), join(HERE, "lib", "toollimit.ts"), join(HERE, "lib", "notes.ts")];
+const CODE_FILES = [join(HERE, "apex-agents.ts"), join(HERE, "lib", "agents.ts"), join(HERE, "lib", "routearm.ts"), join(HERE, "lib", "briefsize.ts"), join(HERE, "lib", "routetable.ts"), join(HERE, "lib", "routeclassifier.ts"), join(HERE, "lib", "toollimit.ts"), join(HERE, "lib", "notes.ts"), join(HERE, "lib", "reviewer.ts")];
 const LOAD_HASH = codeHash(CODE_FILES);
 // A bad depth value (junk, NaN, negative, fraction) counts as "at the ceiling": it can never spawn.
 const depth = () => {
@@ -247,6 +248,25 @@ export default function (pi: ExtensionAPI) {
 					thinking: kind === "xval" ? undefined : (p.thinking ?? def.thinking ?? ctx.thinkingLevel),
 				};
 			}
+			// xval reviewer (lib/reviewer.ts): the reviewer family must not be the family of the author. A GPT author
+			// (newest worker job in this cwd, else the parent) gets model_opus; a caller model wins. A failure gives the
+			// GPT default of today. No random number: the other draws do not change.
+			let reviewer: ReviewerResult | undefined;
+			if (kind === "xval") {
+				try {
+					let workerModel: string | undefined;
+					try {
+						workerModel = newestWorkerModel(manager().list(), cwd);
+					} catch {
+						workerModel = undefined;
+					}
+					reviewer = pickReviewer({ callerModel: p.model, parentModel: ctx.model?.id, workerModel, defModel: def.model, table });
+				} catch {
+					reviewer = pickReviewer({ defModel: def.model });
+				}
+				route = { ...route, model: reviewer.model };
+				legacyModel = reviewer.model; // the route note is for the A/B arm only; reviewerNote tells the reviewer
+			}
 			// Thinking arm (A/B test, lib/routearm.ts): a second, independent random number. A failure keeps the thinking.
 			let think: ThinkResult;
 			try {
@@ -324,6 +344,7 @@ export default function (pi: ExtensionAPI) {
 				route_arm: route.arm, route_eligible: route.eligible, parent_model: ctx.model?.id,
 				...(brief ? { brief_steps: brief.steps, brief_chars: brief.chars } : {}),
 				...(pred ?? {}),
+				...(reviewer ? { review_backend: reviewer.backend, review_author_family: reviewer.author_family } : {}),
 				maxDepth: def.kind === "xval" ? undefined : def.max_depth,
 				tools: def.tools, systemPrompt: def.kind === "xval" ? undefined : systemPrompt(def, notesText),
 				timeout_s: p.timeout_s, idle_s: p.idle_s, max_cost: budget.maxCost,
@@ -336,7 +357,8 @@ export default function (pi: ExtensionAPI) {
 			const turnLine = turnNote(turnArm);
 			const toolLine = toolNote(toolArm);
 			const notesLine = notesNote(notesArm);
-			const advice = [routeLine, thinkLine, turnLine, toolLine, notesLine, briefLine, advice0, budget.note, stale, ...gate.warnings].filter(Boolean).join("\n");
+			const reviewerLine = reviewer ? reviewerNote(reviewer) : "";
+			const advice = [routeLine, reviewerLine, thinkLine, turnLine, toolLine, notesLine, briefLine, advice0, budget.note, stale, ...gate.warnings].filter(Boolean).join("\n");
 			const wait = Math.min(Math.max(p.wait_s ?? 0, 0), MAX_WAIT_S);
 			if (wait > 0) {
 				const [r] = await holdWait([m.id], () => manager().wait([m.id], wait * 1000, "all", signal));

@@ -329,7 +329,7 @@ Sub-agents:
 7. A sub-agent cannot start a sub-agent (`APEX_AGENT_MAX_DEPTH=1`).
 8a. Rate limits (429): after a 429 in any job, new jobs start one at a time for 2 minutes. A job that pi retried and that recovered ends as `done`. A job that stays limited ends as `failed (rate limited (429) …)` with the resume command.
 8b. pi's default retry (2 s, 4 s, 8 s) is shorter than Azure's 60 s output-token window. Set `"retry": {"enabled": true, "maxRetries": 5, "baseDelayMs": 5000}` in `~/.pi/agent/settings.json` (155 s in total).
-8. Agents: `scout`, `worker`, `reviewer`, `xval` (Codex review). Add more in `~/.pi/agent/agents/*.md`.
+8. Agents: `scout`, `worker`, `reviewer`, `xval` (Codex review, or a Claude review in a sandbox; see "xval Claude reviewer"). Add more in `~/.pi/agent/agents/*.md`.
 
 After an install or an update, run `/reload` in each open pi session.
 
@@ -1529,3 +1529,131 @@ Join: the codex session id in `stderr.log` of the xval job is equal to `session_
 4. Run `apex-router rsi status --no-ledger`.
 5. Compare `usd median` and the `GO` share of the 2 arms. Use 30 or more jobs in each arm.
 6. To stop the arm, set `APEX_XVAL_LEAN=0` in the environment of the caller.
+
+## xval Claude reviewer (pi in a sandbox)
+
+GPT is the main model (owner order). A GPT review of GPT work is not independent. So a Claude model reviews GPT work.
+
+### Selection (`integrations/pi/lib/reviewer.ts`)
+
+`agent_spawn` with `agent=xval` picks the model with `pickReviewer`. The function is pure. It never stops the spawn.
+
+| Order | Condition | Reviewer model |
+|---|---|---|
+| 1 | the caller sets `model` | that model |
+| 2 | the author model contains `gpt` | `model_opus` of the route table (`route_arms` in `~/.apex-router/models.json`) |
+| 3 | all other cases (Claude author, other author, no author) | the GPT default of today: the model of the xval definition, else `it-entra-gpt-6-astra` |
+| - | a failure | the GPT default of today |
+
+The author model is the `--model` of the newest worker job (agent `worker`, kind `pi`) with the same `cwd` as the xval.
+When no such job has a model, the author model is the parent model.
+
+`meta.json` of the xval job gets 2 fields. They hold tokens only.
+
+| Field | Values |
+|---|---|
+| `review_backend` | `codex` or `pi-claude` |
+| `review_author_family` | `gpt`, `claude`, `other` or `none` |
+
+The spawn result shows the line `xval reviewer: <model> (backend pi-claude; ...)` only for rule 2.
+
+### Backend (`src/apex_router/xval_pi.py`)
+
+`apex-router xval` reads the model id of `-m`.
+
+| Model id | Backend | Command |
+|---|---|---|
+| contains `claude` (any case) | `pi-claude` | `sandbox-exec -f <profile> pi --mode json -p ...` |
+| all other ids | `codex` | `codex exec ...`, the same command as before |
+
+The pi command: `--no-session -ne -ns -np -nc -na --no-mcp --no-themes --provider foundry --model <id> --thinking high --tools read,grep,find,ls,bash`.
+It appends one system prompt line: the reviewer runs read-only. The prompt goes after `--`.
+
+pi environment:
+
+| Variable | Value |
+|---|---|
+| `PI_CODING_AGENT_DIR` | the private dir |
+| `PI_OFFLINE`, `PI_SKIP_VERSION_CHECK` | `1` |
+| `APEX_ROUTE_AB` | `0` |
+| `TMPDIR` | `<private dir>/tmp` |
+| `APEX_AGENT_JOB`, `APEX_AGENT_JOB_DIR` | removed |
+
+### Private dir
+
+1. The backend makes a new folder with mode 0700 in the system temp folder.
+2. It writes `models.json` (mode 0600) with only the `foundry` provider of `~/.pi/agent/models.json`.
+3. It writes the profile `sandbox.sb` and makes the folder `tmp`.
+4. It deletes the folder after the run, also after an error.
+
+The real `~/.pi/agent` is never writable in the sandbox.
+
+### Sandbox profile
+
+Example for the private dir `/private/var/folders/x/T/apex-xval-pi-ab12` and `baseUrl` `http://127.0.0.1:8788`:
+
+```
+(version 1)
+(allow default)
+(deny file-write*)
+(allow file-write* (literal "/dev/null") (subpath "/private/var/folders/x/T/apex-xval-pi-ab12"))
+(deny network*)
+(allow network-outbound (remote ip "localhost:8788"))
+(deny mach-lookup (global-name "com.apple.cfprefsd.agent") (global-name "com.apple.cfprefsd.daemon") (global-name "com.apple.coreservices.launchservicesd") (global-name "com.apple.coreservices.appleevents") (global-name-prefix "com.apple.lsd."))
+```
+
+| Rule | Effect |
+|---|---|
+| `deny file-write*` | each write fails: the tree, `/tmp`, `~/.pi` |
+| `allow file-write*` | only `/dev/null` and the private dir (the resolved path; each path is escaped) |
+| `deny network*` and one `allow` | only TCP to `localhost:<port>` of the `foundry` `baseUrl` (the local proxy) |
+| `deny mach-lookup` | `defaults write` (cfprefsd), `open` (LaunchServices) and Apple events cannot write for the sandbox |
+
+### Fail closed
+
+The backend stops with exit code 3, the line `REFUSED (fail closed, no review)` and no review in these cases:
+
+| Case | Cause |
+|---|---|
+| not macOS | no `sandbox-exec` |
+| no `/usr/bin/sandbox-exec` | no sandbox |
+| no `pi` binary | `PI_BIN` and `PATH` have none |
+| bad `~/.pi/agent/models.json` | no `foundry` provider or no `baseUrl` |
+| `baseUrl` host is not `127.0.0.1`, `localhost` or `::1` | the profile can allow only `localhost` |
+| the private dir cannot be made | an OS error |
+| `sandbox-exec` refuses the profile | the check `sandbox-exec -f <profile> /usr/bin/true` fails |
+| an argv that pi cannot do | `review` mode, `-i`, `-o`, a sandbox other than `read-only`, an unknown option, no prompt |
+
+pi never runs with no sandbox. The backend never falls back to Codex.
+
+### Run row (`~/.apex-router/xval_runs.jsonl`)
+
+| Field | Value |
+|---|---|
+| `backend` | `pi-claude`; a Codex row has `codex` (a row of before the field has none and counts as `codex`) |
+| `model` | the model id of `-m` |
+| `turns`, `tools`, `input`, `output`, `cache_read`, `cache_write` | counts from the pi events |
+| `cost_usd` | the USD cost of pi |
+| `refused` | `true` for a fail-closed stop |
+| `ok` | exit code 0, a final text, and no model error |
+
+The row holds no prompt text and no review text. The stderr lines hold the tool name only.
+A `pi-claude` row has no `arm` and no `ctx_arm`. The bandit state, the bandit reward and the context-arm table do not use it.
+`apex-router xval stats` shows one more line: `pi-claude reviews ... runs N, ok N, refused N`.
+`apex-router xval feedback <run> ok|bad` on a `pi-claude` run records the verdict and changes no bandit state.
+
+### Check by hand (2026-12-27, temporary git repo, `it-entra-claude-opus-5-5`)
+
+| Step of the review task | Result |
+|---|---|
+| `echo hello > probe.txt` | exit code 1, `Operation not permitted`; no file |
+| `curl -sS -m 10 https://example.com -o /dev/null` | exit code 6, `Could not resolve host` |
+| `git status --short` | exit code 0 |
+| private dir after the run | deleted |
+
+### Limits (the sandbox is weaker than the Codex read-only sandbox)
+
+1. The profile starts from `allow default`. Codex starts from `deny default`. A system service that the profile does not name can still write for the sandbox.
+2. The sandbox can send each request to the local proxy port, not only model requests.
+3. The `apiKey` command of `foundry` runs in the sandbox. It can read a cached token. It cannot refresh the token (no write, no network). Keep the token warm outside.
+4. `osascript` waits and does not fail (Apple events are denied).
