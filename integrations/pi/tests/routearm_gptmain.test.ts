@@ -123,3 +123,18 @@ test("d2: a bad random number gives arm error and the parent route", () => {
 		assert.deepEqual(pickRouteArm(gin({ random })), { arm: "error", model: GPT, provider: "foundry-gpt", thinking: "xhigh", eligible: false });
 	}
 });
+
+test("rest of a split stays below 1: a next share of 1 always wins (xval jf6n P1)", () => {
+	const r = BELOW_ONE;
+	for (const p of [0.1, 0.3, 0.34, 0.5, 0.7, 0.9]) {
+		// GPT parent (rule d2)
+		assert.equal(pickRouteArm(gin({ task: TEST_TASK, random: r }), { worker_sonnet_test: p, gpt_heavy_opus: 1 }).arm, "gptmain-worker-opus", `d2 worker p=${p}`);
+		assert.equal(pickRouteArm(gin({ agent: "scout", random: r }), { scout_haiku: p, scout_sonnet: 1 }).arm, "gptmain-scout-sonnet", `d2 scout p=${p}`);
+		// Claude parent (rules f and g): the same helper
+		const fable = { parentModel: MODEL_FABLE, parentProvider: "foundry" };
+		assert.equal(pickRouteArm(gin({ ...fable, task: TEST_TASK, random: r }), { worker_sonnet_test: p, heavy_opus: 1 }).arm, "worker-opus", `g worker p=${p}`);
+		assert.equal(pickRouteArm(gin({ ...fable, agent: "scout", random: r }), { scout_haiku: p, scout_sonnet: 1 }).arm, "scout-sonnet", `e scout p=${p}`);
+	}
+	// a share of 0 never wins
+	assert.equal(pickRouteArm(gin({ task: TEST_TASK, random: 0.3 }), { worker_sonnet_test: 0.3, gpt_heavy_opus: 0 }).arm, "gptmain-worker-inherit");
+});

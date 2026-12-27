@@ -198,6 +198,12 @@ export function legacyRoute(i: RouteInput): Pick<RouteResult, "model" | "provide
 	};
 }
 
+/** r' = (r - p) / (1 - p): the rest of a split, uniform on [0,1) for p <= r < 1 (so 1 - p > 0). The clamp keeps r'
+ *  below 1 at float rounding: a next share of 1 then always wins (xval jf6n P1: with no clamp, r near 1 gave r' = 1). */
+export function restOf(r: number, p: number): number {
+	return Math.min((r - p) / (1 - p), 1 - Number.EPSILON / 2);
+}
+
 function decide(i: RouteInput, t: RouteTable): RouteResult {
 	const base = legacyRoute(i);
 	if (i.kind === "xval") return { arm: "none", ...base, eligible: false };
@@ -212,14 +218,13 @@ function decide(i: RouteInput, t: RouteTable): RouteResult {
 	if (i.parentProvider !== ROUTE_PROVIDER) return { arm: "inherit-other", ...base, eligible };
 	if (i.agent === "scout") {
 		if (r < t.scout_haiku) return to("scout-haiku", t.model_haiku, i.callerThinking ?? "medium");
-		// here scout_haiku <= r < 1, so 1 - scout_haiku > 0; the clamp keeps r' below 1 at float rounding
-		const rs = Math.min((r - t.scout_haiku) / (1 - t.scout_haiku), 1 - Number.EPSILON / 2);
+		const rs = restOf(r, t.scout_haiku);
 		return rs < t.scout_sonnet ? to("scout-sonnet", t.model_sonnet, i.callerThinking ?? "medium") : { arm: "scout-inherit", ...base, eligible };
 	}
 	let rg = r;
 	if (i.agent === "worker" && eligible) {
 		if (r < t.worker_sonnet_test) return to("worker-sonnet-test", t.model_sonnet);
-		rg = (r - t.worker_sonnet_test) / (1 - t.worker_sonnet_test);
+		rg = restOf(r, t.worker_sonnet_test);
 	}
 	const pm = i.parentModel ?? "";
 	if ((i.agent === "worker" || i.agent === "reviewer") && (pm.includes("fable") || pm === t.model_fable)) {
@@ -239,14 +244,14 @@ function decideGptMain(
 ): RouteResult {
 	if (i.agent === "scout") {
 		if (r < t.scout_haiku) return to("gptmain-scout-haiku", t.model_haiku, i.callerThinking ?? "medium");
-		const rs = Math.min((r - t.scout_haiku) / (1 - t.scout_haiku), 1 - Number.EPSILON / 2);
+		const rs = restOf(r, t.scout_haiku);
 		return rs < t.scout_sonnet ? to("gptmain-scout-sonnet", t.model_sonnet, i.callerThinking ?? "medium") : { arm: "gptmain-scout-inherit", ...base, eligible };
 	}
 	if (i.agent !== "worker" && i.agent !== "reviewer") return { arm: "gptmain-inherit", ...base, eligible };
 	let rg = r;
 	if (i.agent === "worker" && eligible) {
 		if (r < t.worker_sonnet_test) return to("gptmain-worker-sonnet-test", t.model_sonnet);
-		rg = (r - t.worker_sonnet_test) / (1 - t.worker_sonnet_test);
+		rg = restOf(r, t.worker_sonnet_test);
 	}
 	return rg < t.gpt_heavy_opus ? to(`gptmain-${i.agent}-opus`, t.model_opus) : { arm: `gptmain-${i.agent}-inherit`, ...base, eligible };
 }
