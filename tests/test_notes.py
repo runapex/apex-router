@@ -59,7 +59,9 @@ def test_collect_adds_candidates_and_is_idempotent(nt, capsys):
     _job(nt, "j5", "NOTE: no repo\n", repo=None)
     _job(nt, "j6", None)
     res = nt.cmd_collect()
-    assert (res["added"], res["dup"], res["bad_text"], res["no_repo"], res["bad_result"], res["jobs"]) == (3, 1, 2, 1, 1, 4)
+    assert (res["added"], res["dup"], res["too_long"], res["bad_chars"], res["no_repo"], res["bad_result"],
+            res["jobs"]) == (3, 1, 1, 1, 1, 1, 4)
+    assert "bad_text" not in res
     rows = _store(nt)
     assert [r["text"] for r in rows] == ["Tests run with PYTHONPATH=src.", "a", "b"]
     assert {r["state"] for r in rows} == {"candidate"} and rows[0]["src_job"] == "j1"
@@ -74,6 +76,31 @@ def test_collect_adds_candidates_and_is_idempotent(nt, capsys):
     assert nt.main(["collect", "--json"]) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["added"] == 0 and "Tests run" not in json.dumps(out)
+
+
+def test_collect_backticks_removed_and_reasons(nt):
+    _job(nt, "j1", "NOTE: Run `pytest -q` with `PYTHONPATH=src`.\nNOTE: `" + "z" * 160 + "`x\nNOTE: use <tag>\n")
+    _job(nt, "j2", "NOTE: Run pytest -q with PYTHONPATH=src.\nNOTE: ``" + "w" * 160 + "``\n")
+    res = nt.cmd_collect()
+    assert (res["added"], res["dup"], res["too_long"], res["bad_chars"]) == (2, 1, 1, 1)
+    assert [r["text"] for r in _store(nt)] == ["Run pytest -q with PYTHONPATH=src.", "w" * 160]
+    assert nt.check_text("a`b`c") == ("abc", None)
+    assert nt.check_text("`" + "x" * 161 + "`") == (None, "too_long")
+    assert nt.check_text("a < b") == (None, "bad_chars")
+    assert nt.check_text("a\u2028b") == (None, "bad_chars")
+    assert nt.check_text("``") == (None, "bad_chars")
+    assert nt.clean_text("x\x07") is None
+
+
+def test_add_removes_backticks(nt, tmp_path, capsys):
+    r = _git_repo(tmp_path)
+    assert nt.main(["add", "--repo", str(r), "Use", "`make", "test`."]) == 0
+    key = nt.repo_key(nt.common_dir(str(r)))
+    assert (nt.root() / key / "active.md").read_text() == "- Use make test.\n"
+    capsys.readouterr()
+    assert nt.main(["add", "--repo", str(r), "Use make test."]) == 2
+    assert nt.main(["add", "--repo", str(r), "a <b>"]) == 2
+    assert "bad_chars" in capsys.readouterr().err
 
 
 def test_collect_days_window(nt):
@@ -124,7 +151,7 @@ def test_add_show_and_refusals(nt, tmp_path, capsys):
     capsys.readouterr()
     assert nt.main(["add", "--repo", str(r), "use THE  venv python"]) == 2          # in the store
     assert "in the store" in capsys.readouterr().err
-    for bad in ("has <b>", "back`tick", "x" * 161, "two\nlines", "ctl\x07"):
+    for bad in ("has <b>", "` `", "x" * 161, "two\nlines", "ctl\x07"):
         assert nt.main(["add", "--repo", str(r), bad]) == 2
     for i in range(11):
         assert nt.main(["add", "--repo", str(r), f"fact {i}"]) == 0

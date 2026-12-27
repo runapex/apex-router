@@ -1236,7 +1236,8 @@ The store is local. It calls no model and no network.
 | State | `candidate`, `active` or `retired` |
 | Active file | `<key>/active.md`; one line `- <text>` for each active note |
 | Modes | folder 0700, file 0600; each write is an atomic replace under the lock `<key>/.lock` |
-| Text | 160 characters or fewer, one line, no control character, no `<`, `>` or backtick |
+| Text | 160 characters or fewer, one line, no control character, no `<` or `>` |
+| Backtick | formatting, not content; `collect` and `add` remove each backtick before the checks |
 | Active notes | 12 for each repo at most |
 
 | Command | Result |
@@ -1252,7 +1253,7 @@ Each command takes `--json`. `PATH` is a work tree or a git dir. The command get
 
 Flow:
 
-1. A worker job ends its report with lines `NOTE: <one fact>`.
+1. A worker job ends its report with lines `NOTE: <one fact>`. The request is `NOTE_ASK` in `integrations/pi/lib/notes.ts`.
 2. The nightly step `notes collect` (`--days 3`) reads `result.md` of the ended worker jobs.
 3. Find the candidates: `apex-router notes list --state candidate`.
 4. Accept a good candidate: `apex-router notes accept <key> <id>`.
@@ -1265,7 +1266,9 @@ Rules:
 |---|---|
 | `NOTE:` lines | the first 3 lines of each job; a line can start with spaces |
 | Text in the store | skipped (compare in lower case, spaces joined), in each state |
-| Text that breaks a limit | skipped and counted (`bad_text`) |
+| Text above 160 characters after the backtick removal | skipped and counted (`too_long`) |
+| Text with a control character, `<`, `>`, U+2028 or U+2029, or empty text | skipped and counted (`bad_chars`) |
+| Two lines that differ only in backticks | one note; the second line is counted (`dup`) |
 | Job with no `repo` or `git_dir` in `meta.json` | skipped and counted (`no_repo`) |
 | Two runs of `collect` | the second run gives the same store |
 | `accept` or `add` of the 13th active note | refused (exit 2) with the count and the limit |
