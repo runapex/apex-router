@@ -367,3 +367,71 @@ def test_ollama_call_disables_thinking_and_returns_response(monkeypatch):
     monkeypatch.setattr(mail.urllib.request, "urlopen", fake_urlopen)
     assert mail._ollama("p", url="http://127.0.0.1:1/api/generate", model="m") == "Plain sentence."
     assert seen["body"]["think"] is False and seen["body"]["stream"] is False and seen["body"]["model"] == "m"
+
+
+# ---- plain-rewrite model default = the active local tier (decision D10, 2026-12-27) --------------
+
+def _tier_env(monkeypatch, tmp_path, state):
+    """No ORNITH_* env, no model overlay; the tier state file holds ``state`` (None: no file)."""
+    from apex_router.ornith import local_tier
+    for k in ("ORNITH_API_MODEL", "LOCAL_FAMILY", "ORNITH_TIER", "APEX_MAIL_PLAIN_MODEL"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("APEX_MODEL_REGISTRY", str(tmp_path / "no-models.json"))
+    f = tmp_path / "ornith.env"
+    if state is not None:
+        f.write_text(state)
+    monkeypatch.setattr(local_tier, "STATE_FILE", f)
+    return local_tier
+
+
+def _sent_model(monkeypatch):
+    """The model that mail._ollama puts in the request body. No connection is made."""
+    import io
+    seen = {}
+
+    class Resp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake_urlopen(req, timeout):
+        seen["model"] = json.loads(req.data.decode())["model"]
+        return Resp(b'{"response": "ok"}')
+    monkeypatch.setattr(mail.urllib.request, "urlopen", fake_urlopen)
+    mail._ollama("p", url="http://127.0.0.1:1/api/generate")
+    return seen["model"]
+
+
+def test_plain_model_follows_ornith_api_model_at_call_time(monkeypatch, tmp_path):
+    _tier_env(monkeypatch, tmp_path, None)
+    monkeypatch.setenv("ORNITH_API_MODEL", "pinned-test-model:1b")
+    assert mail.plain_model() == "pinned-test-model:1b"
+    monkeypatch.setenv("ORNITH_API_MODEL", "other-test-model:2b")      # resolved at call time
+    assert _sent_model(monkeypatch) == "other-test-model:2b"
+    assert not hasattr(mail, "PLAIN_MODEL")
+
+
+def test_plain_model_follows_the_tier_state_file(monkeypatch, tmp_path):
+    lt = _tier_env(monkeypatch, tmp_path, "LOCAL_FAMILY=ornith\nORNITH_TIER=large\n")
+    assert mail.plain_model() == lt.FAMILIES["ornith"]["large"].api_model
+    assert _sent_model(monkeypatch) == lt.FAMILIES["ornith"]["large"].api_model
+
+
+def test_plain_model_env_override_wins(monkeypatch, tmp_path):
+    _tier_env(monkeypatch, tmp_path, "ORNITH_TIER=large\n")
+    monkeypatch.setenv("ORNITH_API_MODEL", "pinned-test-model:1b")
+    monkeypatch.setenv("APEX_MAIL_PLAIN_MODEL", "plain-override:7b")
+    assert mail.plain_model() == "plain-override:7b"
+    assert _sent_model(monkeypatch) == "plain-override:7b"
+
+
+@pytest.mark.parametrize("empty", ["", "   ", "\t"])
+def test_plain_model_empty_override_falls_back_to_the_tier(monkeypatch, tmp_path, empty):
+    # xval amq5 P2: an empty or blank APEX_MAIL_PLAIN_MODEL is not a model id
+    _tier_env(monkeypatch, tmp_path, None)
+    monkeypatch.setenv("ORNITH_API_MODEL", "pinned-test-model:1b")
+    monkeypatch.setenv("APEX_MAIL_PLAIN_MODEL", empty)
+    assert mail.plain_model() == "pinned-test-model:1b"
+    assert _sent_model(monkeypatch) == "pinned-test-model:1b"

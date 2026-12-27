@@ -191,9 +191,12 @@ LEAN = ["-c", "skills.include_instructions=false", "--disable", "plugins", "--di
 
 def test_lean_share_and_draw(monkeypatch):
     monkeypatch.delenv(xr.LEAN_ENV, raising=False)
-    assert xr.lean_share() == 0.5
+    assert xr.lean_share() == xr.LEAN_DEFAULT == 0.9      # D8: 0.1 stays ctx-full as a control
     rng = random.Random(1)
     picks = [xr.draw_ctx(rng) for _ in range(2000)]
+    assert 0.87 < picks.count("ctx-lean") / len(picks) < 0.93
+    monkeypatch.setenv(xr.LEAN_ENV, "0.5")
+    picks = [xr.draw_ctx(random.Random(i)) for i in range(2000)]
     assert 0.45 < picks.count("ctx-lean") / len(picks) < 0.55
     for raw, want in (("0", "ctx-full"), ("1", "ctx-lean"), ("-3", "ctx-full"), ("7", "ctx-lean")):
         monkeypatch.setenv(xr.LEAN_ENV, raw)

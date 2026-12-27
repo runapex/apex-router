@@ -1404,12 +1404,21 @@ Input tokens of codex 0.146.1 for a one-word prompt:
 
 | Variable | Value | Effect |
 |---|---|---|
-| `APEX_XVAL_LEAN` | not set or empty | share of `ctx-lean` is 0.5 |
+| `APEX_XVAL_LEAN` | not set or empty | share of `ctx-lean` is 0.9; the other 0.1 is `ctx-full` as a control |
 | `APEX_XVAL_LEAN` | 0 to 1 | share of `ctx-lean`; a value out of range is set to 0 or 1 |
 | `APEX_XVAL_LEAN=0` | 0 | off switch: each review is `ctx-full` |
 | `APEX_XVAL_LEAN` | not a number | each review is `ctx-full` |
 
 A fault in the draw or in the options gives `ctx-full`. The review always runs.
+
+Decision D8 (2026-12-27) set the default share from 0.5 to 0.9.
+The rule is in section 6b of `docs/research/2026-12-23-metrics-and-roadmap.md`.
+
+| Measured for D8 (7 days, 40 reviews for each arm) | `ctx-lean` | `ctx-full` |
+|---|---|---|
+| median cost (effective tokens) | 56,949 (29 % lower) | 80,462 |
+| final-answer share | 1.00 | 1.00 |
+| NO-GO share | 0.775 | 0.825 |
 
 ### Fields of a run row (`~/.apex-router/xval_runs.jsonl`)
 

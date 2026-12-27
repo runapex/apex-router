@@ -26,7 +26,7 @@ Fail-open: any bandit/IO error runs the BASELINE arm; the wrapped codex exit cod
 
 Context arm (``ctx_arm``): a random draw for each review, independent of the bandit arm. It is not a bandit
 dimension: the bandit state and its reward do not see it. ``ctx-lean`` (share APEX_XVAL_LEAN, 0 to 1, default
-0.5) adds LEAN_OPTS to the codex command: no skill instructions, no plugins, no multi agent, no web search.
+0.9, decision D8 of 2026-12-27; the other 0.1 stays ``ctx-full`` as a control) adds LEAN_OPTS to the codex command: no skill instructions, no plugins, no multi agent, no web search.
 Web search stays on when the prompt has a URL. An option that the caller argv already sets is not added.
 A fault in the draw gives ``ctx-full`` (the command of before). ``APEX_XVAL_LEAN=0`` stops the arm.
 """
@@ -66,7 +66,7 @@ FOCUS_HINT = (
 
 CTX_ARMS = ("ctx-full", "ctx-lean")
 LEAN_ENV = "APEX_XVAL_LEAN"
-LEAN_DEFAULT = 0.5
+LEAN_DEFAULT = 0.9   # D8 (2026-12-27): ctx-lean is the default; 0.1 stays ctx-full as a control
 # (config key that the option sets, the option). Measured on codex 0.146.1, one-word prompt: 14,535 input tokens
 # base; skills off 10,612; plus plugins off 10,375; plus multi_agent off 10,214; plus web search off about 6,000.
 LEAN_OPTS = (
