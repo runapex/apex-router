@@ -50,7 +50,7 @@ GOLD_FRACTION = 0.10            # gold grows with the data: 10% of tasks, at lea
 GOLD_MIN = 100
 # Judge defaults: the export-review context with the v2 decision-rule prompt, voting at >= 0.9
 # (judge bench on gold, docs/research/2026-10-08-label-judge-bench.md). The judge model is the
-# active local tier (decision D10, 2026-12-24); judge_model() resolves it at each call.
+# active local tier (decision D10, 2026-12-27); judge_model() resolves it at each call.
 JUDGE_ENV = "APEX_LABEL_JUDGE"
 JUDGE_URL = os.environ.get("APEX_LABEL_JUDGE_URL", "http://127.0.0.1:11434/api/chat")
 CLIP = {"request": 700, "last": 900, "next": 400}

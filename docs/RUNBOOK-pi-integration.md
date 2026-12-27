@@ -1411,7 +1411,7 @@ Input tokens of codex 0.146.1 for a one-word prompt:
 
 A fault in the draw or in the options gives `ctx-full`. The review always runs.
 
-Decision D8 (2026-12-24) set the default share from 0.5 to 0.9.
+Decision D8 (2026-12-27) set the default share from 0.5 to 0.9.
 The rule is in section 6b of `docs/research/2026-12-23-metrics-and-roadmap.md`.
 
 | Measured for D8 (7 days, 40 reviews for each arm) | `ctx-lean` | `ctx-full` |

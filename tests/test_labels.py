@@ -546,7 +546,7 @@ def test_import_gold_tag_and_report_split(tmp_path, capsys):
     assert "gold by tag: holdout-1 2, untagged 1" in L.report()
 
 
-# ---- judge model default = the active local tier (decision D10, 2026-12-24) ----------------------
+# ---- judge model default = the active local tier (decision D10, 2026-12-27) ----------------------
 
 def _tier_env(monkeypatch, tmp_path, state: str | None):
     """No ORNITH_* env, no model overlay; the tier state file holds ``state`` (None: no file)."""
@@ -587,3 +587,13 @@ def test_judge_model_env_override_wins(monkeypatch, tmp_path):
     monkeypatch.setenv("APEX_LABEL_JUDGE", "judge-override:7b")
     assert L.judge_model() == "judge-override:7b"
     assert L.judge_config()[0] == "judge-override:7b"
+
+
+@pytest.mark.parametrize("empty", ["", "   ", "\t"])
+def test_judge_model_empty_override_falls_back_to_the_tier(monkeypatch, tmp_path, empty):
+    # xval amq5 P2: an empty or blank APEX_LABEL_JUDGE is not a model id
+    _tier_env(monkeypatch, tmp_path, None)
+    monkeypatch.setenv("ORNITH_API_MODEL", "pinned-test-model:1b")
+    monkeypatch.setenv("APEX_LABEL_JUDGE", empty)
+    assert L.judge_model() == "pinned-test-model:1b"
+    assert L.judge_config()[0] == "pinned-test-model:1b"

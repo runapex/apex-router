@@ -369,7 +369,7 @@ def test_ollama_call_disables_thinking_and_returns_response(monkeypatch):
     assert seen["body"]["think"] is False and seen["body"]["stream"] is False and seen["body"]["model"] == "m"
 
 
-# ---- plain-rewrite model default = the active local tier (decision D10, 2026-12-24) --------------
+# ---- plain-rewrite model default = the active local tier (decision D10, 2026-12-27) --------------
 
 def _tier_env(monkeypatch, tmp_path, state):
     """No ORNITH_* env, no model overlay; the tier state file holds ``state`` (None: no file)."""
@@ -425,3 +425,13 @@ def test_plain_model_env_override_wins(monkeypatch, tmp_path):
     monkeypatch.setenv("APEX_MAIL_PLAIN_MODEL", "plain-override:7b")
     assert mail.plain_model() == "plain-override:7b"
     assert _sent_model(monkeypatch) == "plain-override:7b"
+
+
+@pytest.mark.parametrize("empty", ["", "   ", "\t"])
+def test_plain_model_empty_override_falls_back_to_the_tier(monkeypatch, tmp_path, empty):
+    # xval amq5 P2: an empty or blank APEX_MAIL_PLAIN_MODEL is not a model id
+    _tier_env(monkeypatch, tmp_path, None)
+    monkeypatch.setenv("ORNITH_API_MODEL", "pinned-test-model:1b")
+    monkeypatch.setenv("APEX_MAIL_PLAIN_MODEL", empty)
+    assert mail.plain_model() == "pinned-test-model:1b"
+    assert _sent_model(monkeypatch) == "pinned-test-model:1b"

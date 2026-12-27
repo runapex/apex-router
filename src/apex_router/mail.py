@@ -352,7 +352,7 @@ PLAIN_MODEL_ENV = "APEX_MAIL_PLAIN_MODEL"
 
 def plain_model() -> str:
     """APEX_MAIL_PLAIN_MODEL when set, else the active local tier (``local_tier.resolve().api_model``,
-    decision D10, 2026-12-24). Resolved at each call, not at import."""
+    decision D10, 2026-12-27). Resolved at each call, not at import."""
     m = (os.environ.get(PLAIN_MODEL_ENV) or "").strip()
     if m:
         return m
