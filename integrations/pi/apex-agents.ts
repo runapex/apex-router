@@ -27,7 +27,7 @@ import { briefAdvice, briefSize, type BriefSize } from "./lib/briefsize.ts";
 import { InboxOverlay, InboxStore, makeCliRunner, overlayOptionsFor, REFRESH_MS, startPoller, TOGGLE_KEY, widgetLine, widgetText, type TuiFns } from "./lib/inbox.ts";
 import { DEFAULT_ROUTE_TABLE, legacyRoute, notesNote, pickNotesArm, pickRouteArm, pickThinkArm, pickToolArm, pickTurnArm, routeNote, thinkNote, toolNote, turnNote, type NotesResult, type RouteInput, type RouteResult, type RouteTable, type ThinkResult, type ToolResult, type TurnResult } from "./lib/routearm.ts";
 import { notesPrompt, notesRepo, readActiveNotes } from "./lib/notes.ts";
-import { NoticeGate } from "./lib/notice.ts";
+import { NoticeGate, noticeText } from "./lib/notice.ts";
 import { loadRouteTable } from "./lib/routetable.ts";
 import { predictBrief, type Prediction } from "./lib/routeclassifier.ts";
 import { briefText, rulesText, steEnabled } from "./lib/ste.ts";
@@ -142,10 +142,11 @@ export default function (pi: ExtensionAPI) {
 	// In a run, the notice waits for the settle of the run; a result that agent_wait or agent_result gave to the model
 	// gets no notice (lib/notice.ts: 100 of 257 notices in 14 days were late and each started one more turn).
 	const gate = new NoticeGate<Meta>((ms, trigger) => {
-		const part = (m: Meta) => `Sub-agent job ${line(m)}\n\n${(jobs?.result(m.id)?.text ?? "").slice(0, 4000)}\n\nFull result: agent_result ${m.id}`;
+		// size budget for all jobs of the message (lib/notice.ts noticeText); 1 to 3 jobs keep the old text
+		const content = noticeText(ms.map(m => ({ status: `Sub-agent job ${line(m)}`, text: jobs?.result(m.id)?.text, id: m.id })));
 		pi.sendMessage(
 			// one message for all jobs of the call: 2 messages ask for 2 runs (xval stgi P1). details.id = the first job (as before for one job)
-			{ customType: "apex-agent-done", content: ms.map(part).join("\n\n---\n\n"), display: true, details: { id: ms[0].id, state: ms[0].state, ids: ms.map(m => m.id) } },
+			{ customType: "apex-agent-done", content, display: true, details: { id: ms[0].id, state: ms[0].state, ids: ms.map(m => m.id) } },
 			{ deliverAs: "followUp", triggerTurn: trigger },
 		);
 	});
