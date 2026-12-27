@@ -103,7 +103,11 @@ def test_pi_command_and_env(tmp_path):
     assert cmd[cmd.index("--tools") + 1] == "read,grep,find,ls,bash"
     assert cmd[cmd.index("--thinking") + 1] == "high" and cmd[cmd.index("--provider") + 1] == "foundry"
     assert cmd[-2:] == ["--", "-p looks like a flag"]
-    env = xp.pi_env({"HOME": "/h", "APEX_AGENT_JOB": "j", "APEX_AGENT_JOB_DIR": "/jd"}, "/d")
+    env = xp.pi_env({"HOME": "/h", "PATH": "/bin", "APEX_AGENT_JOB": "j", "APEX_AGENT_JOB_DIR": "/jd",
+                     "NODE_OPTIONS": "--import=data:text/javascript,1", "PI_CODING_AGENT_DIR": "/real",
+                     "APEX_TOOL_LIMIT": "8000", "SECRET_TOKEN": "x"}, "/d")
+    # xval 31ii P1: only the allowlist and the fixed values reach pi
+    assert set(env) == {"HOME", "PATH", "PI_CODING_AGENT_DIR", "PI_OFFLINE", "PI_SKIP_VERSION_CHECK", "APEX_ROUTE_AB", "TMPDIR"}
     assert (env["PI_CODING_AGENT_DIR"], env["PI_OFFLINE"], env["PI_SKIP_VERSION_CHECK"], env["APEX_ROUTE_AB"],
             env["TMPDIR"]) == ("/d", "1", "1", "0", "/d/tmp")
     assert "APEX_AGENT_JOB" not in env and "APEX_AGENT_JOB_DIR" not in env
@@ -187,7 +191,9 @@ def test_run_success_row_tokens_only_and_dir_deleted(models_json, tmp_path, _hom
     assert _priv_dirs(tmp_path) == []                                   # deleted after the run
     out = capfd.readouterr()
     assert out.out == "REVIEW-TEXT verdict GO\n"                        # the review on stdout only
-    assert "tool bash" in out.err and "SECRET" not in out.err and "pi stderr line" in out.err
+    # pi's stderr is counted, never shown (xval 31ii P1)
+    assert "tool bash" in out.err and "SECRET" not in out.err and "pi stderr line" not in out.err
+    assert "pi_stderr_lines=1" in out.err and "stop=stop" in out.err
     raw = (_home / "xval_runs.jsonl").read_text()
     row = json.loads(raw)
     assert "SECRET" not in raw and "REVIEW-TEXT" not in raw
@@ -202,6 +208,50 @@ def test_run_no_text_or_model_error_is_not_ok(models_json, tmp_path, _home):
     assert _run(models_json, tmp_path, Runner(FakeProc(_events(), rc=7))) == 7
     assert [r["ok"] for r in _rows(_home)] == [False, False, False]
     assert _priv_dirs(tmp_path) == []
+
+
+def test_text_before_a_tool_call_is_not_the_review(models_json, tmp_path, _home, capfd):
+    # xval 31ii P1: text in a toolUse message, then an empty last message -> no review, not ok
+    ev = [{"type": "message_end", "message": {"role": "assistant", "stopReason": "toolUse",
+                                              "content": [{"type": "text", "text": "PRELIMINARY looks fine"}], "usage": {}}},
+          {"type": "message_end", "message": {"role": "assistant", "stopReason": "stop", "content": [], "usage": {}}}]
+    assert _run(models_json, tmp_path, Runner(FakeProc(ev))) == 1
+    assert capfd.readouterr().out == ""
+    assert [r["ok"] for r in _rows(_home)] == [False]
+    # the last message wins also when both have text
+    ev[1]["message"]["content"] = [{"type": "text", "text": "FINAL verdict"}]
+    assert _run(models_json, tmp_path, Runner(FakeProc(ev))) == 0
+    assert capfd.readouterr().out == "FINAL verdict\n"
+
+
+class LockingRunner(Runner):
+    """A command in the sandbox takes the owner bits from a folder below the private dir."""
+    def __call__(self, cmd, **kw):
+        priv = kw["env"]["PI_CODING_AGENT_DIR"]
+        sub = os.path.join(priv, "tmp", "locked")
+        os.makedirs(os.path.join(sub, "deep"))
+        Path(sub, "deep", "data.txt").write_text("private")
+        os.chmod(os.path.join(sub, "deep"), 0)
+        os.chmod(sub, 0)
+        return super().__call__(cmd, **kw)
+
+
+def test_cleanup_restores_owner_bits_and_deletes(models_json, tmp_path, _home, capfd):
+    # xval 31ii P1: rmtree(ignore_errors=True) left the data behind and said nothing
+    assert _run(models_json, tmp_path, LockingRunner(FakeProc(_events()))) == 0
+    assert _priv_dirs(tmp_path) == []
+    assert "cleanup_failed" not in capfd.readouterr().err and "cleanup_failed" not in _rows(_home)[0]
+
+
+def test_cleanup_failure_is_reported(models_json, tmp_path, _home, capfd, monkeypatch):
+    monkeypatch.setattr(xp.shutil, "rmtree", lambda *a, **k: None)      # a delete that does nothing
+    assert _run(models_json, tmp_path, Runner(FakeProc(_events()))) == 0
+    assert len(_priv_dirs(tmp_path)) == 1
+    assert "cleanup_failed" in capfd.readouterr().err
+    rows = _rows(_home)
+    assert len(rows) == 1 and rows[0]["cleanup_failed"] is True and rows[0]["ok"] is True
+    monkeypatch.undo()
+    assert xp.remove_private_dir(str(_priv_dirs(tmp_path)[0])) is True
 
 
 def test_private_dir_deleted_on_a_runner_error(models_json, tmp_path):

@@ -10,7 +10,9 @@ Rules:
     mach services that write for a caller (cfprefsd, LaunchServices, Apple events).
   * The private dir: a new folder (mode 0700), the pi agent dir of the run (PI_CODING_AGENT_DIR). It holds a
     models.json with only the `foundry` provider of ~/.pi/agent/models.json, the profile and a tmp folder (TMPDIR).
-    The real ~/.pi/agent is never writable. The dir is deleted after the run, also on an error.
+    The real ~/.pi/agent is never writable. The dir is deleted after the run, also on an error. A delete that
+    fails gives the stderr code `cleanup_failed` and the row field `cleanup_failed`.
+  * pi gets only the environment values of ENV_ALLOW. Its stderr is counted, not shown: it can hold prompt text.
   * Fail closed: not macOS, no sandbox-exec, no pi, a bad models.json, a baseUrl that is not loopback, a profile
     error or no private dir -> exit code 3 and no review. pi never runs with no sandbox.
   * Run row (xval_runs.jsonl): backend "pi-claude", the model id, token counts, USD cost. No prompt and no review
@@ -170,12 +172,16 @@ def pi_command(sandbox_exec: str, profile_path: str, pi_bin: str, model: str, pr
             "--append-system-prompt", REVIEW_NOTE, "--", prompt]
 
 
+# The only values of the caller that reach pi (xval 31ii P1: an inherited NODE_OPTIONS ran code in pi and put the
+# prompt on stderr). No NODE_*, no APEX_*, no PI_* of the caller: the review is no apex job child.
+ENV_ALLOW = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ",
+             "AZURE_CONFIG_DIR", "XDG_CACHE_HOME")
+
+
 def pi_env(base: dict, private_dir: str) -> dict:
-    env = dict(base)
+    env = {k: v for k, v in base.items() if k in ENV_ALLOW and isinstance(v, str)}
     env.update({"PI_CODING_AGENT_DIR": private_dir, "PI_OFFLINE": "1", "PI_SKIP_VERSION_CHECK": "1",
                 "APEX_ROUTE_AB": "0", "TMPDIR": os.path.join(private_dir, "tmp")})
-    for k in ("APEX_AGENT_JOB", "APEX_AGENT_JOB_DIR"):  # the review is no apex job child: no steer file of the parent
-        env.pop(k, None)
     return env
 
 
@@ -202,9 +208,28 @@ def make_private_dir(provider: dict, parent: str | None = None) -> str:
             json.dump({"providers": {PROVIDER: provider}}, f)
         os.mkdir(os.path.join(d, "tmp"), 0o700)
     except BaseException:
-        shutil.rmtree(d, ignore_errors=True)
+        remove_private_dir(d)
         raise
     return d
+
+
+def remove_private_dir(path: str) -> bool:
+    """Delete the private dir. True when it is gone. A command in the sandbox can take the owner bits from a folder
+    below it (chmod 000): each folder gets mode 0700 again before the delete (xval 31ii P1). Never raises."""
+    try:
+        stack = [path]
+        while stack:
+            d = stack.pop()
+            try:
+                os.chmod(d, 0o700)
+                with os.scandir(d) as it:
+                    stack.extend(e.path for e in it if e.is_dir(follow_symlinks=False))
+            except OSError:
+                pass
+        shutil.rmtree(path, ignore_errors=True)
+        return not os.path.lexists(path)
+    except Exception:  # noqa: BLE001 - a cleanup must not hide the result of the run
+        return not os.path.lexists(path)
 
 
 # --------------------------------------------------------------------------- run
@@ -255,6 +280,7 @@ def run(argv: list[str], stdin_text: str, run_id: str, category: str, *, log_row
         return 0
 
     priv = None
+    row = None
     try:
         try:
             priv = make_private_dir(provider, tmp_parent)
@@ -270,10 +296,22 @@ def run(argv: list[str], stdin_text: str, run_id: str, category: str, *, log_row
         except (SandboxError, OSError) as exc:
             return fail(str(exc) if isinstance(exc, SandboxError) else f"private dir: {type(exc).__name__}")
         cmd = pi_command(sandbox_exec, prof_path, pi_bin, spec["model"], spec["prompt"])
-        return _run_pi(cmd, pi_env(os.environ, priv), spec, run_id, category, model, t0, log_row, popen)
+        rc, row = _run_pi(cmd, pi_env(os.environ, priv), spec, run_id, category, model, t0, popen)
+        return rc
     finally:
-        if priv:
-            shutil.rmtree(priv, ignore_errors=True)
+        # the row goes out after the cleanup, so it can say that the private dir stays
+        left = bool(priv) and not remove_private_dir(priv)
+        if left:
+            print(f"[xval {run_id}] backend={BACKEND} cleanup_failed: the private dir stays", file=sys.stderr)
+        if row is not None:
+            if left:
+                row["cleanup_failed"] = True
+            log_row(row)
+
+
+def _tok(v) -> str:
+    """A short word for a log line; any other value gives "?" (no free text in a log)."""
+    return v if isinstance(v, str) and v.isalnum() and len(v) <= 24 else "?"
 
 
 def _preflight(sandbox_exec: str, prof_path: str) -> int:
@@ -284,9 +322,10 @@ def _preflight(sandbox_exec: str, prof_path: str) -> int:
         return -1
 
 
-def _run_pi(cmd, env, spec, run_id, category, model, t0, log_row, popen) -> int:
+def _run_pi(cmd, env, spec, run_id, category, model, t0, popen) -> tuple[int, dict]:
+    """Run pi and read its events. Returns (exit code, run row). The caller appends the row after the cleanup."""
     st = {"turns": 0, "tools": 0, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "cost_usd": 0.0,
-          "text": "", "stop": None, "errors": 0}
+          "text": "", "stop": None, "errors": 0, "stderr_lines": 0}
     last = [time.time()]
 
     def progress(msg: str) -> None:  # tokens only: never a prompt, an argument or review text
@@ -313,17 +352,18 @@ def _run_pi(cmd, env, spec, run_id, category, model, t0, log_row, popen) -> int:
                 st["errors"] += 1
             txt = "\n".join(b.get("text", "") for b in (msg.get("content") or [])
                             if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)).strip()
-            if txt:
-                st["text"] = txt
+            # the review is the text of the LAST assistant message. An empty last message is no review: the text of
+            # an earlier message (before a tool call) is not the result (xval 31ii P1)
+            st["text"] = txt
         elif time.time() - last[0] >= PROGRESS_S:
             progress("running")
 
     proc = popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                  cwd=spec.get("cwd") or None, env=env)
 
-    def _tee_err() -> None:  # pi's own stderr: pass through (liveness), never parsed or stored
-        for line in proc.stderr:
-            sys.stderr.write(line)
+    def _tee_err() -> None:  # pi's own stderr can hold prompt text: read it to the end, count the lines, show none
+        for _line in proc.stderr:
+            st["stderr_lines"] += 1
 
     tee = threading.Thread(target=_tee_err, daemon=True)
     tee.start()
@@ -338,6 +378,6 @@ def _run_pi(cmd, env, spec, run_id, category, model, t0, log_row, popen) -> int:
            "seconds": round(time.time() - t0, 1), "turns": st["turns"], "tools": st["tools"], "input": st["input"],
            "output": st["output"], "cache_read": st["cache_read"], "cache_write": st["cache_write"],
            "cost_usd": round(st["cost_usd"], 6), "model_errors": st["errors"], "ok": ok}
-    log_row(row)
-    print(f"[xval {run_id}] backend={BACKEND} ok={ok} turns={st['turns']} cost_usd={row['cost_usd']}", file=sys.stderr)
-    return rc if rc != 0 or ok else 1
+    print(f"[xval {run_id}] backend={BACKEND} ok={ok} rc={rc} stop={_tok(st['stop'])} turns={st['turns']} "
+          f"cost_usd={row['cost_usd']} pi_stderr_lines={st['stderr_lines']}", file=sys.stderr)
+    return (rc if rc != 0 or ok else 1), row

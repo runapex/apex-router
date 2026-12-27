@@ -67,6 +67,8 @@ export function pickReviewer(i: ReviewerInput): ReviewerResult {
 		const caller = str(i.callerModel);
 		if (caller) return { model: caller, backend: backendOf(caller), author_family: family, rule: "caller" };
 		if (family === "gpt") {
+			// A bad or missing table field gets the built-in value (resolveRouteTable, the rule of each table reader).
+			// It is not a failure: a GPT author then still gets a Claude reviewer (decision after xval 31ii).
 			const opus = (i.table == null ? DEFAULT_ROUTE_TABLE : resolveRouteTable(i.table)).model_opus;
 			return { model: opus, backend: backendOf(opus), author_family: family, rule: "author-gpt" };
 		}
