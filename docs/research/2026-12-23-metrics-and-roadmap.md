@@ -313,7 +313,7 @@ Owner order of 2026-12-27: try GPT as the main model in place of fable-5-2, keep
 
 ### 9.1 Models (probe of 2026-12-27)
 
-The gateway has no list endpoint. The probe sent one small request for each of 100 candidate ids (store entry `gpt-probe`).
+The gateway has no list endpoint. The probe sent one small request for each of 110 candidate ids (store entry `gpt-probe`).
 
 | Result | Ids |
 |---|---|
