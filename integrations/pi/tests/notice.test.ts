@@ -138,6 +138,13 @@ test("noticeText: a result of spaces only gives an empty text", () => {
 	assert.ok(!noticeText(jobs(40, () => "VERDICT: GO")).includes(NOTICE_CUT_LINE)); // the full result is shown
 });
 
+test("noticeText: 1 to 3 jobs keep the text of before for each budget", () => {
+	const mk = () => jobs(3, () => "x".repeat(199) + "\u{1F600}" + "y".repeat(5000));
+	for (const budget of [0, 1, 399, 1200, NaN]) {
+		assert.equal(noticeText(mk(), budget), oldText(mk() as { status: string; text: string; id: string }[]));
+	}
+});
+
 test("noticeText: a cut does not split a surrogate pair (more than 3 jobs)", () => {
 	const face = "\u{1F600}";
 	assert.equal(cutText("ab" + face, 3), "ab");

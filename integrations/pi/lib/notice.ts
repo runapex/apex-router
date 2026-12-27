@@ -47,8 +47,9 @@ export function noticeText(ps: NoticePart[], budget: number = NOTICE_BUDGET): st
 		const list = Array.isArray(ps) ? ps : [];
 		const n = Math.max(1, list.length);
 		const b = Number.isFinite(budget) && budget >= 0 ? budget : NOTICE_BUDGET;
-		const share = Math.min(NOTICE_JOB_MAX, Math.floor(b / n));
 		const many = list.length > 3;
+		// 1 to 3 jobs: the text of before for each budget (xval 6dzn P2), so the short form is only for more jobs.
+		const share = many ? Math.min(NOTICE_JOB_MAX, Math.floor(b / n)) : NOTICE_JOB_MAX;
 		let cut = false;
 		const parts = list.map(p => {
 			const status = String(p?.status ?? "");
