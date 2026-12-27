@@ -92,6 +92,22 @@ def test_collect_backticks_removed_and_reasons(nt):
     assert nt.clean_text("x\x07") is None
 
 
+@pytest.mark.parametrize("ch", ["\u2028", "\u2029", "\x0b", "\x0c", "\x1c", "\x85", "<", ">"])
+def test_collect_and_add_refuse_each_forbidden_character(nt, tmp_path, capsys, ch):
+    # xval d0hp P1: str.splitlines cut a line at U+2028 and made 2 accepted notes from 1 refused line
+    _job(nt, "j1", f"NOTE: `alpha{ch}NOTE: beta`\nNOTE: good one\n")
+    res = nt.cmd_collect()
+    assert (res["lines"], res["added"], res["bad_chars"], res["too_long"]) == (2, 1, 1, 0)
+    assert [r["text"] for r in _store(nt)] == ["good one"]
+    assert nt.check_text(f"a{ch}b") == (None, "bad_chars")
+    assert nt.main(["add", "--repo", str(tmp_path), f"a{ch}b"]) != 0
+    assert "bad_chars" in capsys.readouterr().err
+
+
+def test_note_lines_end_only_at_a_line_feed(nt):
+    assert nt.note_lines("x\r\n  NOTE: a \r\nNOTE: b\u2028NOTE: c\n") == ["a", "b\u2028NOTE: c"]
+
+
 def test_add_removes_backticks(nt, tmp_path, capsys):
     r = _git_repo(tmp_path)
     assert nt.main(["add", "--repo", str(r), "Use", "`make", "test`."]) == 0

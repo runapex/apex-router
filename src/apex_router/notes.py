@@ -245,12 +245,16 @@ def _ended_ms(meta: dict):
 
 
 def note_lines(text: str) -> list[str]:
-    """The texts of the first NOTES_PER_JOB lines that start with NOTE: (raw, not checked)."""
+    """The texts of the first NOTES_PER_JOB lines that start with NOTE: (raw, not checked).
+
+    A line ends only at a line feed. str.splitlines also cuts at U+2028, U+2029, form feed and vertical tab: that
+    hid such a character from the text check and made 2 notes from 1 line (xval d0hp P1). Only space, tab and
+    carriage return are removed at the ends, so a forbidden character stays in the text and the check refuses it."""
     out = []
-    for ln in text.splitlines():
-        s = ln.strip()
+    for ln in text.split("\n"):
+        s = ln.strip(" \t\r")
         if s.startswith(NOTE_PREFIX):
-            out.append(s[len(NOTE_PREFIX):].strip())
+            out.append(s[len(NOTE_PREFIX):].strip(" \t\r"))
             if len(out) == NOTES_PER_JOB:
                 break
     return out
