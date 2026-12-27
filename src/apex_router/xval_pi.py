@@ -47,6 +47,9 @@ LOOPBACK = frozenset({"127.0.0.1", "localhost", "::1"})
 # codex options that the pi backend ignores (with their value), and flags it ignores. Any other option: error.
 _IGNORE_VALUE = {"-c", "--config", "--enable", "--disable", "--color"}
 _IGNORE_FLAG = {"--skip-git-repo-check", "--search"}
+# refused codex options whose name a refusal message can show (a closed set: any other text gives "?")
+_KNOWN_REFUSED = frozenset({"-i", "--image", "-o", "--output-last-message", "--output-schema", "--json", "--full-auto",
+                            "--dangerously-bypass-approvals-and-sandbox", "-p", "--profile", "--oss", "--add-dir"})
 
 
 class SandboxError(RuntimeError):
@@ -85,7 +88,7 @@ def proxy_endpoint(base_url: str) -> tuple[str, int]:
         u = urlsplit(str(base_url))
         host, port = (u.hostname or "").lower(), u.port
     except ValueError as exc:
-        raise SandboxError(f"foundry baseUrl is not a valid URL: {exc}") from None
+        raise SandboxError(f"foundry baseUrl is not a valid URL: {type(exc).__name__}") from None
     if u.scheme not in ("http", "https"):
         raise SandboxError("foundry baseUrl must be http or https")
     if host not in LOOPBACK:
@@ -147,7 +150,10 @@ def parse_argv(argv: list[str], stdin_text: str = "") -> dict:
         elif a in _IGNORE_FLAG or a.startswith(("--config=", "--enable=", "--disable=", "--color=")):
             pass
         elif a.startswith("-") and a != "-":
-            raise SandboxError(f"option {a.split('=', 1)[0]} is not supported by the pi-claude backend")
+            # the argument can be a prompt that starts with "-": show the name only when it is a known codex option
+            name = a.split("=", 1)[0]
+            raise SandboxError(f"option {name if name in _KNOWN_REFUSED else '?'} is not supported by the pi-claude "
+                               "backend (a prompt that starts with '-' must come after '--')")
         elif a == "review" and prompt is None:
             raise SandboxError("codex review mode is not supported by the pi-claude backend: give a prompt")
         elif prompt is not None:
@@ -309,9 +315,15 @@ def run(argv: list[str], stdin_text: str, run_id: str, category: str, *, log_row
             log_row(row)
 
 
-def _tok(v) -> str:
-    """A short word for a log line; any other value gives "?" (no free text in a log)."""
-    return v if isinstance(v, str) and v.isalnum() and len(v) <= 24 else "?"
+# A log line holds numbers and words of closed sets only. A value of a pi event (a stop reason, a tool name) is
+# text of the model side: a word that is not in its set gives "?" (xval a77k P1: an "alphanumeric" rule let
+# stop=PROMPTSECRET into the log).
+STOP_WORDS = frozenset({"stop", "length", "toolUse", "error", "aborted"})
+TOOL_WORDS = frozenset(TOOLS.split(","))
+
+
+def _word(v, allowed: frozenset) -> str:
+    return v if isinstance(v, str) and v in allowed else "?"
 
 
 def _preflight(sandbox_exec: str, prof_path: str) -> int:
@@ -336,8 +348,7 @@ def _run_pi(cmd, env, spec, run_id, category, model, t0, popen) -> tuple[int, di
         t = e.get("type")
         if t == "tool_execution_start":
             st["tools"] += 1
-            name = e.get("toolName")
-            progress(f"tool {name if isinstance(name, str) and name.isidentifier() else '?'}")
+            progress(f"tool {_word(e.get('toolName'), TOOL_WORDS)}")
         elif t == "message_end" and isinstance(e.get("message"), dict) and e["message"].get("role") == "assistant":
             msg = e["message"]
             u = msg.get("usage") if isinstance(msg.get("usage"), dict) else {}
@@ -378,6 +389,6 @@ def _run_pi(cmd, env, spec, run_id, category, model, t0, popen) -> tuple[int, di
            "seconds": round(time.time() - t0, 1), "turns": st["turns"], "tools": st["tools"], "input": st["input"],
            "output": st["output"], "cache_read": st["cache_read"], "cache_write": st["cache_write"],
            "cost_usd": round(st["cost_usd"], 6), "model_errors": st["errors"], "ok": ok}
-    print(f"[xval {run_id}] backend={BACKEND} ok={ok} rc={rc} stop={_tok(st['stop'])} turns={st['turns']} "
+    print(f"[xval {run_id}] backend={BACKEND} ok={ok} rc={rc} stop={_word(st['stop'], STOP_WORDS)} turns={st['turns']} "
           f"cost_usd={row['cost_usd']} pi_stderr_lines={st['stderr_lines']}", file=sys.stderr)
     return (rc if rc != 0 or ok else 1), row

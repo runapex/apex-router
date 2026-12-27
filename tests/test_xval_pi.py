@@ -224,6 +224,33 @@ def test_text_before_a_tool_call_is_not_the_review(models_json, tmp_path, _home,
     assert capfd.readouterr().out == "FINAL verdict\n"
 
 
+def test_log_words_come_from_closed_sets(models_json, tmp_path, _home, capfd):
+    # xval a77k P1: a stop reason or a tool name of the model side must not put free text into the log
+    ev = [{"type": "tool_execution_start", "toolName": "PROMPTSECRET"},
+          {"type": "tool_execution_start", "toolName": "bash"},
+          {"type": "tool_execution_start", "toolName": ["bash"]},
+          {"type": "message_end", "message": {"role": "assistant", "stopReason": "PROMPTSECRET",
+                                              "content": [{"type": "text", "text": "REVIEW"}], "usage": {}}}]
+    assert _run(models_json, tmp_path, Runner(FakeProc(ev))) == 0
+    err = capfd.readouterr().err
+    assert "PROMPTSECRET" not in err and "stop=?" in err and "tool ? " in err and "tool bash " in err
+    assert "PROMPTSECRET" not in (_home / "xval_runs.jsonl").read_text()
+    for word in xp.STOP_WORDS:
+        assert xp._word(word, xp.STOP_WORDS) == word
+    assert xp.TOOL_WORDS == {"read", "grep", "find", "ls", "bash"}
+
+
+def test_refusal_shows_no_prompt_text(models_json, tmp_path, _home, capfd):
+    # a prompt that starts with "-" is read as an option: the refusal must not show it
+    assert _run(models_json, tmp_path, argv=["-m", CLAUDE, "-SECRET-PROMPT check it"]) == xp.FAIL_RC
+    err = capfd.readouterr().err
+    assert "SECRET" not in err and "option ?" in err and "REFUSED" in err
+    assert "SECRET" not in (_home / "xval_runs.jsonl").read_text()
+    assert _run(models_json, tmp_path, argv=["-m", CLAUDE, "-o", "out.txt", "prompt"]) == xp.FAIL_RC
+    assert "option -o " in capfd.readouterr().err
+    assert _run(models_json, tmp_path, argv=["-m", CLAUDE, "--", "-SECRET-PROMPT check it"]) == 0
+
+
 class LockingRunner(Runner):
     """A command in the sandbox takes the owner bits from a folder below the private dir."""
     def __call__(self, cmd, **kw):
