@@ -233,25 +233,25 @@ Option for later: the per-message effort change can lower the effort of a main s
 ## 8. Owner decisions D7 to D12 and second data review (2026-12-27)
 
 Owner order of 2026-12-27: take the recommended option for each decision, analyse the data again, continue with the improvements.
-USD values are price-table estimates. Each number in this section is from a command that I ran, unless the row says "estimate".
+USD values are price-table estimates. Each number in this section is from a command that I ran, unless the row says "estimate". The 14-day window moves: the session numbers are of the morning run, and the lever numbers are of `apex-router rsi status` after the label run of the same day.
 
 ### 8.1 Decisions
 
 | Id | Decision | State |
 |---|---|---|
-| D7 | Raise the `opus-5-5` share of rule g (worker or reviewer job with no named model under a `fable` parent) | applied: `route_arms.heavy_opus` = 0.8 in `~/.apex-router/models.json` (the live table; the built-in value stays 0.5). The spawn code reads the table at each spawn. The lever `heavy` stays at L2. To go back: delete the key `route_arms`. |
+| D7 | Raise the `opus-5-5` share of rule g (worker or reviewer job with no named model under a `fable` parent) | applied: `route_arms.heavy_opus` = 0.8 in `~/.apex-router/models.json` (the live table; the built-in value stays 0.5). The spawn code reads the table at each spawn. After the label run of 2026-12-27, the lever `heavy` is at `L3-ready` (30 and 35 jobs with an outside label), and its next requirement is the owner decision, which D7 is. To go back: delete the key `route_arms`. |
 | D8 | `ctx-lean` as the default review input, with a `ctx-full` control | applied: `LEAN_DEFAULT` = 0.9. Rule of section 6b with 40 reviews for each arm: (a) median cost 56,949 against 80,462 effective tokens (lower by 29 %); (b) final-answer share 1.00 against 1.00; (c) NO-GO share 0.775 against 0.825 (5 points). With only the reviews that have a verdict line: 31 of 39 against 33 of 35 (14.8 points, below the limit of 15 by a small margin). On 18 replay sides with one review of each arm, 17 verdicts were equal. |
-| D9 | Remove `gemma4:12b` and `qwen3-embedding:0.6b` | done (about 8.3 GB) |
+| D9 | Remove `gemma4:12b` and `qwen3-embedding:0.6b` | done |
 | D10 | Default of the label judge model and of the mail rewrite model | done: each follows the active local tier at each call (`labels.judge_model()`, `mail.plain_model()`). The env values still win. No stored judge vote changes: the 781 stored votes are of an older judge configuration. |
 | D11 | Run the task `zg2g` above the USD 60 limit | not run |
 | D12 | `/reload` in the open sessions | done by the owner before 2026-12-27 (the spawns of that day drew a tool arm). The merges of 2026-12-27 change the extension code again: one more `/reload` is necessary. |
 
-Evidence for D7 from the live arms (2026-12-18 to 2026-12-23), in addition to section 15 of `2026-12-21-rsi-core.md`:
+Evidence for D7 from the lever `heavy` (`apex-router rsi status`, 2026-12-27), in addition to section 15 of `2026-12-21-rsi-core.md`:
 
-| Arm | Jobs | Inside label `success` | Cost | Cost for each job |
-|---|---|---|---|---|
-| `worker-opus` | 24 | 14 | USD 77.5 | USD 3.23 |
-| `worker-inherit` (fable-5-2) | 27 | 11 | USD 215.6 | USD 7.99 |
+| Arm | Jobs | Inside label `success` | Outside label (`judge:gpt`) success share | Median cost | Bandit proposal |
+|---|---|---|---|---|---|
+| `opus` | 30 | 20 (0.667) | 0.767 | USD 2.88 | 0.84 |
+| `inherit` (fable-5-2) | 35 | 19 (0.543) | 0.571 | USD 7.51 | 0.16 |
 
 ### 8.2 Metrics (14 days to 2026-12-27; no work from 2026-12-24 to 2026-12-26)
 
@@ -264,7 +264,7 @@ Evidence for D7 from the live arms (2026-12-18 to 2026-12-23), in addition to se
 | By model | fable-5-2: 12,803 turns, USD 1,935 (81 % of the cost). opus-5-5: 4,851 turns, USD 417. |
 | Turns that call only `bash` | main: 4,964 turns, USD 885 (73 % of the main cost). Jobs: 9,886 turns, USD 975 (82 % of the job cost). |
 | Output tokens for each turn | main, fable-5-2, high: 1,114. Job, fable-5-2, high: 1,070. Job, opus-5-5, high: 833. Job, opus-5-5, medium: 911. |
-| Thinking share of the output tokens (estimate: output less text and tool arguments at 3.3 characters for each token) | 0.53 to 0.69; main sessions 0.59 |
+| Thinking share of the output tokens (estimate: output less text and tool arguments at 3.3 characters for each token) | 0.53 to 0.69 for the Claude models; main sessions 0.59 |
 | Turns after a gap of 5 to 60 minutes (main) | 498 turns, 6 full cache rewrites, cache write share 0.004 to 0.021 |
 | Turns after a gap above 60 minutes (main) | 51 turns, 49 full cache rewrites, cache write cost USD 199.5 |
 | Compactions (main) | 49. Context before: median 349,896 tokens. After: median 60,149. Write cost of the first turn after: median USD 0.85. |
@@ -284,8 +284,8 @@ The commands are cases of the store entry `session-stats`: `default`, `split`, `
 | F5 | `notes collect` refused 22 of 22 NOTE lines of worker jobs: each line had backticks, and 9 were too long. | The notes loop (R2.1) got no candidate. Corrected on 2026-12-27 (17 of the 22 lines pass now). |
 | F6 | One notice message for 116 jobs put 245,366 characters into the main session (18 % of all notice characters of 14 days). | Corrected on 2026-12-27: budget of 12,000 characters of result text for each message. |
 | F7 | 63 of the 72 replay reviews gave NO-GO. My reading of the P1 findings gives about 35 different faults in 5 classes. The largest class (about 10) is behaviour that the brief did not ask for: a cap, a minimum, an exemption, an added code. | 5 notes of these classes are active for this repo (the store limit of 12 holds: 3 pairs of older notes are merged). The arm `notes-on` against `notes-off` measures the effect on the first review. |
-| F8 | Turn arm: 13 of 38 `turn-steer` jobs came to turn 60, the check message went to 12, and the longest job had 67 turns. 7 of 31 `turn-keep` jobs came to turn 60, and the longest had 105 turns. Inside label `success` at 60 turns or more: 7 of 13 against 5 of 7. | The check message stops long jobs. The counts are too small for a result on success. |
-| F9 | Think arm: `think-medium` 24 jobs, inside label `success` 11 of 19, median cost USD 4.00. `think-keep` 25 jobs, 6 of 21, USD 5.04. Outside label (`judge:gpt`): 0.632 against 0.619. | See decision D13. |
+| F8 | Turn arm: 13 of 38 `turn-steer` jobs came to turn 60, the check message went to 12, and the longest job had 67 turns. 7 of 31 `turn-keep` jobs came to turn 60, and the longest had 105 turns. Inside label `success` at 60 turns or more: 7 of 13 against 5 of 7. | The check message stops long jobs. The counts are too small for a result on success. Over all jobs, `turn-keep` has the higher success share (inside 0.742 against 0.486; outside 0.704 against 0.567). The message can touch only the 13 jobs that came to turn 60, so most of this difference is not an effect of the message. The cause is not known; the task mix of the 2 arms was not compared. |
+| F9 | Think arm (`apex-router rsi status`): `think-medium` 24 jobs, inside label `success` 15 (0.625), median cost USD 4.00, outside success share 0.625. `think-keep` 25 jobs, 7 (0.280), USD 5.04, outside 0.560. The bandit proposes 0.90 for `think-medium`. | See decision D13. |
 
 ### 8.4 Roadmap changes
 
@@ -293,7 +293,7 @@ The commands are cases of the store entry `session-stats`: `default`, `split`, `
 |---|---|
 | R1.3 | Priority down (F4). |
 | R1.6 (new) | Size budget for the job-done notice message. Built 2026-12-27. |
-| R2.1 | `notes collect` corrected (F5). 5 notes from review findings are active (F7). Check after 30 jobs for each notes arm: share of GO at the first review. |
+| R2.1 | `notes collect` corrected (F5). The run of 2026-12-27 gave 19 candidates from 24 NOTE lines (4 too long, 1 with a forbidden character). The coordinator accepted 7 notes for 2 other repos (6 and 1) and none for this repo, which is at the limit of 12. 5 notes from review findings are active (F7). Check after 30 jobs for each notes arm: share of GO at the first review. |
 | R2.2, R2.3, R3.1 | Open, order not changed. |
 | R3.4 (new) | Tests in a review: see decision D15. |
 
@@ -301,7 +301,7 @@ The commands are cases of the store entry `session-stats`: `default`, `split`, `
 
 | Id | Question | Proposal | Evidence |
 |---|---|---|---|
-| D13 | Raise `worker_think_medium` from 0.5 to 0.8? | Yes | F9. The lever `think` is at L2 and needs 11 more outside labels for L3. |
+| D13 | Raise `worker_think_medium` from 0.5 to 0.8? | Yes | F9. The lever `think` is at L2: `think-medium` needs 6 more jobs with an outside label for `L3-ready`. The inside label and the `judge:gpt` label both prefer `think-medium`. |
 | D14 | Run the main sessions for one week with thinking `medium`, then compare the cost for each turn? | Yes | Main sessions are 50 % of the cost. About 59 % of their output tokens are thinking (estimate). No data on quality: the owner judges it. |
 | D15 | Build a review arm that runs the tests in a copy of the tree (the real tree stays read-only)? | Yes, design first | 102 of 203 reviews could not run the tests. The review cost can go up. |
 | D16 | Compact the main session at 200,000 tokens, not at 350,000 (`compaction.reserveTokens`)? | Test for one week | Estimate from the 14-day numbers: about USD 100 in 14 days (4 %). There are about 2 times as many compactions. |
