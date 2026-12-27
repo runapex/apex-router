@@ -200,4 +200,57 @@ def test_top_level_cli_dispatch(rb, capsys):
     from apex_router import cli
     assert cli.main(["route-bandit", "--json"]) == 0
     rep = json.loads(capsys.readouterr().out)
-    assert [p["point"] for p in rep["points"]] == ["scout", "worker_test", "heavy", "think"]
+    assert [p["point"] for p in rep["points"]] == ["scout", "worker_test", "heavy", "think", "scout_gpt", "worker_test_gpt", "heavy_gpt"]
+
+
+GPT_TABLE = {**TABLE, "gpt_heavy_opus": 0.5}
+
+
+def test_gpt_points_count_only_gptmain_rows(rb):
+    """Rule d2 (GPT main session): the *_gpt points take only gptmain-* arms; old Claude rows are not counted."""
+    old = (_rows(10, 10, route_arm="scout-haiku", agent="scout") + _rows(10, 10, route_arm="scout-inherit", agent="scout")
+           + _rows(10, 10, route_arm="worker-sonnet-test", route_eligible=True)
+           + _rows(10, 10, route_arm="inherit", route_eligible=True) + _rows(10, 10, route_arm="worker-opus", route_eligible=True)
+           + _rows(10, 10, route_arm="reviewer-opus") + _rows(10, 10, route_arm="reviewer-inherit")
+           + _rows(10, 10, route_arm="inherit-other") + _rows(10, 10, route_arm="inherit"))
+    rep = rb.propose(old, GPT_TABLE, draws=200)
+    for name in ("scout_gpt", "worker_test_gpt", "heavy_gpt"):
+        assert all(a["n"] == 0 for a in _point(rep, name)["arms"]), name
+    new = (_rows(3, 1, route_arm="gptmain-scout-haiku", agent="scout") + _rows(2, 0, route_arm="gptmain-scout-sonnet", agent="scout")
+           + _rows(1, 1, route_arm="gptmain-scout-inherit", agent="scout")
+           + _rows(4, 0, route_arm="gptmain-worker-sonnet-test", route_eligible=True)
+           + _rows(1, 1, route_arm="gptmain-worker-opus", route_eligible=True) + _rows(1, 0, route_arm="gptmain-worker-inherit", route_eligible=True)
+           + _rows(2, 0, route_arm="gptmain-worker-opus", route_eligible=False) + _rows(1, 0, route_arm="gptmain-reviewer-opus")
+           + _rows(0, 2, route_arm="gptmain-reviewer-inherit") + _rows(5, 0, route_arm="gptmain-inherit"))
+    rep2 = rb.propose(old + new, GPT_TABLE, draws=200)
+    assert [a["n"] for a in _point(rep2, "scout_gpt")["arms"]] == [4, 2, 2]
+    assert [a["n"] for a in _point(rep2, "worker_test_gpt")["arms"]] == [4, 3]
+    assert [a["n"] for a in _point(rep2, "heavy_gpt")["arms"]] == [5, 3]
+    assert [a["arm"] for a in _point(rep2, "heavy_gpt")["arms"]] == ["gptmain-heavy-opus", "gptmain-heavy-inherit"]
+    # the old points do not count the gptmain rows, and their numbers stay the same (new points come after them)
+    for name in ("scout", "worker_test", "heavy", "think"):
+        assert _point(rep2, name) == _point(rep, name), name
+
+
+def test_gpt_points_propose_only_gpt_heavy_opus(rb):
+    rows = (_rows(19, 1, route_arm="gptmain-scout-haiku", agent="scout") + _rows(10, 10, route_arm="gptmain-scout-sonnet", agent="scout")
+            + _rows(10, 10, route_arm="gptmain-scout-inherit", agent="scout")
+            + _rows(18, 2, route_arm="gptmain-worker-sonnet-test", route_eligible=True)
+            + _rows(5, 15, route_arm="gptmain-worker-opus", route_eligible=True)
+            + _rows(5, 15, route_arm="gptmain-worker-opus") + _rows(5, 5, route_arm="gptmain-reviewer-opus")
+            + _rows(18, 2, route_arm="gptmain-worker-inherit") + _rows(9, 1, route_arm="gptmain-reviewer-inherit"))
+    rep = rb.propose(rows, GPT_TABLE, draws=4000)
+    for name in ("scout_gpt", "worker_test_gpt"):
+        p = _point(rep, name)
+        assert p["state"] == "ok" and p["values"] == [], name      # shared table key: no proposal
+    h = _point(rep, "heavy_gpt")
+    assert h["state"] == "ok" and [v["field"] for v in h["values"]] == ["gpt_heavy_opus"]
+    assert _val(h, "gpt_heavy_opus")["current"] == 0.5 and _val(h, "gpt_heavy_opus")["proposed"] < 0.2
+    # the Claude point heavy keeps its own key and has no data here
+    assert _val(_point(rep, "heavy"), "heavy_opus")["proposed"] == 0.5
+    # a table without the key: current None, and a thin point keeps current
+    assert _val(_point(rb.propose(rows, TABLE, draws=200), "heavy_gpt"), "gpt_heavy_opus")["current"] is None
+    thin = rb.propose(_rows(1, 0, route_arm="gptmain-reviewer-opus"), GPT_TABLE, draws=200)
+    assert _val(_point(thin, "heavy_gpt"), "gpt_heavy_opus")["proposed"] == 0.5
+    text = rb.format_proposal(rep)
+    assert "scout_gpt: state ok" in text and "no proposal: the table key is shared" in text and "gpt_heavy_opus" in text

@@ -65,7 +65,10 @@ OUTSIDE_LIMIT = 60                            # jobs in one run (--outside-limit
 # two agree). `route_eligible` is not an arm: it says only that the task of a worker names a test command.
 TEST_ARMS = {
     "route_arm": {"scout-haiku", "scout-sonnet", "scout-inherit", "worker-sonnet-test", "worker-opus", "worker-inherit",
-                  "reviewer-opus", "reviewer-inherit"},
+                  "reviewer-opus", "reviewer-inherit",
+                  # rule d2 (GPT main session): points scout_gpt, worker_test_gpt, heavy_gpt
+                  "gptmain-scout-haiku", "gptmain-scout-sonnet", "gptmain-scout-inherit", "gptmain-worker-sonnet-test",
+                  "gptmain-worker-opus", "gptmain-worker-inherit", "gptmain-reviewer-opus", "gptmain-reviewer-inherit"},
     "think_arm": {"think-medium", "think-keep"},
     "turn_arm": {"turn-steer", "turn-keep"},
     "tool_arm": {"tool-limit", "tool-keep"},

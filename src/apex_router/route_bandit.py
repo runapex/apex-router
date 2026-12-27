@@ -41,7 +41,14 @@ def _is_worker_rest(r: dict) -> bool:
             and jr._key(r.get("route_arm")) in ("worker-opus", "worker-inherit", "inherit"))
 
 
+def _is_gpt_worker_rest(r: dict) -> bool:
+    return (jr._key(r.get("agent")) == "worker" and r.get("route_eligible") is True
+            and jr._key(r.get("route_arm")) in ("gptmain-worker-opus", "gptmain-worker-inherit"))
+
+
 # Each point: (name, row field, [(arm name, row test)], cheapest arm first). The arm names are constants.
+# The *_gpt points are rule d2 (GPT main session, routearm.ts): other arm names, so the Claude rows stay out.
+# They come after "think": the draws of the older points stay the same.
 POINTS = (
     ("scout", "route_arm", (
         ("scout-haiku", lambda r: jr._key(r.get("route_arm")) == "scout-haiku"),
@@ -60,7 +67,25 @@ POINTS = (
         ("think-medium", lambda r: jr._key(r.get("think_arm")) == "think-medium"),
         ("think-keep", lambda r: jr._key(r.get("think_arm")) == "think-keep"),
     )),
+    ("scout_gpt", "route_arm", (
+        ("gptmain-scout-haiku", lambda r: jr._key(r.get("route_arm")) == "gptmain-scout-haiku"),
+        ("gptmain-scout-sonnet", lambda r: jr._key(r.get("route_arm")) == "gptmain-scout-sonnet"),
+        ("gptmain-scout-inherit", lambda r: jr._key(r.get("route_arm")) == "gptmain-scout-inherit"),
+    )),
+    ("worker_test_gpt", "route_arm", (
+        ("gptmain-worker-sonnet-test", lambda r: jr._key(r.get("route_arm")) == "gptmain-worker-sonnet-test"),
+        ("gptmain-worker-eligible-rest", _is_gpt_worker_rest),
+    )),
+    ("heavy_gpt", "route_arm", (
+        ("gptmain-heavy-opus", lambda r: jr._key(r.get("route_arm")) in ("gptmain-worker-opus", "gptmain-reviewer-opus")),
+        ("gptmain-heavy-inherit", lambda r: jr._key(r.get("route_arm")) in ("gptmain-worker-inherit", "gptmain-reviewer-inherit")),
+    )),
 )
+# The table key of each point that is not "scout". A point that shares a table key with a Claude point (scout_gpt,
+# worker_test_gpt) gives no proposal: one value cannot follow two populations.
+_FIELDS = {"worker_test": "worker_sonnet_test", "heavy": "heavy_opus", "think": "worker_think_medium",
+           "heavy_gpt": "gpt_heavy_opus"}
+SHARED_KEY = ("scout_gpt", "worker_test_gpt")
 
 
 def _reward(r: dict):
@@ -142,12 +167,13 @@ def propose(rows, table, since_days: float | None = None, min_n: int = MIN_N, ma
             state = "same_judge"
         else:
             state = "ok"
-        if name == "scout":
+        if name in SHARED_KEY:
+            fields = {}
+        elif name == "scout":
             rest = 1 - share[0]
             fields = {"scout_haiku": share[0], "scout_sonnet": share[1] / rest if rest > 1e-12 else None}
         else:
-            fields = {{"worker_test": "worker_sonnet_test", "heavy": "heavy_opus",
-                       "think": "worker_think_medium"}[name]: share[0]}
+            fields = {_FIELDS[name]: share[0]}
         values = []
         for f, v in fields.items():
             cur = _current(table, f)
@@ -171,6 +197,8 @@ def format_proposal(rep: dict) -> str:
         for a in p["arms"]:
             lines.append(f"  {a['arm']:<22}{a['n']:>6}{a['labelled']:>6}{a['success']:>6}{f(a['post_mean']):>7}"
                          f"{f(a['raw'], '%.4f'):>8}{f(a['share'], '%.4f'):>8}")
+        if not p["values"]:
+            lines.append("  no proposal: the table key is shared with a Claude point")
         for v in p["values"]:
             lines.append(f"  {v['field']:<22} current {f(v['current'])}  sampled {f(v['sampled'])}  proposed {f(v['proposed'])}")
     lines.append("report only: no file written, no route changed. proposed = current when state is thin or same_judge.")

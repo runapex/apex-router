@@ -44,7 +44,8 @@ def _lever(rep, name):
 
 def test_registry(rc):
     names = [lv["name"] for lv in rc.LEVERS]
-    assert names == ["scout", "worker_test", "heavy", "think", "turn", "tool", "notes", "brief_xclass"]
+    assert names == ["scout", "worker_test", "heavy", "think", "scout_gpt", "worker_test_gpt", "heavy_gpt",
+                     "turn", "tool", "notes", "brief_xclass"]
     notes = next(lv for lv in rc.LEVERS if lv["name"] == "notes")
     assert (notes["kind"], notes["field"], notes["arms"], notes["scope"]) == ("arm", "notes_arm", ("notes-on", "notes-off"), ("worker",))
     assert [t({"notes_arm": "notes-on"}) for t in notes["_tests"]] == [True, False]
@@ -616,3 +617,22 @@ def test_reward_check_ctx_block(rc):
     out = "\n".join(rc.format_reward_check(rc.reward_check(rows)))
     assert "xval by ctx_arm" in out and "ctx-lean  jobs 4  reviews 5" in out and "SECRET" not in out
     assert rc.reward_check([])["ctx"] == [] and "    none" in rc.format_reward_check(rc.reward_check([]))
+
+
+def test_gpt_levers_scope_arms_and_old_rows(rc):
+    """Rule d2 levers: scope, arm values; a Claude row is never counted in a *_gpt lever."""
+    lv = {x["name"]: x for x in rc.LEVERS}
+    assert lv["scout_gpt"]["scope"] == ("scout",) and lv["worker_test_gpt"]["scope"] == ("worker",)
+    assert lv["heavy_gpt"]["scope"] == ("worker", "reviewer")
+    assert lv["heavy_gpt"]["arms"] == ("gptmain-heavy-opus", "gptmain-heavy-inherit") and lv["heavy_gpt"]["point"] == "heavy_gpt"
+    old = (_rows(12, route_arm="worker-opus") + _rows(12, route_arm="worker-inherit") + _rows(12, route_arm="scout-haiku", agent="scout")
+           + _rows(12, route_arm="inherit", route_eligible=True) + _rows(12, route_arm="worker-sonnet-test", route_eligible=True))
+    rep = rc.status(old, now=2e9)
+    for name in ("scout_gpt", "worker_test_gpt", "heavy_gpt"):
+        e = _lever(rep, name)
+        assert all(a["n"] == 0 for a in e["arms"]), name
+        assert e["level"] == "L1"
+    rows = _rows(12, route_arm="gptmain-worker-opus") + _rows(12, outcome="fail", route_arm="gptmain-reviewer-inherit")
+    e = _lever(rc.status(old + rows, now=2e9), "heavy_gpt")
+    assert [a["n"] for a in e["arms"]] == [12, 12] and e["bandit_state"] == "ok"
+    assert _lever(rc.status(old + rows, now=2e9), "heavy") == _lever(rep, "heavy")
