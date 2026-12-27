@@ -970,7 +970,20 @@ Each late notice started one more turn that read the full context (estimated USD
 | `agent_wait` or `agent_result` gave the final result to the model | No notice for that job. |
 | The user stopped the run | The held notices show, and start no turn. |
 
-Code: `integrations/pi/lib/notice.ts` (`NoticeGate`). Run `/reload` in an open session to get the change.
+Message size: measured in 14 days, 435 notice messages. The median is 2,429 characters.
+One message held 116 jobs and 245,366 characters (18 % of all notice characters).
+The result text of all jobs in one message has a budget of 12,000 characters.
+
+| Jobs in the message | Text of each job |
+|---|---|
+| 1 to 3 | The status line, the first 4,000 characters of the result, and `Full result: agent_result <id>` (as before). |
+| 4 to 30 | The status line, the first floor(12,000 / count) characters of the result, and `Full result: agent_result <id>`. |
+| 31 or more (share below 400) | The status line and the last line of the result that is not empty, cut to 200 characters. For a review job, this line is the verdict. |
+
+With 4 or more jobs, a cut or a left-out text adds one line at the end: `Results are cut. Use agent_result <id> for the full text.`
+Use `agent_result <id>` to get the full result of a job.
+
+Code: `integrations/pi/lib/notice.ts` (`NoticeGate`, `noticeText`). Run `/reload` in an open session to get the change.
 
 ### Job record: replay jobs
 
