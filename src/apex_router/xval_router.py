@@ -24,6 +24,9 @@ RATIO between arms matters, not the dollar rate). `apex-router xval feedback <ru
 State: ~/.apex-router/xval_bandit.json (flock'd), run log ~/.apex-router/xval_runs.jsonl.
 Fail-open: any bandit/IO error runs the BASELINE arm; the wrapped codex exit code is returned as-is.
 
+Backend: a `-m` model id that contains "claude" goes to xval_pi (pi in a macOS read-only sandbox, fail closed). Such a
+run uses no bandit arm and no context arm; its row has backend "pi-claude". A Codex row has backend "codex".
+
 Context arm (``ctx_arm``): a random draw for each review, independent of the bandit arm. It is not a bandit
 dimension: the bandit state and its reward do not see it. ``ctx-lean`` (share APEX_XVAL_LEAN, 0 to 1, default
 0.9, decision D8 of 2026-12-27; the other 0.1 stays ``ctx-full`` as a control) adds LEAN_OPTS to the codex command: no skill instructions, no plugins, no multi agent, no web search.
@@ -45,6 +48,8 @@ import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
+
+from . import xval_pi
 
 CATEGORIES = ("diff", "report", "files", "investigate")
 LIMITS = (2000, 4000, 6000, 10000)
@@ -388,6 +393,8 @@ def run(argv: list[str], *, dry_run: bool = False, rng: random.Random | None = N
             stdin_text = ""
     category = classify(argv, stdin_text)
     run_id = uuid.uuid4().hex[:12]
+    if xval_pi.is_claude(xval_pi.model_of(argv)):  # a Claude reviewer: pi in a sandbox; no bandit, no context arm
+        return xval_pi.run(argv, stdin_text, run_id, category, log_row=_append_row, dry_run=dry_run)
     state_path = home() / "xval_bandit.json"
     try:
         with _locked_state(state_path) as st:
@@ -442,7 +449,7 @@ def run(argv: list[str], *, dry_run: bool = False, rng: random.Random | None = N
             metrics = {}
     ok = bool(metrics.get("ok")) and rc == 0
     row = {"ts": t0, "run_id": run_id, "session_id": sid, "category": category, "arm": arm, "ctx_arm": ctx_arm,
-           "rc": rc, "seconds": round(time.time() - t0, 1), **metrics,
+           "backend": "codex", "model": xval_pi.model_of(argv), "rc": rc, "seconds": round(time.time() - t0, 1), **metrics,
            "rollout_ok": metrics.get("ok"), "ok": ok}  # `ok` = exactly what the bandit learned
     try:
         if metrics:  # never learn from a run we could not measure
@@ -458,6 +465,21 @@ def run(argv: list[str], *, dry_run: bool = False, rng: random.Random | None = N
     return rc
 
 
+def _append_row(row: dict) -> None:
+    """Append one row to xval_runs.jsonl. A failure never changes the exit code of the review."""
+    try:
+        home().mkdir(parents=True, exist_ok=True)
+        with open(home() / "xval_runs.jsonl", "a") as f:
+            f.write(json.dumps(row) + "\n")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _is_codex(row: dict) -> bool:
+    """A Codex run row: no backend field (a row of before the field) or backend "codex"."""
+    return row.get("backend", "codex") == "codex"
+
+
 def feedback(run_id: str, verdict: str) -> int:
     """Override a logged run's `ok` (the caller judged the review useless/useful)."""
     log = home() / "xval_runs.jsonl"
@@ -467,6 +489,11 @@ def feedback(run_id: str, verdict: str) -> int:
     with _locked_state(home() / "xval_bandit.json") as st:
         rows = [json.loads(x) for x in log.read_text().splitlines() if x.strip()] if log.exists() else []
         row = next((r for r in rows if r.get("run_id") == run_id and "arm" in r), None)  # the run
+        if row is None and any(r.get("run_id") == run_id and not _is_codex(r) for r in rows):
+            # a pi-claude run: no bandit state to correct; the verdict is only recorded
+            with open(log, "a") as f:
+                f.write(json.dumps({"ts": time.time(), "run_id": run_id, "feedback": verdict}) + "\n")
+            return 0
         if row is None:
             print(f"xval: unknown run_id {run_id}", file=sys.stderr)
             return 2
@@ -510,7 +537,7 @@ def ctx_table(rows: list[dict], days: float = 14.0, now: float | None = None) ->
             fb[str(r.get("run_id"))] = r.get("feedback") == "ok"
     groups: dict[str, list[dict]] = {}
     for r in rows:
-        if not isinstance(r, dict) or "arm" not in r:
+        if not isinstance(r, dict) or "arm" not in r or not _is_codex(r):  # Claude rows: no context arm
             continue
         ts = r.get("ts")
         if not isinstance(ts, (int, float)) or ts < now - days * 86400:
@@ -577,8 +604,20 @@ def stats(days: float = 14.0) -> int:
                 p_ok = x["alpha"] / (x["alpha"] + x["beta"])
                 cost = f"{x['cost'] / 1e3:7.0f}k" if x["cost"] else "      ?"
                 print(f"   {a:14} pi={pi[a]:.3f}  p_ok={p_ok:.2f}  cost={cost}  rel={_rel_cost(cat, a):.2f}  n={x['n']}")
-    print("\n".join(format_ctx_table(ctx_table(_read_runs(), days), days)))
+    rows = _read_runs()
+    print("\n".join(format_ctx_table(ctx_table(rows, days), days)))
+    print(backend_line(rows, days))
     return 0
+
+
+def backend_line(rows: list[dict], days: float = 14.0, now: float | None = None) -> str:
+    """Pure: count of pi-claude review rows of the last ``days`` days (not in the bandit or context-arm tables)."""
+    now = time.time() if now is None else now
+    rs = [r for r in rows if isinstance(r, dict) and r.get("backend") == xval_pi.BACKEND and "feedback" not in r
+          and isinstance(r.get("ts"), (int, float)) and r["ts"] >= now - days * 86400]
+    ok = sum(1 for r in rs if r.get("ok") is True)
+    refused = sum(1 for r in rs if r.get("refused") is True)
+    return f"pi-claude reviews (last {days:g} days; not in the tables above): runs {len(rs)}, ok {ok}, refused {refused}"
 
 
 def main(argv: list[str] | None = None) -> int:

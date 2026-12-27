@@ -65,7 +65,7 @@ export const BUILTIN: AgentDef[] = [
 	},
 	{
 		name: "xval", source: "builtin", kind: "xval",
-		description: "Independent Codex review (apex-router xval, read-only, it-entra-gpt-6-astra). Returns the review text.",
+		description: "Independent review (apex-router xval, read-only). GPT author: Claude (pi in an OS sandbox). Other author: Codex it-entra-gpt-6-astra. Returns the review text.",
 		prompt: "",
 	},
 ];
