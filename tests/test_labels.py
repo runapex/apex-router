@@ -544,3 +544,46 @@ def test_import_gold_tag_and_report_split(tmp_path, capsys):
     assert "tag" not in gold[0] and {g["tag"] for g in gold[1:]} == {"holdout-1"}
     assert L.gold_by_tag() == {"untagged": 1, "holdout-1": 2}
     assert "gold by tag: holdout-1 2, untagged 1" in L.report()
+
+
+# ---- judge model default = the active local tier (decision D10, 2026-12-24) ----------------------
+
+def _tier_env(monkeypatch, tmp_path, state: str | None):
+    """No ORNITH_* env, no model overlay; the tier state file holds ``state`` (None: no file)."""
+    from apex_router.ornith import local_tier
+    for k in ("ORNITH_API_MODEL", "LOCAL_FAMILY", "ORNITH_TIER", "APEX_LABEL_JUDGE"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("APEX_MODEL_REGISTRY", str(tmp_path / "no-models.json"))
+    f = tmp_path / "ornith.env"
+    if state is not None:
+        f.write_text(state)
+    monkeypatch.setattr(local_tier, "STATE_FILE", f)
+    return local_tier
+
+
+def test_judge_model_follows_ornith_api_model_at_call_time(monkeypatch, tmp_path):
+    _tier_env(monkeypatch, tmp_path, None)
+    monkeypatch.setenv("ORNITH_API_MODEL", "pinned-test-model:1b")
+    assert L.judge_model() == "pinned-test-model:1b"
+    assert L.judge_config() == ("pinned-test-model:1b", L.JUDGE_CONTEXT, L.JUDGE_PROMPT_VERSION)
+    monkeypatch.setenv("ORNITH_API_MODEL", "other-test-model:2b")      # resolved at call time
+    seen = []
+    monkeypatch.setattr(L, "judge_call", lambda p, model, url, timeout: seen.append(model) or (None, {}))
+    monkeypatch.setattr(L, "judge_prompt", lambda t, c, p: "prompt")
+    L.judge({})
+    assert seen == ["other-test-model:2b"] and not hasattr(L, "JUDGE_MODEL")
+
+
+def test_judge_model_follows_the_tier_state_file(monkeypatch, tmp_path):
+    lt = _tier_env(monkeypatch, tmp_path, "LOCAL_FAMILY=ornith\nORNITH_TIER=large\n")
+    assert L.judge_model() == lt.FAMILIES["ornith"]["large"].api_model
+    (tmp_path / "ornith.env").write_text("ORNITH_TIER=small\n")
+    assert L.judge_model() == lt.FAMILIES["ornith"]["small"].api_model
+
+
+def test_judge_model_env_override_wins(monkeypatch, tmp_path):
+    _tier_env(monkeypatch, tmp_path, "ORNITH_TIER=large\n")
+    monkeypatch.setenv("ORNITH_API_MODEL", "pinned-test-model:1b")
+    monkeypatch.setenv("APEX_LABEL_JUDGE", "judge-override:7b")
+    assert L.judge_model() == "judge-override:7b"
+    assert L.judge_config()[0] == "judge-override:7b"

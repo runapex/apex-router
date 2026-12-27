@@ -378,7 +378,7 @@ def bench(models: list, contexts: list, prompts: list, out: Path | None = None, 
 
 
 def main(a) -> int:
-    models = [x.strip() for x in (a.models or L.JUDGE_MODEL).split(",") if x.strip()]
+    models = [x.strip() for x in (a.models or L.judge_model()).split(",") if x.strip()]
     contexts = [x.strip() for x in a.contexts.split(",") if x.strip()]
     prompts = [x.strip() for x in a.prompts.split(",") if x.strip()]
     bad = [c for c in contexts if c not in L.JUDGE_CONTEXTS] + \

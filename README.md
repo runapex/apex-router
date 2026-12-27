@@ -641,7 +641,8 @@ finishes since the last digest, never start lines or routine chatter) through Ma
 falling back to `/usr/sbin/sendmail`; it sends nothing when there is nothing new, so it is safe
 to put on a timer. Agents get friendly names (`w-dist/dist-mean` → "infra researcher (quick)"),
 and each line is condensed into one plain sentence by a local ollama model
-(`APEX_MAIL_PLAIN_MODEL`, default `ornith:35b`; `APEX_MAIL_PLAIN_URL`) under a faithfulness guard:
+(`APEX_MAIL_PLAIN_MODEL`; when it is not set, the active local tier
+`ornith.local_tier.resolve().api_model` at each call; `APEX_MAIL_PLAIN_URL`) under a faithfulness guard:
 a rewrite that adds a number or a question the line did not have is dropped for the original,
 and so is any model failure; `--raw` skips the model.
 

@@ -347,7 +347,19 @@ def write_widget(run: str | None = None) -> bool:
 DIGEST_MAX = 60
 LINE_MAX = 200
 PLAIN_URL = os.environ.get("APEX_MAIL_PLAIN_URL", "http://127.0.0.1:11434/api/generate")
-PLAIN_MODEL = os.environ.get("APEX_MAIL_PLAIN_MODEL", "ornith:35b")
+PLAIN_MODEL_ENV = "APEX_MAIL_PLAIN_MODEL"
+
+
+def plain_model() -> str:
+    """APEX_MAIL_PLAIN_MODEL when set, else the active local tier (``local_tier.resolve().api_model``,
+    decision D10, 2026-12-24). Resolved at each call, not at import."""
+    m = (os.environ.get(PLAIN_MODEL_ENV) or "").strip()
+    if m:
+        return m
+    from .ornith import local_tier
+    return local_tier.resolve().api_model
+
+
 _NUM = re.compile(r"\d[\d,.]*")
 NAMES = {
     "dist-significant": "infra researcher (deep)", "dist-mean": "infra researcher (quick)",
@@ -385,7 +397,8 @@ def _squeeze(text: str) -> str:
     return t
 
 
-def _ollama(prompt: str, *, url: str = PLAIN_URL, model: str = PLAIN_MODEL, timeout: float = 25.0):
+def _ollama(prompt: str, *, url: str = PLAIN_URL, model: str | None = None, timeout: float = 25.0):
+    model = model or plain_model()
     body = json.dumps({"model": model, "prompt": prompt, "stream": False, "think": False,
                        "options": {"temperature": 0.1, "num_predict": 120}}).encode("utf-8")
     req = urllib.request.Request(url, data=body, method="POST", headers={"Content-Type": "application/json"})

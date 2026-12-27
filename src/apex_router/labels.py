@@ -48,11 +48,22 @@ OUTCOMES = ("success", "partial", "fail")
 EMIT_MIN = 0.80                 # posterior needed to emit a label (else "unknown")
 GOLD_FRACTION = 0.10            # gold grows with the data: 10% of tasks, at least GOLD_MIN
 GOLD_MIN = 100
-# Judge defaults = the judge-bench winner on gold (docs/research/2026-10-08-label-judge-bench.md):
-# ornith:35b on the export-review context with the v2 decision-rule prompt, voting at >= 0.9.
-JUDGE_MODEL = os.environ.get("APEX_LABEL_JUDGE", "ornith:35b")
+# Judge defaults: the export-review context with the v2 decision-rule prompt, voting at >= 0.9
+# (judge bench on gold, docs/research/2026-10-08-label-judge-bench.md). The judge model is the
+# active local tier (decision D10, 2026-12-24); judge_model() resolves it at each call.
+JUDGE_ENV = "APEX_LABEL_JUDGE"
 JUDGE_URL = os.environ.get("APEX_LABEL_JUDGE_URL", "http://127.0.0.1:11434/api/chat")
 CLIP = {"request": 700, "last": 900, "next": 400}
+
+
+def judge_model() -> str:
+    """APEX_LABEL_JUDGE when set, else the active local tier (``local_tier.resolve().api_model``).
+    Resolved at each call, so an env or tier change takes effect without a restart."""
+    m = (os.environ.get(JUDGE_ENV) or "").strip()
+    if m:
+        return m
+    from .ornith import local_tier
+    return local_tier.resolve().api_model
 
 
 def home() -> Path:
@@ -440,7 +451,7 @@ def judge(t, url: str | None = None, model: str | None = None, timeout: float = 
           context: str | None = None, prompt: str | None = None) -> dict | None:
     """The configured judge on one task -> {outcome, confidence, evidence, model, context,
     prompt} or None (abstain)."""
-    model, context = model or JUDGE_MODEL, context or JUDGE_CONTEXT
+    model, context = model or judge_model(), context or JUDGE_CONTEXT
     prompt = prompt or JUDGE_PROMPT_VERSION
     v, _ = judge_call(judge_prompt(t, context, prompt), model, url, timeout)
     return None if v is None else {**v, "model": model, "context": context, "prompt": prompt}
@@ -666,7 +677,7 @@ def judge_config(vote: dict | None = None) -> tuple:
     """(model, context, prompt) of a stored judge vote, or of the current judge when ``vote`` is
     None. Votes from before the context/prompt fields existed were clip / v1."""
     if vote is None:
-        return (JUDGE_MODEL, JUDGE_CONTEXT, JUDGE_PROMPT_VERSION)
+        return (judge_model(), JUDGE_CONTEXT, JUDGE_PROMPT_VERSION)
     return (vote.get("model"), vote.get("context") or "clip", vote.get("prompt") or "v1")
 
 
@@ -1704,7 +1715,7 @@ def main(argv=None) -> int:
                         "(the row records the replaced outcome)")
     jb = sub.add_parser("judge-bench", help="score judge variants (model x context x prompt) "
                                             "against gold; cached, no text stored")
-    jb.add_argument("--models", default=None, help=f"comma-separated (default {JUDGE_MODEL})")
+    jb.add_argument("--models", default=None, help="comma-separated (default: APEX_LABEL_JUDGE, else the active local tier)")
     jb.add_argument("--contexts", default="clip,export")
     jb.add_argument("--prompts", default="v1,v2")
     jb.add_argument("--out", default=None, help="default ~/.apex-router/labels/judge_bench")

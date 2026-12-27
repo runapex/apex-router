@@ -183,10 +183,10 @@ def test_build_rejudge_replaces_other_configs_votes_and_resumes(monkeypatch):
             return {"outcome": "success", "confidence": 0.9, "evidence": "none", "model": model,
                     "context": L.JUDGE_CONTEXT, "prompt": L.JUDGE_PROMPT_VERSION}
         return f
-    monkeypatch.setattr(L, "JUDGE_MODEL", "old")
+    monkeypatch.setenv(L.JUDGE_ENV, "old")
     L.build(judge_limit=10, judge_fn=j("old"), log=None)
     assert n == ["old", "old"]
-    monkeypatch.setattr(L, "JUDGE_MODEL", "new")
+    monkeypatch.setenv(L.JUDGE_ENV, "new")
     L.build(judge_limit=10, judge_fn=j("new"), log=None)          # without --rejudge: kept
     assert n == ["old", "old"]
     L.build(judge_limit=1, judge_fn=j("new"), log=None, rejudge=True)
