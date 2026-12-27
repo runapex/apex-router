@@ -193,9 +193,9 @@ class TestModelRegistry(unittest.TestCase):
     def test_route_arms_defaults_are_valid(self):
         ra = model_registry.DEFAULTS["route_arms"]
         self.assertEqual(set(ra), {"model_sonnet", "model_opus", "model_fable", "model_haiku", "scout_haiku",
-                                   "scout_sonnet", "worker_sonnet_test", "heavy_opus", "worker_think_medium",
-                                   "worker_turn_steer", "worker_tool_limit", "worker_notes"})
-        for k in ("scout_haiku", "scout_sonnet", "worker_sonnet_test", "heavy_opus", "worker_think_medium",
+                                   "scout_sonnet", "worker_sonnet_test", "heavy_opus", "gpt_heavy_opus",
+                                   "worker_think_medium", "worker_turn_steer", "worker_tool_limit", "worker_notes"})
+        for k in ("scout_haiku", "scout_sonnet", "worker_sonnet_test", "heavy_opus", "gpt_heavy_opus", "worker_think_medium",
                   "worker_turn_steer", "worker_tool_limit", "worker_notes"):
             self.assertIsInstance(ra[k], float, k)
             self.assertTrue(0.0 <= ra[k] <= 1.0, k)
@@ -206,6 +206,8 @@ class TestModelRegistry(unittest.TestCase):
         # haiku-5-5 is the scout-haiku arm model (the haiku tier is still haiku-4-5)
         self.assertEqual(ra["model_haiku"], prefix + "claude-haiku-5-5")
         self.assertEqual(ra["scout_haiku"], 0.34)
+        # rule d2 (GPT main session): its own opus share, not heavy_opus
+        self.assertEqual(ra["gpt_heavy_opus"], 0.5)
         # shares of rule e: haiku 0.34, sonnet 0.33, inherit 0.33
         self.assertAlmostEqual((1 - ra["scout_haiku"]) * ra["scout_sonnet"], 0.33)
 

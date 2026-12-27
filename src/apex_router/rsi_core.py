@@ -53,7 +53,8 @@ OUTSIDE_SOURCES = ("outcome:git", "outcome:xval", "judge:gpt")
 OUTSIDE_SOURCE = ",".join(OUTSIDE_SOURCES)
 LEDGER_NAME = "rsi_ledger.jsonl"
 
-_POINT_SCOPE = {"scout": ("scout",), "worker_test": ("worker",), "heavy": ("worker", "reviewer"), "think": ("worker",)}
+_POINT_SCOPE = {"scout": ("scout",), "worker_test": ("worker",), "heavy": ("worker", "reviewer"), "think": ("worker",),
+                "scout_gpt": ("scout",), "worker_test_gpt": ("worker",), "heavy_gpt": ("worker", "reviewer")}
 
 
 def _arm_test(field: str, value: str):

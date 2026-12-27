@@ -139,6 +139,7 @@ DEFAULTS: dict = {
         "scout_sonnet": 0.5,
         "worker_sonnet_test": 0.5,
         "heavy_opus": 0.5,
+        "gpt_heavy_opus": 0.5,
         "worker_think_medium": 0.5,
         "worker_turn_steer": 0.5,
         "worker_tool_limit": 0.5,

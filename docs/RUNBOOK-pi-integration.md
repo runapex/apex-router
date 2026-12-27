@@ -531,6 +531,7 @@ Rules (the first rule that matches applies):
 | a | agent kind is `xval` | `none` | no change |
 | b | `APEX_ROUTE_AB=0` | `off` | no change |
 | c | the caller or the agent definition sets `model` or `provider` | `explicit` | no change |
+| d2 | the parent provider is `foundry-gpt` (GPT main session) | the `gptmain-*` arms (see "Rule d2") | Claude models of the table, provider `foundry`; an inherit arm: no change |
 | d | the parent provider is not `foundry` | `inherit-other` | no change |
 | e | agent `scout` | `scout-haiku` (34 %), `scout-sonnet` (33 %) or `scout-inherit` (33 %) | `scout-haiku`: `it-entra-claude-haiku-5-5`. `scout-sonnet`: `it-entra-claude-sonnet-5-5`. Both: thinking `medium` unless the caller sets it |
 | f | agent `worker` and the task names a test command | `worker-sonnet-test` (50 %) | `it-entra-claude-sonnet-5-5`, thinking unchanged |
@@ -545,6 +546,31 @@ A scout with `r' < scout_sonnet` gets `scout-sonnet`. The other scouts get `scou
 The split is random only. The brief classifier (`pred_*` fields) does not select the arm.
 Measured: pi accepts each thinking level for haiku-5-5, also `off`.
 An error in the arm choice never stops a spawn. The job then gets the old model and the arm `error`.
+
+Rule d2: GPT main session with Claude sub-agents (owner order: GPT as the main model, Claude sub-agents for diversity).
+Rule d2 uses the same random split as rules e, f and g. It uses the model ids of the table with provider `foundry`.
+Rule g applies only to a fable parent. Rule d2 splits each worker and each reviewer under a GPT parent.
+An inherit arm keeps the GPT model, the provider `foundry-gpt` and the thinking of the parent.
+The `gptmain-` prefix keeps the data apart: under a Claude parent `inherit` is a Claude model, under a GPT parent it is a GPT model.
+
+| Agent | Random range (default table) | Arm | Model | Provider |
+|---|---|---|---|---|
+| `scout` | r < 0.34 | `gptmain-scout-haiku` | `model_haiku`, thinking `medium` unless the caller sets it | `foundry` |
+| `scout` | 0.34 ≤ r < 0.67 | `gptmain-scout-sonnet` | `model_sonnet`, thinking `medium` unless the caller sets it | `foundry` |
+| `scout` | 0.67 ≤ r < 1 | `gptmain-scout-inherit` | parent GPT model | `foundry-gpt` |
+| `worker`, task names a test command | r < 0.5 | `gptmain-worker-sonnet-test` | `model_sonnet` | `foundry` |
+| `worker`, task names a test command | 0.5 ≤ r < 0.75 | `gptmain-worker-opus` | `model_opus` | `foundry` |
+| `worker`, task names a test command | 0.75 ≤ r < 1 | `gptmain-worker-inherit` | parent GPT model | `foundry-gpt` |
+| `worker`, other task | r < 0.5 | `gptmain-worker-opus` | `model_opus` | `foundry` |
+| `worker`, other task | 0.5 ≤ r < 1 | `gptmain-worker-inherit` | parent GPT model | `foundry-gpt` |
+| `reviewer` | r < 0.5 | `gptmain-reviewer-opus` | `model_opus` | `foundry` |
+| `reviewer` | 0.5 ≤ r < 1 | `gptmain-reviewer-inherit` | parent GPT model | `foundry-gpt` |
+| all other agents | each r | `gptmain-inherit` | parent GPT model | `foundry-gpt` |
+
+The scout shares and the test share are the keys `scout_haiku`, `scout_sonnet` and `worker_sonnet_test` (shared with rules e and f).
+The opus share is the key `gpt_heavy_opus`. Rule d2 does not use `heavy_opus`.
+A Claude model gets only a thinking level that it accepts: a parent thinking `max` becomes `high`. An inherit arm keeps `max`.
+Rules a, b and c apply before rule d2. A provider that is not `foundry` and not `foundry-gpt` still gives `inherit-other`.
 
 Thinking arm (after the model arm, with a second, independent random number):
 
@@ -605,6 +631,7 @@ Route table: the model ids and the probabilities are data. The built-in table is
 | `scout_sonnet` | 0.5 | probability of `scout-sonnet` for a scout that is not in `scout-haiku` (share 0.66 × 0.5 = 0.33) |
 | `worker_sonnet_test` | 0.5 | probability of rule f |
 | `heavy_opus` | 0.5 | probability of rule g |
+| `gpt_heavy_opus` | 0.5 | probability of `gptmain-<agent>-opus` in rule d2 (GPT parent) |
 | `worker_think_medium` | 0.5 | probability of `think-medium` |
 | `worker_turn_steer` | 0.5 | probability of `turn-steer` |
 | `worker_tool_limit` | 0.5 | probability of `tool-limit` |
@@ -872,6 +899,13 @@ The output holds tokens and numbers only.
 | `worker_test` | `worker-sonnet-test`; eligible worker rows with `worker-opus`, `worker-inherit` or `inherit` | `worker_sonnet_test` |
 | `heavy` | `worker-opus` or `reviewer-opus`; `worker-inherit` or `reviewer-inherit` | `heavy_opus` |
 | `think` | `think-medium`; `think-keep` | `worker_think_medium` |
+| `scout_gpt` | `gptmain-scout-haiku`, `gptmain-scout-sonnet`, `gptmain-scout-inherit` | none (shared key) |
+| `worker_test_gpt` | `gptmain-worker-sonnet-test`; eligible worker rows with `gptmain-worker-opus` or `gptmain-worker-inherit` (arm `gptmain-worker-eligible-rest`) | none (shared key) |
+| `heavy_gpt` | `gptmain-worker-opus` or `gptmain-reviewer-opus` (arm `gptmain-heavy-opus`); `gptmain-worker-inherit` or `gptmain-reviewer-inherit` (arm `gptmain-heavy-inherit`) | `gpt_heavy_opus` |
+
+The points `scout_gpt`, `worker_test_gpt` and `heavy_gpt` count only `gptmain-*` rows. A Claude row never counts in them.
+A point that shares a table key with a Claude point gives no proposal. The output then shows `no proposal: the table key is shared with a Claude point`.
+The GPT points come after `think`. Thus the draws and the values of the older points do not change.
 
 | Value | Default | Meaning |
 |---|---|---|
@@ -915,6 +949,7 @@ Design: `docs/research/2026-12-21-rsi-core.md`. The output holds codes and numbe
 | Lever | Kind | Field | Arms |
 |---|---|---|---|
 | `scout`, `worker_test`, `heavy`, `think` | `arm` | `route_arm`, `think_arm` | the arms of the route bandit points |
+| `scout_gpt`, `worker_test_gpt`, `heavy_gpt` | `arm` | `route_arm` | the arms of the route bandit points (rule d2, GPT parent) |
 | `turn` | `arm` | `turn_arm` | `turn-steer`, `turn-keep` |
 | `tool` | `arm` | `tool_arm` | `tool-limit`, `tool-keep` |
 | `notes` | `arm` | `notes_arm` | `notes-on`, `notes-off` |

@@ -9,6 +9,16 @@
  *   b. env APEX_ROUTE_AB === "0"                    -> arm "off" (change nothing)
  *   c. caller or agent definition names a model     -> arm "explicit" (change nothing)
  *      (a named provider also counts: a new model id under a caller's provider can be a wrong pair)
+ *   d2. parent provider is "foundry-gpt" (GPT main session): the same random split as e, f and g, with the Claude
+ *      models of the table (model_haiku, model_sonnet, model_opus) and provider "foundry". Arms:
+ *      scout: "gptmain-scout-haiku" (r < scout_haiku), "gptmain-scout-sonnet" (r' < scout_sonnet), else
+ *      "gptmain-scout-inherit". Thinking of a scout arm: "medium" unless the caller set it.
+ *      worker, task names a test command: r < worker_sonnet_test -> "gptmain-worker-sonnet-test" (thinking unchanged).
+ *      worker or reviewer (each parent model, not only fable): r' < gpt_heavy_opus (0.5) -> "gptmain-<agent>-opus",
+ *      else "gptmain-<agent>-inherit". All other agents: "gptmain-inherit".
+ *      An inherit arm keeps the GPT model, provider and thinking of the parent. gpt_heavy_opus is its own key: rule g
+ *      uses heavy_opus. The scout and test shares are shared with e and f. Why new arm names: "inherit" under a GPT
+ *      parent is a GPT model, so the data of the two parents stays apart.
  *   d. parent provider is not "foundry"             -> arm "inherit-other" (change nothing)
  *   e. agent "scout": r < scout_haiku (0.34) -> "scout-haiku" (haiku; thinking "medium" unless the caller set it).
  *      Else r' = (r - scout_haiku) / (1 - scout_haiku): r' < scout_sonnet (0.5) -> "scout-sonnet" (sonnet; thinking
@@ -55,6 +65,8 @@
  */
 
 export const ROUTE_PROVIDER = "foundry";
+/** Provider of the GPT main session (rule d2). */
+export const GPT_PROVIDER = "foundry-gpt";
 export const MODEL_SONNET = "it-entra-claude-sonnet-5-5";
 export const MODEL_OPUS = "it-entra-claude-opus-5-5";
 export const MODEL_FABLE = "it-entra-claude-fable-5-2";
@@ -64,6 +76,8 @@ export const P_SCOUT_HAIKU = 0.34;
 export const P_SCOUT_SONNET = 0.5;
 export const P_WORKER_SONNET_TEST = 0.5; // owner decision 2026-12-17: 0.2 -> 0.5 (the test-command regex matches few briefs)
 export const P_OPUS = 0.5;
+/** Opus share of a worker or reviewer under a GPT parent (rule d2). Not heavy_opus. */
+export const P_GPT_OPUS = 0.5;
 export const P_THINK_MEDIUM = 0.5;
 export const P_TURN_STEER = 0.5;
 /** Turn of the one turn-check steer in the arm "turn-steer" (env APEX_AGENT_TURN_STEER of the child). */
@@ -83,6 +97,7 @@ export type RouteTable = {
 	scout_sonnet: number;
 	worker_sonnet_test: number;
 	heavy_opus: number;
+	gpt_heavy_opus: number;
 	worker_think_medium: number;
 	worker_turn_steer: number;
 	worker_tool_limit: number;
@@ -98,6 +113,7 @@ export const DEFAULT_ROUTE_TABLE: Readonly<RouteTable> = Object.freeze({
 	scout_sonnet: P_SCOUT_SONNET,
 	worker_sonnet_test: P_WORKER_SONNET_TEST,
 	heavy_opus: P_OPUS,
+	gpt_heavy_opus: P_GPT_OPUS,
 	worker_think_medium: P_THINK_MEDIUM,
 	worker_turn_steer: P_TURN_STEER,
 	worker_tool_limit: P_TOOL_LIMIT,
@@ -105,7 +121,7 @@ export const DEFAULT_ROUTE_TABLE: Readonly<RouteTable> = Object.freeze({
 });
 
 const TABLE_MODELS = ["model_sonnet", "model_opus", "model_fable", "model_haiku"] as const;
-const TABLE_PROBS = ["scout_haiku", "scout_sonnet", "worker_sonnet_test", "heavy_opus", "worker_think_medium", "worker_turn_steer", "worker_tool_limit", "worker_notes"] as const;
+const TABLE_PROBS = ["scout_haiku", "scout_sonnet", "worker_sonnet_test", "heavy_opus", "gpt_heavy_opus", "worker_think_medium", "worker_turn_steer", "worker_tool_limit", "worker_notes"] as const;
 
 /** A complete, valid table from any value. A probability is a finite number from 0 to 1; a model id is a non-empty
  *  string. Each bad or missing field gets the built-in value. Never throws. */
@@ -182,6 +198,12 @@ export function legacyRoute(i: RouteInput): Pick<RouteResult, "model" | "provide
 	};
 }
 
+/** r' = (r - p) / (1 - p): the rest of a split, uniform on [0,1) for p <= r < 1 (so 1 - p > 0). The clamp keeps r'
+ *  below 1 at float rounding: a next share of 1 then always wins (xval jf6n P1: with no clamp, r near 1 gave r' = 1). */
+export function restOf(r: number, p: number): number {
+	return Math.min((r - p) / (1 - p), 1 - Number.EPSILON / 2);
+}
+
 function decide(i: RouteInput, t: RouteTable): RouteResult {
 	const base = legacyRoute(i);
 	if (i.kind === "xval") return { arm: "none", ...base, eligible: false };
@@ -190,25 +212,48 @@ function decide(i: RouteInput, t: RouteTable): RouteResult {
 	const eligible = i.agent === "worker" && namesTestCommand(String(i.task ?? ""));
 	if (i.env.APEX_ROUTE_AB === "0") return { arm: "off", ...base, eligible };
 	if (i.callerModel || i.defModel || i.callerProvider || i.defProvider) return { arm: "explicit", ...base, eligible };
-	if (i.parentProvider !== ROUTE_PROVIDER) return { arm: "inherit-other", ...base, eligible };
 	// A replaced model gets only a level that sonnet-5-5 and opus-5-5 accept: an inherited "max" (fable) becomes "high".
 	const to = (arm: string, model: string, thinking = base.thinking): RouteResult => ({ arm, model, provider: ROUTE_PROVIDER, thinking: safeThinking(thinking), eligible });
+	if (i.parentProvider === GPT_PROVIDER) return decideGptMain(i, t, r, eligible, base, to);
+	if (i.parentProvider !== ROUTE_PROVIDER) return { arm: "inherit-other", ...base, eligible };
 	if (i.agent === "scout") {
 		if (r < t.scout_haiku) return to("scout-haiku", t.model_haiku, i.callerThinking ?? "medium");
-		// here scout_haiku <= r < 1, so 1 - scout_haiku > 0; the clamp keeps r' below 1 at float rounding
-		const rs = Math.min((r - t.scout_haiku) / (1 - t.scout_haiku), 1 - Number.EPSILON / 2);
+		const rs = restOf(r, t.scout_haiku);
 		return rs < t.scout_sonnet ? to("scout-sonnet", t.model_sonnet, i.callerThinking ?? "medium") : { arm: "scout-inherit", ...base, eligible };
 	}
 	let rg = r;
 	if (i.agent === "worker" && eligible) {
 		if (r < t.worker_sonnet_test) return to("worker-sonnet-test", t.model_sonnet);
-		rg = (r - t.worker_sonnet_test) / (1 - t.worker_sonnet_test);
+		rg = restOf(r, t.worker_sonnet_test);
 	}
 	const pm = i.parentModel ?? "";
 	if ((i.agent === "worker" || i.agent === "reviewer") && (pm.includes("fable") || pm === t.model_fable)) {
 		return rg < t.heavy_opus ? to(`${i.agent}-opus`, t.model_opus) : { arm: `${i.agent}-inherit`, ...base, eligible };
 	}
 	return { arm: "inherit", ...base, eligible };
+}
+
+/** Rule d2 (GPT main session): the split of e, f and g with Claude sub-agent models. An inherit arm keeps the parent. */
+function decideGptMain(
+	i: RouteInput,
+	t: RouteTable,
+	r: number,
+	eligible: boolean,
+	base: Pick<RouteResult, "model" | "provider" | "thinking">,
+	to: (arm: string, model: string, thinking?: string) => RouteResult,
+): RouteResult {
+	if (i.agent === "scout") {
+		if (r < t.scout_haiku) return to("gptmain-scout-haiku", t.model_haiku, i.callerThinking ?? "medium");
+		const rs = restOf(r, t.scout_haiku);
+		return rs < t.scout_sonnet ? to("gptmain-scout-sonnet", t.model_sonnet, i.callerThinking ?? "medium") : { arm: "gptmain-scout-inherit", ...base, eligible };
+	}
+	if (i.agent !== "worker" && i.agent !== "reviewer") return { arm: "gptmain-inherit", ...base, eligible };
+	let rg = r;
+	if (i.agent === "worker" && eligible) {
+		if (r < t.worker_sonnet_test) return to("gptmain-worker-sonnet-test", t.model_sonnet);
+		rg = restOf(r, t.worker_sonnet_test);
+	}
+	return rg < t.gpt_heavy_opus ? to(`gptmain-${i.agent}-opus`, t.model_opus) : { arm: `gptmain-${i.agent}-inherit`, ...base, eligible };
 }
 
 /** Pick the route arm. Never throws (D8). `table` defaults to DEFAULT_ROUTE_TABLE; bad fields get the default. */
