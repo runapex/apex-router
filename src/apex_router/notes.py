@@ -14,7 +14,8 @@ Repo key = first 12 hex characters of the SHA-256 of the absolute path of the gi
 Store: ``<root>/<key>/notes.jsonl`` (rows: id, text, state, created, src_job) and ``<root>/<key>/active.md`` (one
 line ``- <text>`` for each active note). Root: ``~/.apex-router/notes``; ``APEX_NOTES_DIR`` replaces it.
 Folder mode 0700, file mode 0600. Each write is an atomic replace under a lock (``<key>/.lock``).
-Limits: a text has 160 characters or fewer, one line, no control character, no ``<``, ``>`` or backtick.
+Limits: a text has 160 characters or fewer, one line, no control character, no ``<`` or ``>``. A backtick is
+removed before the checks (``collect`` and ``add``). ``collect`` counts a refused line as ``too_long`` or ``bad_chars``.
 12 active notes for each repo at most.
 
 A bad ``notes.jsonl`` line is skipped and counted (a write keeps it as it is). A missing file is an empty store.
@@ -54,7 +55,7 @@ MAX_ACTIVE = 12
 NOTES_PER_JOB = 3
 RESULT_MAX_BYTES = 1024 * 1024        # a result.md above this is not read
 NOTE_PREFIX = "NOTE:"
-_BAD_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f<>`\u2028\u2029]")
+_BAD_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f<>\u2028\u2029]")   # check_text removes a backtick first
 STORE_FILE, ACTIVE_FILE, LOCK_FILE = "notes.jsonl", "active.md", ".lock"
 
 
@@ -110,14 +111,25 @@ def _symlinked(d: Path) -> bool:
 
 # ---- text ----------------------------------------------------------------------------------------------------------
 
-def clean_text(text) -> str | None:
-    """The text with spaces joined, or None when it breaks a limit (length, line, control character, < > `)."""
+def check_text(text) -> tuple[str | None, str | None]:
+    """(text, None) with backticks removed and spaces joined, or (None, reason).
+
+    A backtick is formatting, not content: it is removed before the checks. Reasons: ``bad_chars`` (not a string,
+    empty, a control character, ``<``, ``>``, U+2028, U+2029) and ``too_long`` (above TEXT_MAX after the removal).
+    """
     if not isinstance(text, str):
-        return None
-    t = re.sub(r" {2,}", " ", text.strip(" "))
-    if not t or len(t) > TEXT_MAX or _BAD_CHARS_RE.search(t):
-        return None
-    return t
+        return None, "bad_chars"
+    t = re.sub(r" {2,}", " ", text.replace("`", "").strip(" "))
+    if not t or _BAD_CHARS_RE.search(t):
+        return None, "bad_chars"
+    if len(t) > TEXT_MAX:
+        return None, "too_long"
+    return t, None
+
+
+def clean_text(text) -> str | None:
+    """The text of check_text, or None when it breaks a limit."""
+    return check_text(text)[0]
 
 
 def norm(text: str) -> str:
@@ -233,12 +245,16 @@ def _ended_ms(meta: dict):
 
 
 def note_lines(text: str) -> list[str]:
-    """The texts of the first NOTES_PER_JOB lines that start with NOTE: (raw, not checked)."""
+    """The texts of the first NOTES_PER_JOB lines that start with NOTE: (raw, not checked).
+
+    A line ends only at a line feed. str.splitlines also cuts at U+2028, U+2029, form feed and vertical tab: that
+    hid such a character from the text check and made 2 notes from 1 line (xval d0hp P1). Only space, tab and
+    carriage return are removed at the ends, so a forbidden character stays in the text and the check refuses it."""
     out = []
-    for ln in text.splitlines():
-        s = ln.strip()
+    for ln in text.split("\n"):
+        s = ln.strip(" \t\r")
         if s.startswith(NOTE_PREFIX):
-            out.append(s[len(NOTE_PREFIX):].strip())
+            out.append(s[len(NOTE_PREFIX):].strip(" \t\r"))
             if len(out) == NOTES_PER_JOB:
                 break
     return out
@@ -247,8 +263,8 @@ def note_lines(text: str) -> list[str]:
 def cmd_collect(days: float | None = None, now: float | None = None) -> dict:
     """Add the NOTE lines of the ended worker jobs as candidates. Two runs give the same store."""
     now = time.time() if now is None else now
-    stats = {"jobs": 0, "jobs_with_notes": 0, "lines": 0, "added": 0, "dup": 0, "bad_text": 0, "no_repo": 0,
-             "bad_result": 0, "skipped_repos": 0, "bad_lines": 0}
+    stats = {"jobs": 0, "jobs_with_notes": 0, "lines": 0, "added": 0, "dup": 0, "too_long": 0, "bad_chars": 0,
+             "no_repo": 0, "bad_result": 0, "skipped_repos": 0, "bad_lines": 0}
     found: dict[str, list[tuple[str, str]]] = {}          # key -> [(text, job id)]
     for jid, (meta, d) in sorted(jr._scan().items()):
         if meta.get("kind") != "pi" or meta.get("agent") != "worker" or jr.end_class(meta) == "open":
@@ -276,9 +292,9 @@ def cmd_collect(days: float | None = None, now: float | None = None) -> dict:
             continue
         src = jr._token(jid) or None
         for raw in lines:
-            t = clean_text(raw)
+            t, why = check_text(raw)
             if t is None:
-                stats["bad_text"] += 1
+                stats[why] += 1
             else:
                 found.setdefault(repo_key(repo), []).append((t, src))
     for key, items in sorted(found.items()):
@@ -356,9 +372,10 @@ def cmd_retire(key: str, ids: list[str]) -> dict:
 
 
 def cmd_add(repo: str, text: str) -> dict:
-    t = clean_text(text)
+    t, why = check_text(text)
     if t is None:
-        raise NotesError(f"bad text: one line, {TEXT_MAX} characters or fewer, no control character, no < > or backtick")
+        raise NotesError(f"bad text ({why}): one line, {TEXT_MAX} characters or fewer after backticks are removed, "
+                         "no control character, no < or >")
     key = repo_key(common_dir(repo))
     with _locked(key) as d:
         st = read_store(key)
