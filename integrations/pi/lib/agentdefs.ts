@@ -57,7 +57,7 @@ export const BUILTIN: AgentDef[] = [
 			"3. Route each part (model-routing): scout on a light or mid model for search; worker on a heavy model for code; reviewer for checks.",
 			"4. Start each part with agent_spawn. Set cwd to the folder of that part. Set thinking: low for search, high for hard code.",
 			"5. Start independent parts at the same time. Give each worker its own files or use worktree=true.",
-			"6. Before you trust code or a decision, start agent=xval (GPT, other vendor) to refute it. Triage each finding.",
+			"6. Before you trust code or a decision, start agent=xval (a model of another family than the author) to refute it. Triage each finding.",
 			"7. Never let two workers edit the same file at the same time.",
 			"8. Return: the answer, a table of parts (folder, agent, model, result), the xval verdict, and open items.",
 			"Do not push, merge or delete without an explicit instruction in the task.",

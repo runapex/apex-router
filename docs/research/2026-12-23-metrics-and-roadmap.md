@@ -306,3 +306,66 @@ The commands are cases of the store entry `session-stats`: `default`, `split`, `
 | D15 | Build a review arm that runs the tests in a copy of the tree (the real tree stays read-only)? | Yes, design first | 102 of 203 reviews could not run the tests. The review cost can go up. |
 | D16 | Compact the main session at 200,000 tokens, not at 350,000 (`compaction.reserveTokens`)? | Test for one week | Estimate from the 14-day numbers: about USD 100 in 14 days (4 %). There are about 2 times as many compactions. |
 | D17 | Check the cache write price against a bill (F2). | Owner check | The price table uses 1.25 times the input price since D4. |
+
+## 9. GPT as the main model: trial setup (2026-12-27)
+
+Owner order of 2026-12-27: try GPT as the main model in place of fable-5-2, keep the routing strategy, use Claude sub-agents to diversify. Check which GPT models are available and update the configs.
+
+### 9.1 Models (probe of 2026-12-27)
+
+The gateway has no list endpoint. The probe sent one small request for each of 100 candidate ids (store entry `gpt-probe`).
+
+| Result | Ids |
+|---|---|
+| Live (7) | `it-entra-gpt-6.1-sol`, `it-entra-gpt-6-sol`, `it-entra-gpt-6-astra`, `it-entra-gpt-6-luna`, `it-entra-gpt-5.6-sol`, `it-entra-gpt-5.6-terra`, `it-entra-gpt-5.6-luna` |
+| 404 | each other id of the versions 5.6, 6, 6.1, 6.2, 6.3, 6.4, 6.5, 6.6, 6.8, 7, 7.1, 7.5 and 8 that the probe tried |
+
+The newest live model is `it-entra-gpt-6.1-sol`. A model with a name that the probe did not try can exist.
+
+Config changes on this machine (not in the repo):
+
+| File | Change | Backup |
+|---|---|---|
+| `~/.pi/agent/models.json` | provider `foundry-gpt`: 6 models added (7 in total). Each answered a request through pi. | `/tmp/pi-models.json.before-20261227-gpt` |
+| `~/.apex-router/models.json` | `pi_families`: `gpt-luna`, `gpt-terra`, `gpt-sol` now use `foundry-gpt` (this machine has no `openai-codex` login, so the built-in entries did not resolve); new family `gpt-astra`. | `~/.apex-router/models.json.bak-20261227-gpt` |
+| `~/.codex/model_catalog.json` | no change: it has the 7 ids. | - |
+
+### 9.2 What was built
+
+| Part | Before | Now |
+|---|---|---|
+| Sub-agent routing under a GPT parent | rule d: each sub-agent got the GPT model of the parent (`inherit-other`) | rule d2: the split of rules e, f and g with Claude models. Arms `gptmain-*`. Scout: haiku 0.34, sonnet 0.33, GPT 0.33. Worker and reviewer: opus 0.5, GPT 0.5 (new key `gpt_heavy_opus`). |
+| Levers | - | `scout_gpt`, `worker_test_gpt`, `heavy_gpt` in `route-bandit` and `rsi status`. The data of a GPT parent and of a Claude parent stay apart. |
+| Review (`agent=xval`) | Codex with a GPT model for each review | The reviewer is of the other family than the author. A GPT author gets Claude opus-5-5; a Claude author gets Codex GPT as before. |
+| Claude review sandbox | - | pi in a macOS `sandbox-exec` profile: no file write but a private folder, no network but the local proxy port, an environment allowlist, fail closed. |
+
+Checks that I ran:
+
+| Check | Result |
+|---|---|
+| GPT main session (headless, `it-entra-gpt-6.1-sol`) starts 4 scouts | 4 jobs done on `it-entra-claude-haiku-5-5`, arm `gptmain-scout-haiku` |
+| 30,000 draws of rule d2 with the live table | scout 0.36 / 0.33 / 0.32; worker opus 0.50; reviewer opus 0.50 |
+| GPT main session starts `agent=xval` with no model | backend `pi-claude`, author family `gpt`, model `it-entra-claude-opus-5-5`, verdict NO-GO on a seeded fault |
+| Claude review with a `curl` to a public host | exit code 6 (no name resolution); no file left; private folder deleted |
+
+Reviews: rule d2 NO-GO then GO (1 P1: a rounding edge of the split, corrected in each rule with one helper). Claude review path NO-GO, NO-GO, GO (4 P1 corrected: raw stderr of pi in the log, a cleanup that left data, the text of an earlier message as the result, a free word in a log line).
+
+### 9.3 Limits and open items
+
+| # | Item |
+|---|---|
+| 1 | Cost is not known. Each GPT price in the tables is a placeholder (input 15, cache read 1.5, output 60 USD for each 1M tokens). With these values and the tokens of the fable-5-2 sessions, the cost is about 3.3 times (the cache read part is 7.5 times). The real price and the real token use of GPT can differ. |
+| 2 | The Claude review sandbox starts from `allow default`; Codex starts from `deny default`. Reads are not limited (the same as Codex). A request to the proxy port is possible from a command. The token command can read a cached token but cannot renew it. |
+| 3 | The outside label `judge:gpt` does not count for a GPT job. The `gptmain-*-inherit` arms get outside labels only from git and xval. A Claude judge for GPT jobs is not built. |
+| 4 | The cost of a Claude review is in `xval_runs.jsonl` (`cost_usd`), not in the job record. |
+| 5 | The thinking, turn, tool and notes arms keep their names under a GPT parent: their data mixes GPT and Claude workers. |
+| 6 | The context window of the GPT models is 272,000 tokens (fable-5-2: 400,000): a GPT main session compacts earlier. |
+| 7 | The author rule uses the newest worker job of the same cwd. A correction that the main session wrote after the worker is not counted. |
+
+### 9.4 Decisions for the owner
+
+| Id | Question | Proposal |
+|---|---|---|
+| D18 | Make `it-entra-gpt-6.1-sol` the start model of each session (`defaultProvider`, `defaultModel`), or start trial sessions with `--model`? | Trial sessions for one week, then decide with the numbers. |
+| D19 | What are the price ratios of the GPT tiers (sol, astra, terra, luna) against fable-5-2? | Owner input. Without it, each USD value of a GPT turn is a placeholder. |
+| D20 | Share of Claude opus for workers under a GPT parent (`gpt_heavy_opus`, now 0.5). | Keep 0.5 until 30 jobs for each arm have an outside label. |

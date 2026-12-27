@@ -178,6 +178,40 @@ The gateway 404s on pi's default Azure `api-version` (`v1`), so pin the one Code
 
 Check: `pi -p --model foundry-gpt/it-entra-gpt-6.1-sol --thinking low "say pong"`.
 
+**GPT deployments of the gateway (probe of 2026-12-27).** The gateway has no list endpoint. The store entry
+`gpt-probe` (`apex-router playbook run gpt-probe`) sends one small request for each candidate id.
+
+| Id | State |
+|---|---|
+| `it-entra-gpt-6.1-sol` | live (the newest; the GPT main model) |
+| `it-entra-gpt-6-sol`, `it-entra-gpt-6-astra`, `it-entra-gpt-6-luna` | live |
+| `it-entra-gpt-5.6-sol`, `it-entra-gpt-5.6-terra`, `it-entra-gpt-5.6-luna` | live |
+| 6.1 `astra`, `terra`, `luna`; 6 `terra`; each id of 6.2, 6.5 and 7 that the probe tried | 404 `DeploymentNotFound` |
+
+Add each live id to the `models` list of `foundry-gpt` (same fields as the entry above). The `cost` values of each
+GPT entry are a placeholder (the rates of `gpt-5`): no audited price for a GPT tier is in this repo.
+
+On a machine with no `openai-codex` login, point the GPT families at the gateway in `~/.apex-router/models.json`:
+
+```json
+"pi_families": {
+  "gpt-luna":  {"provider": "foundry-gpt", "id": "it-entra-gpt-6-luna", "effort": "low"},
+  "gpt-terra": {"provider": "foundry-gpt", "id": "it-entra-gpt-5.6-terra", "effort": "medium"},
+  "gpt-sol":   {"provider": "foundry-gpt", "id": "it-entra-gpt-6.1-sol", "effort": "high"},
+  "gpt-astra": {"provider": "foundry-gpt", "id": "it-entra-gpt-6-astra", "effort": "high"}
+}
+```
+
+**GPT as the main model (trial, owner order 2026-12-27).**
+
+1. Start the session: `pi --model foundry-gpt/it-entra-gpt-6.1-sol --thinking high`. In an open session, use `/model`.
+2. Sub-agents with no named model use route rule d2 (Claude models, arms `gptmain-*`; see "Route arms (A/B)").
+3. `agent=xval` with no named model selects the reviewer of the other family than the author (see "xval Claude reviewer").
+4. To make GPT the start model of each session, set `defaultProvider` to `foundry-gpt` and `defaultModel` to
+   `it-entra-gpt-6.1-sol` in `~/.pi/agent/settings.json`. To go back, delete the 2 keys.
+5. Compare with `apex-router playbook run session-stats --case split -- --days 7` and `apex-router rsi status`
+   (levers `scout_gpt`, `worker_test_gpt`, `heavy_gpt`).
+
 **Subscription setup (no Foundry).** On a machine where Claude runs on a Claude Pro/Max
 subscription (OAuth) and GPT on a ChatGPT/Codex subscription, pi cannot use the Claude
 families: Anthropic bills a third-party client's subscription OAuth to extra usage and

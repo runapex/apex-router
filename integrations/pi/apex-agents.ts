@@ -182,7 +182,7 @@ export default function (pi: ExtensionAPI) {
 		promptSnippet: "Start a sub-agent job (own context, background, deadline, cancel)",
 		promptGuidelines: [
 			"Use agent_spawn to delegate an independent task. Use agent_wait or the completion message to get the result; do not use bash sleep loops, nohup pi -p, or nohup codex exec.",
-			"Use agent_spawn with agent=xval for an independent Codex review instead of running codex exec in bash.",
+			"Use agent_spawn with agent=xval for an independent review (a model of another family than the author) instead of running codex exec in bash.",
 			"Before an xval, pick the task class (cross-validate-codex skill, Step 0) and set xclass. X0 (read-only, local) and X1 (one reversible write on one fixed object of a test box) get no xval. X2 gets 1 round, and round 2 only after a P1. X3 gets a maximum of 3 rounds. No open P1 = GO.",
 		],
 		parameters: Type.Object({
