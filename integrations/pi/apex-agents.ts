@@ -22,11 +22,11 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
 import { loadAgents, THINKING, type AgentDef } from "./lib/agentdefs.ts";
-import { childCostCap, childSelfSteer, codeHash, costAdviceLine, effectiveMaxCost, FINAL, GIT_META_TIMEOUT_MS, JobManager, runGit, softCapGate, spawnGate, STALE_CODE_NOTE, makeTurnSteer, withEvidence, withPolicy, XCLASS_HELP, type Meta } from "./lib/agents.ts";
+import { childCostCap, childSelfSteer, codeHash, costAdviceLine, effectiveMaxCost, FINAL, GIT_META_TIMEOUT_MS, JobManager, runGit, softCapGate, spawnGate, STALE_CODE_NOTE, makeTurnSteer, parentSessionOf, withEvidence, withPolicy, XCLASS_HELP, type Meta } from "./lib/agents.ts";
 import { briefAdvice, briefSize, type BriefSize } from "./lib/briefsize.ts";
 import { InboxOverlay, InboxStore, makeCliRunner, overlayOptionsFor, REFRESH_MS, startPoller, TOGGLE_KEY, widgetLine, widgetText, type TuiFns } from "./lib/inbox.ts";
 import { DEFAULT_ROUTE_TABLE, legacyRoute, notesNote, pickNotesArm, pickRouteArm, pickThinkArm, pickToolArm, pickTurnArm, routeNote, thinkNote, toolNote, turnNote, type NotesResult, type RouteInput, type RouteResult, type RouteTable, type ThinkResult, type ToolResult, type TurnResult } from "./lib/routearm.ts";
-import { notesPrompt, notesRepo, readActiveNotes } from "./lib/notes.ts";
+import { notesPrompt, notesRepo, readNotesSelection } from "./lib/notes.ts";
 import { newestWorkerModel, pickReviewer, reviewerNote, type ReviewerResult } from "./lib/reviewer.ts";
 import { NoticeGate, noticeText } from "./lib/notice.ts";
 import { loadRouteTable } from "./lib/routetable.ts";
@@ -152,6 +152,7 @@ export default function (pi: ExtensionAPI) {
 			{ customType: "apex-agent-done", content, display: true, details: { id: ms[0].id, state: ms[0].state, ids: ms.map(m => m.id) } },
 			{ deliverAs: "followUp", triggerTurn: trigger },
 		);
+		for (const m of ms) jobs?.markDelivered(m.id); // sent: now the parent session holds the notice
 	});
 	const notify = (m: Meta) => {
 		if (waiting.has(m.id)) return; // a waited job gets its result from the wait
@@ -300,15 +301,20 @@ export default function (pi: ExtensionAPI) {
 			// The note text goes to the system prompt only: meta.json gets the arm and the count.
 			let notesArm: NotesResult = { arm: "none", n: 0 };
 			let notesLines: string[] = [];
+			let notesStale = 0;
 			let jobRepo: string | undefined;
 			let notesOk = false; // true only when the repo is known and the notes reader did not fail
 			try {
 				const r5 = Math.random();
 				if (kind === "pi" && def.name === "worker") {
-					jobRepo = notesRepo(cwd, runGit, GIT_META_TIMEOUT_MS);
-					const read = jobRepo ? readActiveNotes(jobRepo) : null;
+					const notesDeadline = Date.now() + 1500;
+					jobRepo = notesRepo(cwd, runGit, Math.min(GIT_META_TIMEOUT_MS, 1500));
+					const read = jobRepo ? readNotesSelection(jobRepo, process.env, {
+						task: p.task, cwd, git: runGit, deadlineMs: notesDeadline,
+					}) : null;
 					notesOk = read !== null;
-					notesLines = read ?? [];
+					notesLines = read?.lines ?? [];
+					notesStale = read?.stale ?? 0;
 				}
 				notesArm = pickNotesArm({ agent: def.name, kind, repo: jobRepo, notes: notesLines.length, random: r5, env: process.env }, table);
 			} catch {
@@ -345,9 +351,10 @@ export default function (pi: ExtensionAPI) {
 				...(xclass ? { xclass } : {}),
 				...(kind === "xval" && place ? { repo: place.repo, branch: place.branch, head: place.head } : {}),
 				...(kind === "pi" && jobRepo ? { repo: jobRepo } : {}),
-				notes_arm: notesArm.arm, notes_n: notesArm.n,
+				notes_arm: notesArm.arm, notes_n: notesArm.n, notes_stale: notesStale,
 				model: route.model, provider: route.provider, thinking: think.thinking, think_arm: think.arm, turn_arm: turnArm.arm, tool_arm: toolArm.arm,
 				route_arm: route.arm, route_eligible: route.eligible, parent_model: ctx.model?.id,
+				...parentSessionOf(ctx.sessionManager),
 				...(brief ? { brief_steps: brief.steps, brief_chars: brief.chars } : {}),
 				...(pred ?? {}),
 				...(reviewer ? { review_backend: reviewer.backend, review_author_family: reviewer.author_family } : {}),
@@ -418,7 +425,10 @@ export default function (pi: ExtensionAPI) {
 		}),
 		async execute(_id, p, signal) {
 			const ms = await holdWait(p.job_ids, () => manager().wait(p.job_ids, Math.min(p.timeout_s, MAX_WAIT_S) * 1000, p.mode === "any" ? "any" : "all", signal));
-			for (const m of ms) if (FINAL.has(m.state)) gate.markDelivered(m.id);
+			for (const m of ms) if (FINAL.has(m.state)) {
+				gate.markDelivered(m.id);
+				manager().markDelivered(m.id);
+			}
 			const body = ms.map(m => (FINAL.has(m.state) ? `${manager().result(m.id)!.text.slice(0, 20_000)}` : line(m))).join("\n\n---\n\n");
 			return text(body || "No such jobs.");
 		},
@@ -443,7 +453,10 @@ export default function (pi: ExtensionAPI) {
 		parameters: Type.Object({ job_id: Type.String() }),
 		async execute(_id, p) {
 			const r = manager().result(p.job_id);
-			if (r && FINAL.has(r.meta.state)) gate.markDelivered(r.meta.id);
+			if (r && FINAL.has(r.meta.state)) {
+				gate.markDelivered(r.meta.id);
+				manager().markDelivered(r.meta.id);
+			}
 			return text(r ? `${r.text}\n\nresult file: ${r.path}` : `No job ${p.job_id}.`);
 		},
 	});

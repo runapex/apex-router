@@ -325,6 +325,7 @@ class TelemetryEvent:
     network_hold_ms: float = 0.0
     # v14: how the hold ended: recovered | offline (budget spent) | client_gone | upstream; None = no hold
     network_hold_end: str | None = None
+    network_hold_reason: str | None = None  # sleep (clock jump) | dns (awake)
 
     @classmethod
     def start(cls, *, apex_version: str, client: str) -> TelemetryEvent:

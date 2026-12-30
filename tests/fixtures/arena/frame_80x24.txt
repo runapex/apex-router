@@ -1,0 +1,24 @@
+ARENA 0abc1234-0000-7000-8000-000000000001  LIVE  feed 0.5s  VIEW ONLY          
+ALERTS 2 | USD main $1.25 jobs $5.20 cap ? | TOK in 130 out 1.8k | TIME 0h06m   
+! CRITICAL NO-GO bbbb -> repo:feat                                   seen 3m ago
+! CAUTION  ERROR dddd failed                                         seen 2m ago
+COUNTS STOP 0 NO-GO 1 CAP 0 BUDGET 0 QUIET 0 TOOL 0 ERROR 1 | hidden 0 (a)      
+── MAP 5/5 run 0 wait 1 fail 1 | role=all state=all zoom 1 ─────────────────────
+>    C/A 0abc1234 … WAIT    claude-opus-5-5           $1.25 owner               
+ ├───B/A aaaa     ✓ OK      claude-sonnet-5-5    $1.50/4.00 wt-worker           
+ │ └─S/A cccc     ✓ OK      claude-sonnet-5-5    $0.20/4.00 wt-scout            
+ ├───X/O bbbb     ✓ OK      gpt-6-astra              ?/4.00 NO-GO wt-xval       
+ └───R/A dddd     ✗ FAIL    claude-sonnet-5-5    $3.50/4.00 wt-reviewer         
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+── SELECTED ────────────────────────────────────────────────────────────────────
+0abc1234-0000-7000-8000-000000000001 Commander/main family A | model it-entra-cl
+tool agent_wait | wait owner | turns 3 | arm ?                                  
+USD $1.25/? | TOK in 30 out 300 cache 3.0k | errors 0 | compactions 0           
+00:05:01 0abc1234 result <- aaaa                                                
+space pause  j/k move  tab alert  enter detail  e events  r role  f state  +/- z

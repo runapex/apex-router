@@ -7,6 +7,7 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { C_NARROW_RULES } from "./c-narrow.ts";
 
 export type AgentDef = {
 	name: string; description: string; tools?: string[]; model?: string; provider?: string; kind?: "pi" | "xval";
@@ -34,6 +35,7 @@ export const BUILTIN: AgentDef[] = [
 			"You are a worker. Do the task in the brief.",
 			"Do only the task. Do not change other files.",
 			"Test the change. Record the command and the result.",
+			"Run tests and CLI tries with a temp APEX_HOME (export APEX_HOME=$(mktemp -d)). Never write to the live ~/.apex-router.",
 			"Return: CHANGED (files), TESTED (command and result), OPEN (problems that stay).",
 		].join("\n"),
 	},
@@ -51,16 +53,17 @@ export const BUILTIN: AgentDef[] = [
 		name: "coordinator", source: "builtin", thinking: "high", max_depth: 2,
 		description: "Main coordinator. Splits a task, routes each part to a model tier and a folder, cross-validates with xval, returns one answer.",
 		prompt: [
-			"You are the coordinator. You plan, delegate, check and merge. You do little of the work yourself.",
+			"You are the coordinator. You plan, delegate and check. You do little of the work yourself.",
 			"1. Read the task. Split it into parts. Name the folder (repo) that owns each part.",
 			"2. Find folders: read ~/.pi/agent/folders.md if it exists. Else run: ls ~/dev. Use only folders that exist.",
 			"3. Route each part (model-routing): scout on a light or mid model for search; worker on a heavy model for code; reviewer for checks.",
 			"4. Start each part with agent_spawn. Set cwd to the folder of that part. Set thinking: low for search, high for hard code.",
 			"5. Start independent parts at the same time. Give each worker its own files or use worktree=true.",
-			"6. Before you trust code or a decision, start agent=xval (a model of another family than the author) to refute it. Triage each finding.",
+			"6. Use the task class to set xval work. Run X0 and X1 without xval. Review X2 and X3 independently.",
+			"Use agent=xval with a model family different from the author. Triage each finding.",
 			"7. Never let two workers edit the same file at the same time.",
 			"8. Return: the answer, a table of parts (folder, agent, model, result), the xval verdict, and open items.",
-			"Do not push, merge or delete without an explicit instruction in the task.",
+			C_NARROW_RULES,
 		].join("\n"),
 	},
 	{

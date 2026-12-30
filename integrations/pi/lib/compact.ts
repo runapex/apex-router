@@ -6,23 +6,35 @@
  *   rule  — a user sentence with must / never / always / do not / don't / only / without (verbatim, with the
  *           source entry id). Status active | done | retired. Pasted text is not read: fenced code blocks,
  *           lines that start with ">" and text in quotes do not make a rule.
- *   id    — git sha (7-40 hex with a digit and a letter), EYE-<n>, pi job id, #<PR>, from user + assistant text.
+ *   id    — git sha (7-40 hex with a digit and a letter), ticket key (EYE-<n>), pi job id, #<PR>.
  *   nogo  — a NO-GO line (assistant, user or tool result). Open until a later GO verdict.
  *   error — the last failing tool call: tool, args (300 chars), error text (first 600 chars). Only the latest.
  * Retire rules: only an explicit reference retires a rule: "forget R<n>" / "drop R<n>" (or ignore, cancel,
  * lift ...), "forget that" (the newest rule), or the exact rule text in a retire message. "replace R<n>: <text>"
  * retires R<n> and adds <text> as a new rule. "<label> done" marks it done. Word overlap never retires a rule.
- * Cap: about APEX_COMPACT_LEDGER_TOKENS (default 3000). Drop retired, then done, then oldest closed nogo,
- * then oldest ids, then oldest rules. The latest error stays.
+ * Cap (C1): active rules, open nogo and the latest error never drop. Each other class has its own budget:
+ * ids (APEX_COMPACT_LEDGER_ID_TOKENS, default 1200) and closed items = retired / done rules, closed nogo, done ids
+ * (APEX_COMPACT_LEDGER_CLOSED_TOKENS, default 400). Then APEX_COMPACT_LEDGER_TOKENS (default 3000) caps the
+ * whole ledger: closed items drop first, then ids, oldest first. The runner writes each dropped item to the
+ * session facts file (lib/compactfacts.ts) and the pinned block gives its path. When the facts write fails, the
+ * runner puts the dropped items back and applies only the whole-ledger cap (the rule before C1).
+ * Ceiling (xval mgmj P2): the pinned block shows protected items up to APEX_COMPACT_PROTECTED_TOKENS (default
+ * 12000), newest first. The overflow stays active in the ledger, goes to the facts file and gets a count line.
  * P2 gate: each active item must be in the final text; missing ids are appended, rules / nogo / error are
  * always pinned verbatim. Telemetry holds counts only, never text.
  */
 
+import { parseStopState, STOP_ENTRY, STOP_SECTION } from "./stop.ts";
+
 export const LEDGER_VERSION = 1;
 export const PINNED_MARKER = "<!-- apex-compact:pinned -->";
 export const PINNED_HEADER = "## Pinned (verbatim)";
+export const HANDOFF_MARKER = "<!-- apex-handoff:state ";
 export const DEFAULT_LEDGER_TOKENS = 3000;
+export const DEFAULT_ID_TOKENS = 1200;
+export const DEFAULT_CLOSED_TOKENS = 400;
 export const DEFAULT_SUMMARY_TOKENS = 6000;
+export const DEFAULT_PROTECTED_TOKENS = 12_000;
 export const ERROR_CHARS = 600;
 export const ARGS_CHARS = 300;
 const RULE_CHARS = 600;
@@ -43,7 +55,7 @@ export type Item = {
 	tool?: string; // error only
 	args?: string; // error only
 };
-export type Ledger = { v: number; nextSeq: number; scannedTo?: string; items: Item[] };
+export type Ledger = { v: number; nextSeq: number; scannedTo?: string; items: Item[]; ownerStop?: boolean };
 
 export const emptyLedger = (): Ledger => ({ v: LEDGER_VERSION, nextSeq: 1, items: [] });
 
@@ -51,7 +63,7 @@ export const emptyLedger = (): Ledger => ({ v: LEDGER_VERSION, nextSeq: 1, items
 export function readLedger(details: unknown): Ledger | null {
 	const l = (details as { apexLedger?: Ledger } | undefined)?.apexLedger;
 	if (!l || typeof l !== "object" || !Array.isArray(l.items) || typeof l.nextSeq !== "number") return null;
-	return { v: LEDGER_VERSION, nextSeq: l.nextSeq, scannedTo: l.scannedTo, items: l.items.filter(i => i && typeof i.text === "string" && typeof i.kind === "string").map(i => ({ ...i })) };
+	return { v: LEDGER_VERSION, nextSeq: l.nextSeq, scannedTo: l.scannedTo, ...(typeof l.ownerStop === "boolean" ? { ownerStop: l.ownerStop } : {}), items: l.items.filter(i => i && typeof i.text === "string" && typeof i.kind === "string").map(i => ({ ...i })) };
 }
 
 export const label = (i: Item): string => `${{ rule: "R", id: "I", nogo: "N", error: "E" }[i.kind]}${i.seq}`;
@@ -160,12 +172,28 @@ const isGoVerdict = (text: string): boolean =>
 
 // ---- session entries ----------------------------------------------------------------------------------------
 type Block = { type?: string; text?: string; id?: string; name?: string; arguments?: unknown };
-export type EntryLike = { type: string; id: string; message?: { role?: string; content?: unknown; toolCallId?: string; toolName?: string; isError?: boolean }; details?: unknown };
+export type EntryLike = { type: string; id: string; customType?: string; data?: unknown; message?: { role?: string; content?: unknown; toolCallId?: string; toolName?: string; isError?: boolean }; details?: unknown };
 
 function contentText(c: unknown): string {
 	if (typeof c === "string") return c;
 	if (!Array.isArray(c)) return "";
 	return (c as Block[]).filter(b => b?.type === "text" && typeof b.text === "string").map(b => b.text).join("\n");
+}
+
+/** The state marker carries the ledger in both handoff start paths. Template text is not ledger input. */
+export type HandoffSeed = { apexLedger: Ledger; lastUserRequest: string };
+export function handoffSeed(e: EntryLike): HandoffSeed | null {
+	if (e.type !== "message" || e.message?.role !== "user") return null;
+	const marker = /^<!-- apex-handoff:state ([A-Za-z0-9+/=]+) -->$/m.exec(contentText(e.message.content));
+	if (!marker) return null;
+	try {
+		const data = JSON.parse(Buffer.from(marker[1]!, "base64").toString("utf8"));
+		const ledger = readLedger(data);
+		return ledger && typeof data.lastUserRequest === "string"
+			? { apexLedger: { ...ledger, scannedTo: e.id }, lastUserRequest: data.lastUserRequest } : null;
+	} catch {
+		return null;
+	}
 }
 
 function oneLine(s: string, n: number): string {
@@ -176,7 +204,7 @@ function oneLine(s: string, n: number): string {
 /** Fold one session branch into the ledger. Entries up to `prev.scannedTo` were folded before and are skipped
  *  (when that id is not on the branch, all entries are scanned again; dedupe keeps that safe). Pure. */
 export function updateLedger(prev: Ledger | null, entries: EntryLike[]): Ledger {
-	const l: Ledger = prev ? { ...prev, items: prev.items.map(i => ({ ...i })) } : emptyLedger();
+	let l: Ledger = prev ? { ...prev, items: prev.items.map(i => ({ ...i })) } : emptyLedger();
 	let start = 0;
 	if (l.scannedTo) {
 		const k = entries.findIndex(e => e.id === l.scannedTo);
@@ -203,10 +231,22 @@ export function updateLedger(prev: Ledger | null, entries: EntryLike[]): Ledger 
 	};
 	for (let k = start; k < entries.length; k++) {
 		const e = entries[k]!;
+		if (e.type === "custom" && e.customType === STOP_ENTRY) {
+			const state = parseStopState(e.data);
+			l.ownerStop = state?.stopped ?? true;
+			continue;
+		}
 		if (e.type !== "message" || !e.message) continue;
 		const m = e.message;
 		const text = contentText(m.content);
 		if (m.role === "user") {
+			const seed = handoffSeed(e);
+			if (seed) {
+				l = seed.apexLedger;
+				byKey.clear();
+				for (const i of l.items) byKey.set(i.key, i);
+				continue;
+			}
 			const rt = applyRetire(l, text, e.id);
 			if (rt.replacement) add("rule", rt.replacement, e.id, "session");
 			else if (!rt.retire) for (const r of extractRules(text)) add("rule", r, e.id, "session");
@@ -305,30 +345,76 @@ function closeNogo(l: Ledger, entryId: string): void {
 export const itemTokens = (i: Item): number => Math.ceil((i.text.length + (i.args?.length ?? 0) + 40) / 4);
 export const ledgerTokens = (l: Ledger): number => l.items.reduce((s, i) => s + itemTokens(i), 0);
 
-/** Keep the ledger under `maxTokens`. Drop order: retired, done, closed-nogo, oldest ids, oldest open nogo,
- *  oldest active rules. The latest error is kept. Returns the number of dropped items. */
-export function capLedger(l: Ledger, maxTokens: number = DEFAULT_LEDGER_TOKENS): number {
-	const rank = (i: Item): number => {
-		if (i.kind === "error") return 99;
-		if (i.status === "retired") return 0;
-		if (i.status === "done") return 1;
-		if (i.kind === "id") return 2;
-		if (i.kind === "nogo") return 3;
-		return 4;
-	};
-	const order = [...l.items].sort((a, b) => rank(a) - rank(b) || a.seq - b.seq);
-	let total = ledgerTokens(l), dropped = 0;
-	const gone = new Set<Item>();
-	for (const i of order) {
-		if (total <= maxTokens) break;
-		if (rank(i) === 99) continue;
-		gone.add(i);
-		total -= itemTokens(i);
-		dropped++;
+export type Budgets = { total: number; id: number; closed: number };
+
+/** Never dropped: active rules, open NO-GO findings and the latest error (C1). */
+export const isProtected = (i: Item): boolean => i.kind === "error" || (i.status === "active" && (i.kind === "rule" || i.kind === "nogo"));
+const classOf = (i: Item): "protected" | "id" | "closed" => (isProtected(i) ? "protected" : i.status === "active" ? "id" : "closed");
+
+/**
+ * Typed cap (C1). Step 1: each class over its own budget drops its oldest items (closed: retired before done).
+ * Step 2: while the whole ledger is over `total`, drop closed items, then ids, oldest first. A protected item
+ * never drops, so the ledger can stay over `total` when the protected items alone are over it.
+ * Returns the dropped items (in drop order); the runner writes them to the session facts file.
+ */
+export function capLedgerItems(l: Ledger, budgets: Partial<Budgets> = {}): Item[] {
+	const b: Budgets = { total: DEFAULT_LEDGER_TOKENS, id: DEFAULT_ID_TOKENS, closed: DEFAULT_CLOSED_TOKENS, ...budgets };
+	const rank = (i: Item): number => (i.status === "retired" ? 0 : i.status === "done" ? 1 : 2);
+	const order = (cls: "id" | "closed") => l.items.filter(i => classOf(i) === cls).sort((x, y) => rank(x) - rank(y) || x.seq - y.seq);
+	const gone: Item[] = [];
+	const sum = (xs: Item[]) => xs.reduce((s, i) => s + itemTokens(i), 0);
+	for (const cls of ["closed", "id"] as const) {
+		const xs = order(cls);
+		let t = sum(xs);
+		for (const i of xs) {
+			if (t <= b[cls]) break;
+			gone.push(i);
+			t -= itemTokens(i);
+		}
 	}
-	if (gone.size) l.items = l.items.filter(i => !gone.has(i));
-	return dropped;
+	let total = ledgerTokens(l) - sum(gone);
+	const out = new Set(gone);
+	for (const i of [...order("closed"), ...order("id")]) {
+		if (total <= b.total) break;
+		if (out.has(i)) continue;
+		gone.push(i);
+		out.add(i);
+		total -= itemTokens(i);
+	}
+	if (gone.length) l.items = l.items.filter(i => !out.has(i));
+	return gone;
 }
+
+/** Count-only form of capLedgerItems (old call sites). `maxTokens` is the whole-ledger cap. */
+export function capLedger(l: Ledger, maxTokens: number = DEFAULT_LEDGER_TOKENS, budgets: Partial<Omit<Budgets, "total">> = {}): number {
+	return capLedgerItems(l, { ...budgets, total: maxTokens }).length;
+}
+
+/**
+ * Protected items over the pinned-block ceiling (xval mgmj P2). Order: the latest error, then active rules and
+ * open NO-GO from the newest (seq). The first item that does not fit and all older items are over. At the exact
+ * ceiling no item is over. The items stay in the ledger (active); only the pinned block leaves them out.
+ */
+export function protectedOverflow(l: Ledger, ceiling: number = DEFAULT_PROTECTED_TOKENS): Item[] {
+	const ps = l.items.filter(i => i.status === "active" && isProtected(i))
+		.sort((a, b) => Number(b.kind === "error") - Number(a.kind === "error") || b.seq - a.seq);
+	const over: Item[] = [];
+	let t = 0;
+	for (const i of ps) {
+		if (!over.length && t + itemTokens(i) <= ceiling) t += itemTokens(i);
+		else over.push(i);
+	}
+	return over;
+}
+
+/** One line of the session facts file for a dropped item. Text on one line, no other change. */
+export const factLine = (i: Item): string =>
+	`- ${label(i)} ${i.kind}${i.status === "active" ? "" : ` (${i.status})`} [entry ${i.source}]: ${i.text.replace(/\s*\n\s*/g, " ")}`;
+
+/** The pinned-block section that points to the session facts file. */
+export const factsSection = (path: string, items: number): string =>
+	`### Session facts file\n${items} older item(s) are not in this summary: ids over the id budget, closed NO-GO findings, ended rules and active items over the pinned ceiling. ` +
+	`They are in ${path} (one item for each line).\nLook up an item: grep -n -i -F '<text>' ${path}`;
 
 // ---- render + gate (P1 + P2) --------------------------------------------------------------------------------
 /** Remove the pinned block (and all after it) from an earlier summary: the ledger, not the LLM, carries it. */
@@ -338,7 +424,18 @@ export function stripPinned(summary: string | undefined): string | undefined {
 	return k < 0 ? summary : summary.slice(0, k).trimEnd();
 }
 
-export type GateResult = { text: string; counts: Record<Kind, number>; missed: Record<Kind, number>; appended: Record<Kind, number> };
+export type GateResult = { text: string; counts: Record<Kind, number>; missed: Record<Kind, number>; appended: Record<Kind, number>; over?: number };
+/** ceiling: protected-block ceiling in tokens (default DEFAULT_PROTECTED_TOKENS). overflowSaved: the overflow
+ *  is in the facts file `facts.path`. */
+export type GateOptions = { ceiling?: number; overflowSaved?: boolean };
+
+/** The count line for the protected items over the ceiling. */
+export const overflowSection = (count: number, ceiling: number, path?: string): string =>
+	`### Over the pinned ceiling\n${count} older active item(s) (rules or open NO-GO findings) are not in this block. ` +
+	`The block has a ceiling of ${ceiling} tokens. These items stay in force.\n` +
+	(path
+		? `They are in ${path}. Look them up: grep -n -E '^- [RN][0-9]+ (rule|nogo) \\[' ${path}`
+		: "They are not in a file: the facts file write failed or the file is off. Ask the user before you act against an older rule.");
 
 /**
  * P2 gate + P1 render. `summary` is the LLM text (with file lists). Each active item is checked against it:
@@ -346,8 +443,11 @@ export type GateResult = { text: string; counts: Record<Kind, number>; missed: R
  * rules, open nogo and the error verbatim, plus each id the summary missed. A final check makes sure each
  * active item's text is in the result and appends it if not.
  */
-export function gate(summary: string, l: Ledger): GateResult {
+export function gate(summary: string, l: Ledger, facts?: { path: string; items: number }, opts: GateOptions = {}): GateResult {
+	const ceiling = opts.ceiling ?? DEFAULT_PROTECTED_TOKENS;
+	const over = new Set(protectedOverflow(l, ceiling));
 	const active = l.items.filter(i => i.status === "active");
+	const shown = active.filter(i => !over.has(i));
 	const zero = (): Record<Kind, number> => ({ rule: 0, id: 0, nogo: 0, error: 0 });
 	const counts = zero(), missed = zero(), appended = zero();
 	const low = summary.toLowerCase();
@@ -359,24 +459,27 @@ export function gate(summary: string, l: Ledger): GateResult {
 		if (i.kind === "id" && !hit) missingIds.push(i);
 	}
 	const sec: string[] = [];
-	const rules = active.filter(i => i.kind === "rule");
-	const nogo = active.filter(i => i.kind === "nogo");
-	const err = active.find(i => i.kind === "error");
+	if (l.ownerStop) sec.push(STOP_SECTION); // STOP never consumes an item budget or leaves the pinned block.
+	const rules = shown.filter(i => i.kind === "rule");
+	const nogo = shown.filter(i => i.kind === "nogo");
+	const err = shown.find(i => i.kind === "error");
 	if (rules.length) sec.push(`### User rules (active; quoted user text, source = session entry id)\n${rules.map(i => `- ${label(i)} [user, entry ${i.source}]: "${i.text}"`).join("\n")}`);
 	if (nogo.length) sec.push(`### Open NO-GO findings\n${nogo.map(i => `- ${label(i)} [${i.source}] ${i.text}`).join("\n")}`);
 	if (err) sec.push(`### Last failing tool call [${err.source}]\n- tool: ${err.tool ?? "?"}\n- args: ${err.args ?? ""}\n- error: ${err.text}`);
 	if (missingIds.length) sec.push(`### Ids (not in the summary above)\n${missingIds.map(i => i.text).join(", ")}`);
-	for (const k of ["rule", "nogo", "error"] as const) appended[k] = active.filter(i => i.kind === k).length;
+	if (over.size) sec.push(overflowSection(over.size, ceiling, opts.overflowSaved ? facts?.path : undefined));
+	if (facts?.path) sec.push(factsSection(facts.path, facts.items));
+	for (const k of ["rule", "nogo", "error"] as const) appended[k] = shown.filter(i => i.kind === k).length;
 	appended.id = missingIds.length;
 	let text = summary;
 	if (sec.length) {
 		text = `${summary.trimEnd()}\n\n${PINNED_MARKER}\n${PINNED_HEADER}\nThese items come from the session text, not from a model. To end a rule, the user says "forget R<n>", "replace R<n>: <text>" or "R<n> done".\n\n${sec.join("\n\n")}`;
 	}
-	// final check: every active item text is in the result
+	// final check: every shown active item text is in the result (the overflow is not added back)
 	const lowText = text.toLowerCase();
-	const extra = active.filter(i => !lowText.includes(i.text.toLowerCase()));
+	const extra = shown.filter(i => !lowText.includes(i.text.toLowerCase()));
 	if (extra.length) text += `\n${extra.map(i => `- ${label(i)} ${i.text}`).join("\n")}`;
-	return { text, counts, missed, appended };
+	return { text, counts, missed, appended, over: over.size };
 }
 
 // ---- P4 budget + env ----------------------------------------------------------------------------------------
@@ -527,4 +630,35 @@ export function mergeFileOps(ops: PrepLike["fileOps"], prevDetails: unknown): Pr
 	if (Array.isArray(d?.readFiles)) for (const f of d!.readFiles) if (typeof f === "string") out.read.add(f);
 	if (Array.isArray(d?.modifiedFiles)) for (const f of d!.modifiedFiles) if (typeof f === "string") out.edited.add(f);
 	return out;
+}
+
+// ---- C2 compaction at a cold start ----------------------------------------------------------------------------
+export const DEFAULT_COLD_GAP_S = 3600;
+export const DEFAULT_COLD_MIN_TOKENS = 100_000;
+export type ColdConfig = { on: boolean; gapS: number; minTokens: number };
+
+/** APEX_COMPACT_COLD=1 turns it on (default off). APEX_COMPACT=0 turns it off. */
+export function coldConfig(env: Record<string, string | undefined>): ColdConfig {
+	return {
+		on: env.APEX_COMPACT_COLD === "1" && env.APEX_COMPACT !== "0",
+		gapS: envInt(env, "APEX_COMPACT_COLD_GAP_S", DEFAULT_COLD_GAP_S, 1)!,
+		minTokens: envInt(env, "APEX_COMPACT_COLD_MIN_TOKENS", DEFAULT_COLD_MIN_TOKENS, 1)!,
+	};
+}
+
+/** Newest assistant message timestamp (ms), or undefined. */
+export function lastAssistantTs(messages: readonly unknown[]): number | undefined {
+	for (let k = messages.length - 1; k >= 0; k--) {
+		const m = messages[k] as { role?: string; timestamp?: unknown } | undefined;
+		if (m?.role === "assistant" && typeof m.timestamp === "number" && Number.isFinite(m.timestamp)) return m.timestamp;
+	}
+	return undefined;
+}
+
+/** True when a cold-start compaction is due: on, pi idle (no run, no queue), the gap since the last assistant
+ *  message is above gapS and the context is above minTokens. */
+export function coldCompactDue(cfg: ColdConfig, s: { idle: boolean; streaming: boolean; lastAssistantAt?: number; tokens?: number | null; now: number }): boolean {
+	if (!cfg.on || !s.idle || s.streaming) return false;
+	if (typeof s.tokens !== "number" || !(s.tokens > cfg.minTokens)) return false;
+	return s.lastAssistantAt !== undefined && (s.now - s.lastAssistantAt) / 1000 > cfg.gapS;
 }

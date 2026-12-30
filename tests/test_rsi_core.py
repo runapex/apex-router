@@ -396,6 +396,10 @@ def test_bad_outside_fields_never_raise_and_give_no_text(rc):
 
 @pytest.mark.parametrize("model,labeler,ok", [
     ("it-entra-claude-opus-5-5", "it-entra-gpt-6.1-sol/guide-v1", True),
+    ("it-entra-gpt-6.1-sol", "it-entra-claude-sonnet-5-5/guide-v1", True),
+    ("it-entra-claude-opus-5-5", "it-entra-claude-sonnet-5-5/guide-v1", False),
+    ("claude-and-gpt", "it-entra-claude-sonnet-5-5/guide-v1", False),
+    ("it-entra-gpt-6.1-sol", "it-entra-claude-sonnet-5-5/guide-v1/think", False),
     ("it-entra-gpt-6.1-sol", "it-entra-claude-haiku-5-5/guide-v1", False),   # haiku is the inside judge: not in OUTSIDE_JUDGES
     ("it-entra-gpt-6.1-sol", "it-entra-gpt-6/guide-v1", False),              # two ids of one family
     ("it-entra-claude-opus-5-5", "it-entra-claude-haiku-5-5/guide-v1", False),

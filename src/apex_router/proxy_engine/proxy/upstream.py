@@ -11,6 +11,7 @@ import math
 from asyncio import wait_for as _wait_for   # bound at import: tests swap the module's `asyncio` for a fake sleep
 import os
 import random
+import re
 import ssl
 import time
 
@@ -83,28 +84,38 @@ _attempt_clock = time.monotonic
 # agents — each DarkWake thaws them for 2-45 s with no network, their requests fail at once, the
 # client spends its retries, the agent dies. The budget is AWAKE time (monotonic stops in sleep), so
 # one held request spans the whole lid-closed period and goes out when Wi-Fi is back.
-# Offline = a DNS failure (gaierror), a no-network errno, or a host wake within HOST_WAKE_WINDOW_S.
+# Offline = DNS failure for a previously resolved host, a no-network errno, or a recent host wake.
 # A refused connection reached a host: that is an upstream fault, never held (fail fast).
 _OFFLINE_ERRNOS = frozenset({errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN, errno.EADDRNOTAVAIL})
 _REFUSED_ERRNOS = frozenset({errno.ECONNREFUSED})
-# 240 s hold + one more attempt (10 s connect + 180 s header limit) + the normal retries (< 70 s) stays
-# below the 600 s client request timeout (cross-validation: 540 s + a fresh header limit was ~720 s).
+# All pre-header work shares 270 s, below pi's 300 s idle limit.
 _MAX_NETWORK_HOLD_S = 240.0
-# The hold also shrinks with the header limit: hold + one attempt (connect + header limit) + the
-# normal retries must stay below the client's 600 s request timeout for ANY configured header limit
-# (cross-validation pass 2: a 600 s header limit made 240 s + 599 s).
-_CLIENT_TIMEOUT_S = 600.0
-_NORMAL_RETRY_MARGIN_S = 70.0
+_REQUEST_BUDGET_S = 270.0
+_RESOLVED_HOSTS: set[str] = set()  # successful upstream responses in this process
 _HOLD_FIRST_DELAY_S = 1.0
 _HOLD_MAX_DELAY_S = 10.0
 
+# httpcore may suppress the gaierror cause and keep only its text in ConnectError.
+# Match only OS resolver messages, not arbitrary upstream error text or errno numbers.
+_WRAPPED_DNS_ERROR = re.compile(
+    r"\A\[Errno -?\d+\] (?:nodename nor servname provided, or not known|"
+    r"Name or service not known|Temporary failure in name resolution)\Z"
+)
 
-def _looks_offline(exc: BaseException) -> bool:
+
+def _is_dns_error(exc: BaseException) -> bool:
+    d = transport_detail(exc)
+    return "gaierror" in d["chain"] or bool(_WRAPPED_DNS_ERROR.fullmatch(d["message"]))
+
+
+def _looks_offline(exc: BaseException, host: str | None = None) -> bool:
     """True when a pre-write failure looks like THIS host has no network (not an upstream fault)."""
     d = transport_detail(exc)
     if d["errno"] in _REFUSED_ERRNOS:
         return False
-    if "gaierror" in d["chain"] or d["errno"] in _OFFLINE_ERRNOS:
+    if _is_dns_error(exc):
+        return host in _RESOLVED_HOSTS
+    if d["errno"] in _OFFLINE_ERRNOS:
         return True
     age = HOST_WAKE_CLOCK.age()
     return age is not None and age <= HOST_WAKE_WINDOW_S
@@ -350,15 +361,23 @@ class Upstream:
         qs = query_string.decode("latin-1")
         return base + raw_path + (("?" + qs) if qs else "")
 
-    async def _send_with_header_limit(self, req: httpx.Request) -> httpx.Response:
+    async def _send_with_header_limit(self, req: httpx.Request,
+                                      remaining_s: float | None = None) -> httpx.Response:
         """``send(stream=True)`` returns at the response headers. D2: bound that wait. On the limit the
         send task is cancelled (httpx closes the connection) and HeaderTimeout is raised; the caller
         books it like a ReadTimeout (502, not retried in the proxy)."""
         limit = _header_timeout_s(self._cfg)
-        if limit is None:
-            return await self._client.send(req, stream=True)
+        if remaining_s is not None:
+            limit = min(limit, remaining_s) if limit is not None else remaining_s
+        if limit is not None and limit <= 0:
+            raise HeaderTimeout("request header budget exhausted", request=req)
         try:
-            return await _wait_for(self._client.send(req, stream=True), timeout=limit)
+            if limit is None:
+                response = await self._client.send(req, stream=True)
+            else:
+                response = await _wait_for(self._client.send(req, stream=True), timeout=limit)
+            _RESOLVED_HOSTS.add(req.url.host)
+            return response
         except TimeoutError:                     # asyncio.TimeoutError is the builtin TimeoutError (3.11+)
             raise HeaderTimeout(f"no response header in {limit:g}s", request=req) from None
 
@@ -377,6 +396,17 @@ class Upstream:
         Result: apex adds nothing the client didn't send — true passthrough, and no invented
         accept-encoding that could make the upstream gzip a response the client didn't ask for.
         """
+        deadline = _attempt_clock() + _REQUEST_BUDGET_S
+        try:
+            return await _wait_for(
+                self._send_stream(method, url, headers=headers, content=content, stats=stats,
+                                  client_gone=client_gone, deadline=deadline),
+                timeout=_REQUEST_BUDGET_S)
+        except TimeoutError:
+            raise HeaderTimeout("request header budget exhausted") from None
+
+    async def _send_stream(self, method, url, *, headers, content, stats, client_gone,
+                           deadline) -> httpx.Response:
         provided = {k.lower() for k, _ in headers}
         keep = provided | {b"host", b"content-length"}
         # Transient-transport retry (Finding 4, widened 2026-10-02, narrowed per review U1/U2).
@@ -427,7 +457,7 @@ class Upstream:
             req = self._build_scrubbed(method, url, headers, content, keep)
             attempt_t0 = _attempt_clock()
             try:
-                return await self._send_with_header_limit(req)
+                return await self._send_with_header_limit(req, deadline - _attempt_clock())
             except _RETRYABLE_TRANSPORT_ERRORS as exc:
                 if not isinstance(exc, _PRE_WRITE_ERRORS):
                     # body-sent class: retry only a fast-fail on a completion endpoint (U1/U2)
@@ -443,7 +473,7 @@ class Upstream:
                     # The hold runs AFTER this except block: inside it, every new failure would carry
                     # this one as its implicit __context__ and read as "offline" too.
                     if (isinstance(exc, _PRE_WRITE_ERRORS) and completion
-                            and self._network_hold_s() > 0 and _looks_offline(exc)):
+                            and self._network_hold_s() > 0 and _looks_offline(exc, req.url.host)):
                         hold_from = exc
                         break
                     raise
@@ -465,7 +495,8 @@ class Upstream:
                         stats["retry_propensity"] = propensity
                 if arm == "wait":
                     delay = max(delay, _retry_wait_s())
-                delay = min(delay, _MAX_CONNECT_TOTAL_BACKOFF_S - slept_total)
+                delay = min(delay, _MAX_CONNECT_TOTAL_BACKOFF_S - slept_total,
+                            max(0.0, deadline - _attempt_clock()))
                 slept_total += delay  # budget accounting uses SCHEDULED delay (the cap's currency)
                 # But telemetry must bill the ELAPSED sleep, not the scheduled one: under event-loop
                 # contention `asyncio.sleep(d)` can take materially longer than `d`, and that real
@@ -479,7 +510,7 @@ class Upstream:
                     stats["connect_retries"] = stats.get("connect_retries", 0) + 1
         # Only a `break` (network hold) reaches here: every other path returned or raised.
         return await self._network_hold(method, url, headers, content, keep, stats, hold_from,
-                                        client_gone)
+                                        client_gone, deadline)
 
     def _build_scrubbed(self, method, url, headers, content, keep) -> httpx.Request:
         """A FRESH request per attempt (a consumed/aborted one must not be re-sent), scrubbed to the
@@ -489,19 +520,14 @@ class Upstream:
         return req
 
     def _network_hold_s(self) -> float:
-        """APEX_NETWORK_HOLD_S clamped to [0, _MAX_NETWORK_HOLD_S] and to what the client timeout leaves
-        after one more attempt (connect + header limit, or the read limit when the header limit is
-        off); a missing/garbage value = 0 (off)."""
+        """Clamp the hold setting; the shared deadline limits each attempt separately."""
         v = getattr(self._cfg, "upstream_network_hold_s", 0.0)
         if not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(v) or v <= 0:
             return 0.0
-        attempt_s = (_header_timeout_s(self._cfg) or float(self._cfg.upstream_read_timeout_s)) \
-            + float(self._cfg.upstream_connect_timeout_s)
-        room = _CLIENT_TIMEOUT_S - _NORMAL_RETRY_MARGIN_S - attempt_s
-        return max(0.0, min(float(v), _MAX_NETWORK_HOLD_S, room))
+        return min(float(v), _MAX_NETWORK_HOLD_S)
 
     async def _network_hold(self, method, url, headers, content, keep, stats, first_exc,
-                            client_gone=None) -> httpx.Response:
+                            client_gone=None, deadline=None) -> httpx.Response:
         """Retry a pre-write failure while the host looks offline, for up to the awake-time budget.
         Delays 1, 2, 4, 8, 10, 10 ... s. Each new failure must still look offline (_looks_offline:
         a refusal or any other upstream-side connect error ends the hold at once); a body-sent
@@ -513,12 +539,18 @@ class Upstream:
         upstream (the last failure no longer looked offline)."""
         budget = self._network_hold_s()
         t0 = _attempt_clock()
+        if deadline is None:
+            deadline = t0 + _REQUEST_BUDGET_S
+        age = HOST_WAKE_CLOCK.age()
+        if stats is not None:
+            stats["network_hold_reason"] = (
+                "sleep" if age is not None and 0 <= age <= HOST_WAKE_WINDOW_S else "dns")
         delay = _HOLD_FIRST_DELAY_S
         last: BaseException = first_exc
         end = "offline"
         try:
             while True:
-                left = budget - (_attempt_clock() - t0)
+                left = min(budget - (_attempt_clock() - t0), deadline - _attempt_clock())
                 if left <= 0:
                     raise last
                 _t0 = time.perf_counter()
@@ -538,11 +570,12 @@ class Upstream:
                     stats["connect_retries"] = stats.get("connect_retries", 0) + 1  # an attempt goes out
                 try:
                     response = await self._send_with_header_limit(
-                        self._build_scrubbed(method, url, headers, content, keep))
+                        self._build_scrubbed(method, url, headers, content, keep),
+                        deadline - _attempt_clock())
                     end = "recovered"
                     return response
                 except _PRE_WRITE_ERRORS as exc:
-                    if not _looks_offline(exc):
+                    if not _looks_offline(exc, httpx.URL(url).host):
                         end = "upstream"
                         raise
                     last = exc
@@ -552,6 +585,9 @@ class Upstream:
                 delay = min(delay * 2, _HOLD_MAX_DELAY_S)
         finally:
             if stats is not None:
+                age = HOST_WAKE_CLOCK.age()
+                if age is not None and 0 <= age <= HOST_WAKE_WINDOW_S:
+                    stats["network_hold_reason"] = "sleep"
                 stats["network_hold_s"] = _attempt_clock() - t0
                 stats["network_hold_end"] = end
 

@@ -24,6 +24,7 @@ import { closeSync, existsSync, fstatSync, mkdirSync, opendirSync, openSync, rea
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 
+import { rowCost } from "./gptcost.ts";
 import { TOOL_LIMIT_AT, TURN_STEER_AT } from "./routearm.ts";
 import { parseToolLimit, TOOL_LIMIT_ENV } from "./toollimit.ts";
 
@@ -31,6 +32,8 @@ export type JobState = "queued" | "queued(pressure)" | "running" | "done" | "fai
 export const FINAL: ReadonlySet<string> = new Set(["done", "failed", "killed", "timed_out(idle)", "timed_out(wall)", "killed(cost)"]);
 
 export type Spec = {
+	/** Count of stale repo notes skipped at spawn. Never the note text. */
+	notes_stale?: number;
 	task: string;
 	agent?: string;
 	kind?: "pi" | "xval";
@@ -44,7 +47,10 @@ export type Spec = {
 	timeout_s?: number;
 	idle_s?: number;
 	max_cost?: number;
+	/** Session file of the pi session that spawned the job (parentSessionOf). The arena view finds child jobs by it. */
 	parentSession?: string;
+	/** Session id of the pi session that spawned the job (parentSessionOf). */
+	parent_session_id?: string;
 	/** Spawn gates: the override reason that passed a refusal, and the git place of the cwd (xval review rounds). */
 	gate_override?: string;
 	/** Task class of an xval job (X2 or X3; X0 and X1 only with an override). */
@@ -84,6 +90,8 @@ export type Spec = {
 export type Usage = { turns: number; input: number; output: number; cost: number };
 
 export type Meta = {
+	/** Count of stale repo notes skipped at spawn. Never the note text. */
+	notes_stale?: number;
 	id: string;
 	state: JobState;
 	reason?: string;
@@ -108,6 +116,7 @@ export type Meta = {
 	last_tool?: string;
 	final_preview?: string;
 	parentSession?: string;
+	parent_session_id?: string;
 	parent_pid?: number;
 	owner?: string;
 	/** Bytes of events.jsonl already counted into usage (lets an adopter continue without a double count). */
@@ -126,7 +135,12 @@ export type Meta = {
 	notify_failed?: boolean;
 	/** `ps -o lstart=` of the child at spawn. A pid with another start time is a reused pid: not our job. */
 	pid_start?: string;
+	/** true after the done notice was handed to the notifier. The notifier can only HOLD it (NoticeGate in a run):
+	 *  this is no proof that the parent got the result. */
 	notified?: boolean;
+	/** Time (ms) the result really reached the parent session: the done notice was sent, or agent_wait or
+	 *  agent_result gave the result to the model (xval 9rgd). The agent inbox counts only this as delivered. */
+	delivered_at?: number;
 	/** Time the soft-cap message was written to steer.json (85 % of max_cost). */
 	soft_cap_at?: number;
 	/** Time the child wrote turn_steer.json (turn arm "turn-steer": the one turn-check message). */
@@ -435,6 +449,21 @@ export type Options = {
 	/** G1: runs git for the git_* fields (default runGit). Tests inject a failing or slow one. */
 	git?: GitRun;
 };
+
+/** Parent link of a new job: the session file and the session id of the spawning pi session. A missing value or a
+ *  failure gives no field; it never stops the spawn. The arena view (apex-router arena) reads both fields. */
+export function parentSessionOf(sm: { getSessionFile?: () => string | undefined; getSessionId?: () => string } | undefined): { parentSession?: string; parent_session_id?: string } {
+	const out: { parentSession?: string; parent_session_id?: string } = {};
+	try {
+		const file = sm?.getSessionFile?.();
+		if (typeof file === "string" && file) out.parentSession = file;
+	} catch { /* no session file: in-memory session */ }
+	try {
+		const id = sm?.getSessionId?.();
+		if (typeof id === "string" && id) out.parent_session_id = id;
+	} catch { /* no session id */ }
+	return out;
+}
 
 export const DEFAULT_ROOT = join(homedir(), ".apex-router", "pi-jobs");
 export const RESULT_CAP = 50_000;
@@ -765,6 +794,7 @@ export class JobManager {
 			timeout_s: spec.timeout_s ?? this.o.defaultTimeoutS, idle_s: spec.idle_s ?? this.o.defaultIdleS,
 			max_cost: spec.max_cost, max_depth: spec.maxDepth, session_id: `apexjob-${id}`, usage: { turns: 0, input: 0, output: 0, cost: 0 },
 			parentSession: spec.parentSession, parent_pid: process.pid, owner: this.self,
+			...(spec.parent_session_id !== undefined ? { parent_session_id: spec.parent_session_id } : {}),
 			...(spec.gate_override !== undefined ? { gate_override: spec.gate_override } : {}),
 			...(spec.xclass !== undefined ? { xclass: spec.xclass } : {}),
 			...(spec.repo !== undefined ? { repo: spec.repo } : {}),
@@ -780,6 +810,7 @@ export class JobManager {
 			...(spec.tool_arm !== undefined ? { tool_arm: spec.tool_arm } : {}),
 			...(spec.notes_arm !== undefined ? { notes_arm: spec.notes_arm } : {}),
 			...(spec.notes_n !== undefined ? { notes_n: spec.notes_n } : {}),
+			...(spec.notes_stale !== undefined ? { notes_stale: spec.notes_stale } : {}),
 			...(spec.pred_xclass !== undefined ? { pred_xclass: spec.pred_xclass } : {}),
 			...(spec.pred_test_oracle !== undefined ? { pred_test_oracle: spec.pred_test_oracle } : {}),
 			...(spec.pred_task_type !== undefined ? { pred_task_type: spec.pred_task_type } : {}),
@@ -1080,7 +1111,20 @@ export class JobManager {
 			} catch {
 				ok = false; // a failing notifier never breaks the monitor
 			}
-			this.write({ ...m, notified: ok || attempts >= 3, notify_attempts: attempts, ...(ok ? {} : attempts >= 3 ? { notify_failed: true } : {}) });
+			// a fresh read: onDone can have written delivered_at (the notice was sent at once)
+			this.write({ ...(this.read(m.id) ?? m), notified: ok || attempts >= 3, notify_attempts: attempts, ...(ok ? {} : attempts >= 3 ? { notify_failed: true } : {}) });
+		}
+	}
+
+	/** The result of an ended job reached the parent session: write delivered_at once. Only the managing writer
+	 *  writes; a running or unknown job gets no write. Never throws. */
+	markDelivered(id: string): void {
+		try {
+			const m = this.read(id);
+			if (!m || !this.manages(m) || !FINAL.has(m.state) || m.delivered_at !== undefined) return;
+			this.write({ ...m, delivered_at: this.o.now() });
+		} catch {
+			/* a failed mark leaves the job "not delivered": the inbox shows it (fail closed) */
 		}
 	}
 
@@ -1301,10 +1345,10 @@ export class JobManager {
  *  cell, n >= COST_ADVICE_MIN_N, no pooled threshold. Never changes max_cost. */
 export const COST_ADVICE_MIN_N = 8;
 export const AGENT_RUNS = join(homedir(), ".apex-router", "labels", "agent_runs.jsonl");
-export function costAdvice(rows: unknown[], agent: string, model: string | undefined, thinking: string | undefined): { n: number; p75?: number; p90?: number } {
+export function costAdvice(rows: unknown[], agent: string, model: string | undefined, thinking: string | undefined, homes?: string[]): { n: number; p75?: number; p90?: number } {
 	const xs = rows
 		.filter((r: any) => r && r.state === "done" && r.capped !== true && r.agent === agent && r.model === (model ?? null) && r.thinking === (thinking ?? null))
-		.map((r: any) => r.cost_usd)
+		.map((r: any) => rowCost(r, homes).cost) // D19: old GPT rows at the new estimate price (read time)
 		.filter((c: unknown): c is number => typeof c === "number" && c > 0)
 		.sort((a, b) => a - b);
 	if (xs.length < COST_ADVICE_MIN_N) return { n: xs.length };

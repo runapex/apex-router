@@ -22,9 +22,10 @@ Outside sources, in order (design section 4). A job is outside-labelled when it 
   outcome:xval  ``xval_first``: GO, NO-GO
   judge:gpt     ``outcome_out``, only when ``labeler_out`` is not the family of the model of the job
                 (the rule of ``route_bandit._same_judge``)
-An outside success: the first source of the job, in this order, says kept, GO or success.
+  outcome:pr    ``merge_ready``: true or false (Stash PR of the job; ``pr_outcomes``). Null (open PR) is no source.
+An outside success: the first source of the job, in this order, says kept, GO, success or merge_ready true.
 Graded reward (``reward``, report only; no gate uses it): outcome:xval gives 1.0 for a GO at review round 1, 0.5
-for a GO at round 2, else 0.0 (the chain must end in GO); outcome:git and judge:gpt give 1.0 or 0.0. Each arm
+for a GO at round 2, else 0.0 (the chain must end in GO); outcome:git, judge:gpt and outcome:pr give 1.0 or 0.0. Each arm
 shows the mean reward (``reward_mean``) and the median ``search_turns``.
 ``agree`` (each arm lever): of the jobs with an inside label and a judge:gpt label, the count where both are equal.
 
@@ -52,7 +53,7 @@ MIN_LABELLED = 10                    # L1 -> L2 gate (inside label, each arm)
 MIN_OUTSIDE = 30                     # L2 -> L3 gate (outside label, each arm)
 OUTSIDE_VALUES = ("kept", "reverted", "fixed_later")
 XVAL_VALUES = jr.XVAL_VERDICTS
-OUTSIDE_SOURCES = ("outcome:git", "outcome:xval", "judge:gpt")
+OUTSIDE_SOURCES = ("outcome:git", "outcome:xval", "judge:gpt", "outcome:pr")
 OUTSIDE_SOURCE = ",".join(OUTSIDE_SOURCES)
 LEDGER_NAME = "rsi_ledger.jsonl"
 
@@ -94,7 +95,7 @@ LEVERS = _levers()
 _FAMILY_RES = jr._FAMILY_RES
 # The outside judges, by exact model id, with their family. A judge that is not in this table never counts.
 # Why a table and not a pattern (xval n8sb, s8tx): two review rounds each found a string that a pattern let pass.
-OUTSIDE_JUDGES = {"it-entra-gpt-6.1-sol": "gpt"}
+OUTSIDE_JUDGES = {"it-entra-gpt-6.1-sol": "gpt", "it-entra-claude-sonnet-5-5": "claude"}
 _GUIDE_RE = re.compile(r"guide-v[0-9]{1,3}")
 
 
@@ -119,9 +120,14 @@ def _gpt(r: dict) -> bool:
     return r.get("outcome_out") in jr.OUTCOME_VALUES and outside_judge_ok(r.get("model"), r.get("labeler_out"))
 
 
-def _sources(r: dict) -> tuple[bool, bool, bool]:
-    """(git, xval, gpt): the outside sources of a row, in the order of the design."""
-    return r.get("git") in OUTSIDE_VALUES, r.get("xval_first") in XVAL_VALUES, _gpt(r)
+def _pr(r: dict) -> bool:
+    """An outcome:pr value: ``merge_ready`` is a bool (an open PR has null: no value)."""
+    return isinstance(r.get("merge_ready"), bool)
+
+
+def _sources(r: dict) -> tuple[bool, bool, bool, bool]:
+    """(git, xval, gpt, pr): the outside sources of a row, in the order of the design. outcome:pr is last."""
+    return r.get("git") in OUTSIDE_VALUES, r.get("xval_first") in XVAL_VALUES, _gpt(r), _pr(r)
 
 
 def _outside(r: dict) -> bool:
@@ -129,14 +135,16 @@ def _outside(r: dict) -> bool:
 
 
 def _outside_success(r: dict) -> bool | None:
-    """The first source of the row says kept, GO or success. None when the row has no outside source."""
-    git, xval, gpt = _sources(r)
+    """The first source of the row says kept, GO, success or merge_ready true. None when the row has no outside source."""
+    git, xval, gpt, pr = _sources(r)
     if git:
         return r["git"] == "kept"
     if xval:
         return r["xval_first"] == "GO"
     if gpt:
         return r["outcome_out"] == "success"
+    if pr:
+        return r["merge_ready"] is True
     return None
 
 
@@ -145,7 +153,7 @@ def reward(r: dict) -> float | None:
     outcome:xval: 1.0 for a GO at review round 1, 0.5 for a GO at round 2, else 0.0. The chain must end in GO
     (``xval_last``): a GO that a later round takes back is 0.0. Each other source: 1.0 or 0.0 as ``_outside_success``.
     None when the row has no outside source. Report only: no gate uses it."""
-    git, xval, _gpt_ok = _sources(r)
+    git, xval, _gpt_ok, _pr_ok = _sources(r)
     if xval and not git:
         g = _count(r.get("xval_go_round"))
         if r.get("xval_last") != "GO" or g not in (1, 2):
@@ -153,6 +161,12 @@ def reward(r: dict) -> float | None:
         return 1.0 if g == 1 else 0.5
     ok = _outside_success(r)
     return None if ok is None else (1.0 if ok else 0.0)
+
+
+def _usd(r: dict):
+    """cost_usd of a job_record row; an old GPT row at the D19 estimate price (read time)."""
+    from .gpt_cost import row_cost
+    return row_cost(r)[0]
 
 
 def _r(v, d=3):
@@ -163,8 +177,8 @@ def _arm_evidence(arm: str, rs: list[dict]) -> dict:
     lab = [r for r in rs if r.get("outcome") in jr.OUTCOME_VALUES]
     ok = [r for r in lab if r["outcome"] == "success"]
     bad = [r for r in lab if r["outcome"] != "success"]
-    cost = [r["cost_usd"] for r in rs if jr._is_num(r.get("cost_usd"))]
-    lab_cost = sum(r["cost_usd"] for r in lab if jr._is_num(r.get("cost_usd")))
+    cost = [_usd(r) for r in rs if jr._is_num(_usd(r))]
+    lab_cost = sum(_usd(r) for r in lab if jr._is_num(_usd(r)))
     ci = jr.wilson(len(ok), len(lab))
     src = [_sources(r) for r in rs]
     out = [r for r, s in zip(rs, src) if any(s)]
@@ -177,10 +191,11 @@ def _arm_evidence(arm: str, rs: list[dict]) -> dict:
         "ci": [round(ci[0], 3), round(ci[1], 3)] if ci else None,
         "cost_median": _r(jr._median(cost)),
         "cost_per_success": round(lab_cost / len(ok), 2) if ok else None,
-        "cost_not_success": round(sum(r["cost_usd"] for r in bad if jr._is_num(r.get("cost_usd"))), 2),
+        "cost_not_success": round(sum(_usd(r) for r in bad if jr._is_num(_usd(r))), 2),
         "outside": len(out),
         "outside_kept": sum(1 for r in out if r.get("git") == "kept"),
         "out_git": sum(1 for s in src if s[0]), "out_xval": sum(1 for s in src if s[1]), "out_gpt": sum(1 for s in src if s[2]),
+        "out_pr": sum(1 for s in src if s[3]),
         "outside_success": out_ok, "outside_success_share": _r(out_ok / len(out)) if out else None,
         "reward_n": len(rew), "reward_mean": _r(sum(rew) / len(rew)) if rew else None,
         "search_n": len(search), "search_turns_median": jr._median(search),
@@ -274,7 +289,7 @@ def _chains(rows: list[dict]) -> dict:
         n_max, widest = max(rounds, key=lambda x: (x[0], -jr._ts_ms(x[1])))
         last = widest.get("xval_last") if widest.get("xval_last") in XVAL_VALUES else None
         first = min(rs, key=lambda r: (jr._ts_ms(r), jr._key(r.get("id"))))
-        cost = sum(r["cost_usd"] for r in rs if jr._is_num(r.get("cost_usd")))
+        cost = sum(_usd(r) for r in rs if jr._is_num(_usd(r)))
         # xval cost (estimate from the proxy telemetry): the widest row joins all the xval jobs of the chain
         xusd = widest.get("xval_usd_est")
         xusd = xusd if jr._is_num(xusd) and xusd >= 0 else None
@@ -436,8 +451,8 @@ def format_status(rep: dict) -> str:
     else:
         lines.append("reward check: none")
     lines.append("report only: no route table changed. L1 < 10 labelled, L2 >= 10 labelled, L3-ready >= 30 outside for each arm. "
-                 "out = jobs with 1 or more outside sources; osucc = share where the first source (git, xval, gpt) says kept, GO "
-                 "or success. rew = mean graded reward (xval: GO at round 1 = 1.0, round 2 = 0.5, else 0.0; git, gpt: 1.0 or 0.0). "
+                 "out = jobs with 1 or more outside sources; osucc = share where the first source (git, xval, gpt, pr) says kept, GO, "
+                 "success or merge-ready. rew = mean graded reward (xval: GO at round 1 = 1.0, round 2 = 0.5, else 0.0; git, gpt, pr: 1.0 or 0.0). "
                  "search = median assistant turns before the first file change. same_judge is a flag only.")
     return "\n".join(lines)
 

@@ -856,3 +856,45 @@ test("xvalPiUsage: last summary line wins; bad numbers and codex lines give null
 	assert.equal(xvalPiUsage("log: " + ok), null);
 	assert.equal(xvalPiUsage(""), null);
 });
+
+// xval 9rgd P1-1: `notified` is also set when NoticeGate only holds the notice. delivered_at is set only when the
+// notice is really sent (or a tool gave the result to the model); the inbox prefers it.
+test("delivered_at: not set by a held notice, set by markDelivered, kept by the notified write", async () => {
+	const held = mgr({ onDone: () => {} }); // the gate held the notice: nothing sent
+	const a = held.m.spawn({ task: "mode:normal" });
+	await held.m.wait([a.id], 10_000);
+	held.m.tick();
+	assert.equal(held.m.read(a.id)!.notified, true);
+	assert.equal(held.m.read(a.id)!.delivered_at, undefined);
+	held.m.markDelivered(a.id);
+	const t = held.m.read(a.id)!.delivered_at!;
+	assert.ok(typeof t === "number" && t > 0);
+	held.m.markDelivered(a.id); // a second mark keeps the first time
+	assert.equal(held.m.read(a.id)!.delivered_at, t);
+	held.m.stop();
+
+	let mm: JobManager | null = null; // the notice is sent at once: onDone marks the job before the notified write
+	const sent = mgr({ onDone: x => mm!.markDelivered(x.id) });
+	mm = sent.m;
+	const b = sent.m.spawn({ task: "mode:normal" });
+	await sent.m.wait([b.id], 10_000);
+	sent.m.tick();
+	const r = sent.m.read(b.id)!;
+	assert.equal(r.notified, true);
+	assert.ok(typeof r.delivered_at === "number" && r.delivered_at > 0, "the notified write must keep delivered_at");
+	sent.m.stop();
+});
+
+test("markDelivered: no write for a running job, an unknown id, or a job of another manager", async () => {
+	const { m, root } = mgr({ pressure: () => "RED" });
+	const j = m.spawn({ task: "mode:normal" }); // queued: not final
+	m.markDelivered(j.id);
+	assert.equal(m.read(j.id)!.delivered_at, undefined);
+	m.markDelivered("20990101000000-none");
+	const m2 = new JobManager({ root, pressure: () => "GREEN", ownerAlive: () => true });
+	writeFileSync(join(root, j.id, "meta.json"), JSON.stringify({ ...m.read(j.id)!, state: "done" }));
+	m2.markDelivered(j.id);
+	assert.equal(m2.read(j.id)!.delivered_at, undefined);
+	m2.stop();
+	m.stop();
+});

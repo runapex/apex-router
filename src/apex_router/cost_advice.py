@@ -16,6 +16,8 @@ import os
 import sys
 from pathlib import Path
 
+from .gpt_cost import row_cost
+
 MIN_N = 8
 
 
@@ -40,7 +42,7 @@ def done_costs(rows, agent: str, model: str, thinking: str) -> list[float]:
             continue
         if (r.get("agent"), r.get("model"), r.get("thinking")) != (agent, model, thinking):
             continue
-        c = r.get("cost_usd")
+        c, _flag = row_cost(r)          # D19: old GPT rows at the new estimate price (read time only)
         if isinstance(c, (int, float)) and not isinstance(c, bool) and c > 0:
             out.append(float(c))
     return sorted(out)

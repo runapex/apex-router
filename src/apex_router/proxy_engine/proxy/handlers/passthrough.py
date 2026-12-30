@@ -184,6 +184,7 @@ async def handle(
         event.record_retry_arm(send_stats)  # v11: retry-action A/B arm, if it retried
         event.network_hold_ms = send_stats.get("network_hold_s", 0.0) * 1000.0  # v14
         event.network_hold_end = send_stats.get("network_hold_end")  # v14
+        event.network_hold_reason = send_stats.get("network_hold_reason")
         event.connect_backoff_ms = backoff_ms
         event.total_ms = (time.perf_counter() - t0) * 1000.0  # v13: arrival -> the raise
         telemetry.emit(event)
@@ -246,6 +247,7 @@ async def handle(
             event.record_retry_arm(send_stats)  # v11: retry-action A/B arm, if it retried
             event.network_hold_ms = send_stats.get("network_hold_s", 0.0) * 1000.0  # v14
             event.network_hold_end = send_stats.get("network_hold_end")  # v14
+            event.network_hold_reason = send_stats.get("network_hold_reason")
             event.connect_backoff_ms = send_stats.get("connect_backoff_s", 0.0) * 1000.0
             event.is_error = event.is_error or response.status_code >= 500
             event.upstream_rejected = response.status_code >= 400  # v8: any 4xx/5xx, is_error unchanged

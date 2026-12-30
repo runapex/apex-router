@@ -498,3 +498,83 @@ def test_codex_row_unchanged_and_old_rows_not_rewritten(ar, tmp_path):
     row = json.loads(lines[1])
     assert row["turns"] == 6 and row["turns_source"] == "codex calls" and row["xval_cost_units"] == 77.0
     assert row["cost_usd"] == 0.5 and row["cached"] == 50 and "cache_write" not in row
+
+
+# ---- G2: editable install check in collect ----------------------------------------------------
+
+def _venv(tmp_path, pth_target):
+    repo = tmp_path / "repo"
+    (repo / "src" / "apex_router").mkdir(parents=True)
+    site = repo / ".venv" / "lib" / "python3.12" / "site-packages"
+    site.mkdir(parents=True)
+    if pth_target is not None:
+        (site / "_editable_impl_apex_router.pth").write_text(f"{pth_target}\n")
+    mod = repo / "src" / "apex_router" / "agent_runs.py"
+    return repo, site, mod
+
+
+def test_editable_install_ok_gives_no_alert(ar, tmp_path):
+    repo, site, mod = _venv(tmp_path, None)
+    (site / "_editable_impl_apex_router.pth").write_text(f"{repo / 'src'}\n")
+    assert ar.editable_install_alert(prefix=repo / ".venv", module_file=mod, site_dirs=[site]) is None
+
+
+def test_editable_install_no_pth_gives_no_alert(ar, tmp_path):
+    repo, site, mod = _venv(tmp_path, None)
+    assert ar.editable_install_alert(prefix=repo / ".venv", module_file=mod, site_dirs=[site]) is None
+
+
+def test_editable_install_pth_to_worktree_alerts_with_fix(ar, tmp_path):
+    wt = tmp_path / "wt"
+    (wt / "src" / "apex_router").mkdir(parents=True)
+    repo, site, _ = _venv(tmp_path, wt / "src")
+    # G2: the .pth points to the worktree, so the running module comes from the worktree too
+    line = ar.editable_install_alert(prefix=repo / ".venv", module_file=wt / "src" / "apex_router" / "agent_runs.py",
+                                     site_dirs=[site])
+    assert line is not None and "\n" not in line
+    assert line.startswith("ALERT apex-router editable install")
+    assert f"printf '%s\\n' '{(repo / 'src').resolve()}' > '{site / '_editable_impl_apex_router.pth'}'" in line
+
+
+def test_editable_install_fix_command_restores_the_pth(ar, tmp_path):
+    import subprocess
+    wt = tmp_path / "wt"
+    (wt / "src" / "apex_router").mkdir(parents=True)
+    repo, site, mod = _venv(tmp_path, wt / "src")
+    line = ar.editable_install_alert(prefix=repo / ".venv", module_file=mod, site_dirs=[site])
+    subprocess.run(["sh", "-c", line.split("Fix: ", 1)[1]], check=True)
+    assert (site / "_editable_impl_apex_router.pth").read_text() == f"{(repo / 'src').resolve()}\n"
+    assert ar.editable_install_alert(prefix=repo / ".venv", module_file=mod, site_dirs=[site]) is None
+
+
+def test_editable_install_module_from_other_src_alerts(ar, tmp_path):
+    wt = tmp_path / "wt"
+    (wt / "src" / "apex_router").mkdir(parents=True)
+    repo, site, _ = _venv(tmp_path, tmp_path / "repo" / "src")
+    line = ar.editable_install_alert(prefix=repo / ".venv", module_file=wt / "src" / "apex_router" / "agent_runs.py",
+                                     site_dirs=[site])
+    assert line is not None and "unset PYTHONPATH" in line
+
+
+def test_editable_install_venv_outside_a_repo_compares_with_module(ar, tmp_path):
+    src = tmp_path / "pkg" / "src"
+    (src / "apex_router").mkdir(parents=True)
+    site = tmp_path / "venv" / "lib" / "site-packages"
+    site.mkdir(parents=True)
+    (site / "_editable_impl_apex_router.pth").write_text(f"import x\n{src}\n")
+    mod = src / "apex_router" / "agent_runs.py"
+    assert ar.editable_install_alert(prefix=tmp_path / "venv", module_file=mod, site_dirs=[site]) is None
+    (site / "_editable_impl_apex_router.pth").write_text(f"{tmp_path / 'other'}\n")
+    assert ar.editable_install_alert(prefix=tmp_path / "venv", module_file=mod, site_dirs=[site]) is not None
+
+
+def test_editable_install_check_never_raises(ar, tmp_path):
+    assert ar.editable_install_alert(site_dirs=[tmp_path / "missing"]) is None
+    assert ar.editable_install_alert(site_dirs=None, prefix=object()) is None
+
+
+def test_collect_writes_one_alert_line_on_stderr(ar, tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(ar, "editable_install_alert", lambda: "ALERT apex-router editable install: x. Fix: y")
+    assert ar.main(["collect", "--json"]) == 0
+    err = capsys.readouterr().err
+    assert err == "ALERT apex-router editable install: x. Fix: y\n"

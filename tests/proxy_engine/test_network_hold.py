@@ -4,6 +4,8 @@ every lid close killed the running background agents (ConnectError at each DarkW
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
+import json
 import socket
 import types
 
@@ -23,7 +25,15 @@ def _err(request, kind):
     os_err = {"dns": socket.gaierror(8, "nodename nor servname provided, or not known"),
               "refused": ConnectionRefusedError(61, "Connection refused"),
               "unreach": OSError(51, "Network is unreachable"),
-              "plain": None}[kind]
+              "plain": None, "wrapped_dns": None}[kind]
+    if kind == "wrapped_dns":
+        # httpcore can discard gaierror with `raise ConnectError(str(exc)) from None`.
+        # Live 2026-12-15 rows carry only ConnectError -> ConnectError and this text.
+        inner = httpx.ConnectError("[Errno 8] nodename nor servname provided, or not known")
+        inner.__suppress_context__ = True
+        e = httpx.ConnectError(str(inner), request=request)
+        e.__cause__ = inner
+        return e
     e = httpx.ConnectError("connect failed", request=request)
     e.__cause__ = os_err
     return e
@@ -47,16 +57,17 @@ class _Clock:
 @pytest.fixture
 def clock(monkeypatch):
     c = _Clock()
+    monkeypatch.setattr(up_mod, "_RESOLVED_HOSTS", set())
     monkeypatch.setattr(up_mod, "_attempt_clock", c)
     monkeypatch.setattr(up_mod, "asyncio", types.SimpleNamespace(sleep=c.sleep))
     monkeypatch.setattr(up_mod, "HOST_WAKE_CLOCK", types.SimpleNamespace(age=lambda: None))
     return c
 
 
-def _upstream(tmp_path, kinds, *, hold=180.0):
+def _upstream(tmp_path, kinds, *, hold=180.0, known=True):
     """Each call pops the next failure kind; an exhausted list = 200."""
     calls = {"n": 0}
-    todo = list(kinds)
+    todo = []
 
     def handler(request):
         calls["n"] += 1
@@ -68,6 +79,14 @@ def _upstream(tmp_path, kinds, *, hold=180.0):
                  upstream_network_hold_s=hold)
     up = Upstream(cfg)
     up._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    if known:
+        async def prime():
+            response = await up.send_stream("POST", "http://x/v1/messages",
+                                            headers=[], content=b"{}")
+            await response.aclose()
+        asyncio.run(prime())
+        calls["n"] = 0
+    todo.extend(kinds)
     return up, calls
 
 
@@ -87,6 +106,97 @@ def _send(up, path="/v1/messages", client_gone=None):
     return asyncio.run(run())
 
 
+@pytest.mark.parametrize("kind", ["dns", "wrapped_dns"])
+def test_unknown_dns_host_gets_normal_retries_but_no_hold(tmp_path, clock, kind):
+    """P3-1: no 180 s hold for a host that never answered; xval l8ug P2: the normal short retries stay."""
+    up, calls = _upstream(tmp_path, [kind] * 100, known=False)
+    _, stats, err = _send(up)
+    assert isinstance(err, httpx.ConnectError)
+    assert calls["n"] == up._cfg.upstream_connect_retries + 1
+    assert sum(clock.sleeps) < 30
+    assert "network_hold_s" not in stats
+
+
+@pytest.mark.parametrize("kind", ["dns", "wrapped_dns"])
+def test_first_request_after_start_survives_one_dns_error(tmp_path, clock, kind):
+    """xval l8ug P2: an empty known-host set after a restart must not turn one brief DNS error into a 502."""
+    up, calls = _upstream(tmp_path, [kind], known=False)
+    status, stats, err = _send(up)
+    assert err is None and status == 200
+    assert calls["n"] == 2
+    assert "network_hold_s" not in stats
+
+
+def test_hold_and_headers_share_270_seconds(tmp_path, clock, monkeypatch):
+    up, calls = _upstream(tmp_path, ["unreach"] * 21)
+    limits = []
+
+    async def wait_for(send, timeout):
+        limits.append(timeout)
+        return await send
+
+    monkeypatch.setattr(up_mod, "_wait_for", wait_for)
+    status, stats, err = _send(up)
+    assert err is None and status == 200
+    assert stats["network_hold_s"] == 165
+    assert limits[-1] <= 105  # 270 minus the hold, not a fresh 180-second wait
+
+
+@pytest.mark.parametrize("handler", ["passthrough", "shadow"])
+def test_awake_dns_hold_does_not_count_as_sleep(handler):
+    class AwakeHeld(_HeldThenFailed):
+        async def send_stream(self, *args, stats=None, **kwargs):
+            stats.update(network_hold_s=12.5, network_hold_end="offline",
+                         network_hold_reason="dns")
+            raise _err(httpx.Request("POST", "http://up/v1/messages"), "dns")
+
+    tel = _Tel()
+    if handler == "passthrough":
+        asyncio.run(passthrough.handle(_Req(), AwakeHeld(), tel))
+    else:
+        asyncio.run(shadow_h.handle(_Req(), AwakeHeld(), tel, None))
+    (ev,) = tel.ev
+    row = json.loads(ev.to_json())
+    assert row["network_hold_reason"] == ev.network_hold_reason
+    assert row["network_hold_reason"] == "dns"
+    assert not is_host_sleep_failure(row)
+
+
+def test_sleep_hold_reason_uses_the_wake_clock(tmp_path, clock, monkeypatch):
+    monkeypatch.setattr(up_mod, "HOST_WAKE_CLOCK", types.SimpleNamespace(age=lambda: 5.0))
+    up, _ = _upstream(tmp_path, ["plain"] * 3)
+    status, stats, err = _send(up)
+    assert err is None and status == 200
+    assert stats["network_hold_reason"] == "sleep"
+
+
+@pytest.mark.parametrize("header_s", [0.0, 180.0, 600.0])
+def test_stalled_headers_end_at_shared_deadline(tmp_path, clock, monkeypatch, header_s):
+    up, _ = _upstream(tmp_path, ["unreach"] * 21)
+    up._cfg = replace(up._cfg, upstream_header_timeout_s=header_s)
+    original_send = up._client.send
+
+    async def stalled_send(req, *, stream):
+        if clock.t >= 165:
+            await asyncio.sleep(0)  # the fake wait_for below cancels this coroutine
+        return await original_send(req, stream=stream)
+
+    up._client.send = stalled_send
+
+    async def wait_for(send, timeout):
+        if clock.t >= 165 and send.cr_code.co_name == "stalled_send":
+            send.close()
+            clock.t += timeout
+            raise TimeoutError
+        return await send
+
+    monkeypatch.setattr(up_mod, "_wait_for", wait_for)
+    _, stats, err = _send(up)
+    assert isinstance(err, up_mod.HeaderTimeout)
+    assert clock.t == 270
+    assert stats["network_hold_reason"] == "dns"
+
+
 def test_dns_failure_is_held_until_the_network_is_back(tmp_path, clock):
     up, calls = _upstream(tmp_path, ["dns"] * 7)          # 3 normal attempts fail, 4 held fail, 5th held = 200
     status, stats, err = _send(up)
@@ -95,6 +205,48 @@ def test_dns_failure_is_held_until_the_network_is_back(tmp_path, clock):
     assert stats["network_hold_s"] == pytest.approx(25.0)
     assert stats["connect_retries"] == 7                   # 2 normal + 5 held
     assert stats["network_hold_end"] == "recovered"
+
+
+def test_wrapped_dns_failure_is_held_after_the_wake_window(tmp_path, clock, monkeypatch):
+    monkeypatch.setattr(up_mod, "HOST_WAKE_CLOCK", types.SimpleNamespace(age=lambda: 216.933))
+    up, calls = _upstream(tmp_path, ["wrapped_dns"] * 7)
+    status, stats, err = _send(up)
+    assert err is None and status == 200 and calls["n"] == 8
+    assert stats["network_hold_end"] == "recovered"
+    assert stats["network_hold_s"] == pytest.approx(25.0)
+
+
+@pytest.mark.parametrize("text, want", [
+    ("[Errno 8] nodename nor servname provided, or not known", True),
+    ("[Errno -2] Name or service not known", True),
+    ("[Errno -3] Temporary failure in name resolution", True),
+    ("[Errno 61] Connection refused", False),
+    ("[Errno 8] unrelated error", False),
+    ("DNS lookup failed", False),
+    ("provider said: [Errno -2] Name or service not known", False),
+])
+def test_wrapped_dns_classification_is_narrow(clock, text, want):
+    up_mod._RESOLVED_HOSTS.add("x")
+    assert up_mod._looks_offline(httpx.ConnectError(text), "x") is want
+
+
+@pytest.mark.parametrize("path, hold, gone", [
+    ("/v1/files", 180.0, False),
+    ("/v1/messages", 0.0, False),
+    ("/v1/messages", 180.0, True),
+])
+def test_wrapped_dns_keeps_hold_safety_guards(tmp_path, clock, path, hold, gone):
+    up, calls = _upstream(tmp_path, ["wrapped_dns"] * 10, hold=hold)
+
+    async def client_gone():
+        return gone
+
+    _, stats, err = _send(up, path=path, client_gone=client_gone)
+    assert isinstance(err, httpx.ConnectError) and calls["n"] == 3
+    if gone:
+        assert stats["network_hold_end"] == "client_gone"
+    else:
+        assert "network_hold_s" not in stats
 
 
 def test_unreachable_errno_is_held(tmp_path, clock):
@@ -172,9 +324,9 @@ def test_hold_is_clamped_below_the_client_timeout(tmp_path, clock):
 
 @pytest.mark.parametrize("header_s, read_s, want", [
     (180.0, 600.0, 240.0),      # default: the 240 s clamp
-    (300.0, 600.0, 220.0),      # 600 - 70 - (300 + 10)
-    (600.0, 600.0, 0.0),        # no room: hold off
-    (0.0, 600.0, 0.0),          # header limit off -> the 600 s read limit -> no room
+    (300.0, 600.0, 240.0),      # shared deadline clips the header wait
+    (600.0, 600.0, 240.0),
+    (0.0, 600.0, 240.0),        # shared deadline also applies with header limit off
 ])
 def test_hold_budget_leaves_room_for_one_attempt(tmp_path, header_s, read_s, want):
     cfg = Config(home=tmp_path, upstream_network_hold_s=240.0, upstream_header_timeout_s=header_s,

@@ -148,7 +148,8 @@ def scan_jobs(jobs_dir: Path | None = None) -> list[dict]:
                 for f in {_norm(x) for x in _PATH.findall(ln)}:
                     per_file[f].update(cls)
         u = m.get("usage") if isinstance(m.get("usage"), dict) else {}
-        cost = u.get("cost") if isinstance(u.get("cost"), (int, float)) else None
+        from .gpt_cost import corrected_cost
+        cost = corrected_cost(m)[0] if isinstance(u.get("cost"), (int, float)) else None     # D19 read-time price
         out.append({"id": name, "agent": str(m.get("agent") or ""), "state": str(m.get("state") or ""),
                     "cost": cost, "files": sorted(files), "faults": dict(faults),
                     "per_file": {k: dict(v) for k, v in per_file.items()}})

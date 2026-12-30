@@ -21,8 +21,11 @@ Reward: ``rsi_core._outside_success(row)`` on the ``labels/job_record.jsonl`` ro
 Usage:  apex-router playbook list|find WORDS|show NAME [--case C] [--script]
         apex-router playbook add NAME --file F [--desc D] [--case C] [--words a,b]
         apex-router playbook note NAME TEXT
+        apex-router playbook seed --store DIR [--seed DIR]
         apex-router playbook run NAME [--case C] [-- ARGS]
         apex-router playbook index [--max-lines N]
+        apex-router playbook graph [--json]
+        apex-router playbook chain --from TYPE --to TYPE [--json]
         apex-router playbook report [--days N]
         apex-router playbook mine [--days N] [--min N] [--top N] [--show K]
 Each command takes ``--json``.
@@ -54,6 +57,24 @@ DESC_MAX = 120
 EXTS = (".sh", ".py")
 DEFAULT_CASE = "default"
 USES_NAME = "playbook_uses.jsonl"
+
+# Entry-level declarations apply to every case. Missing fields keep legacy entries valid.
+ARTIFACT_TYPES = frozenset({
+    "text", "json", "file", "script", "pr", "pr-status", "ci-status", "jira-ticket", "worktree", "diff",
+    "test-result", "gate-result", "review-result", "commit", "report", "model-list", "session-stats",
+    "deployment", "traffic", "policy", "pr-id", "review-bundle",
+})
+SYSTEMS = frozenset({
+    "local", "git", "stash", "jenkins", "jira", "avenger", "thor", "pce", "ven", "dev-box", "pi",
+    "apex-router", "confluence", "ollama", "azure", "github", "vcenter",
+})
+AUTH = frozenset({"none", "ssh", "stash-token", "jenkins-token", "jira-token", "api-key", "bearer-token",
+                  "basic", "sso", "entra"})
+EFFECTS = frozenset({"read", "write-local", "write-remote"})
+XCLASSES = frozenset({"X0", "X1", "X2", "X3"})
+TYPED_LISTS = {"inputs": ARTIFACT_TYPES, "outputs": ARTIFACT_TYPES, "systems": SYSTEMS,
+               "auth": AUTH, "effects": EFFECTS}
+TYPED_FIELDS = (*TYPED_LISTS, "xclass")
 
 
 class PlaybookError(Exception):
@@ -133,8 +154,32 @@ def _now_iso() -> str:
 
 # ---- read the store ------------------------------------------------------------------------------------------------
 
+def _validate_metadata(e: dict) -> None:
+    for field, allowed in TYPED_LISTS.items():
+        if field not in e:
+            continue
+        values = e[field]
+        if (not isinstance(values, list) or any(not isinstance(v, str) or v not in allowed for v in values)
+                or len(set(values)) != len(values)):
+            raise PlaybookError(f"{field} must be a list of unique values from: {', '.join(sorted(allowed))}")
+    if "xclass" in e and (not isinstance(e["xclass"], str) or e["xclass"] not in XCLASSES):
+        raise PlaybookError("xclass must be X0, X1, X2 or X3")
+
+
+def _metadata(e: dict) -> dict:
+    return {k: e[k] for k in TYPED_FIELDS if k in e}
+
+
+def _scope(e: dict) -> str:
+    return "".join(f" {k}={','.join(sorted(e[k])) or '-'}" for k in ("systems", "effects") if k in e)
+
+
 def _valid_entry(e, name: str) -> bool:
     if not isinstance(e, dict) or e.get("name") != name or not isinstance(e.get("desc"), str):
+        return False
+    try:
+        _validate_metadata(e)
+    except PlaybookError:
         return False
     cases = e.get("cases")
     if not isinstance(cases, dict) or not cases:
@@ -212,7 +257,7 @@ def cmd_list() -> dict:
     for u in _read_uses():
         counts[u["name"]] = counts.get(u["name"], 0) + 1
     rows = [{"name": e["name"], "desc": e["desc"], "cases": sorted(e["cases"]), "runs": counts.get(e["name"], 0),
-             "updated": e.get("updated")} for e in entries]
+             "updated": e.get("updated"), **_metadata(e)} for e in entries]
     return {"entries": rows, "skipped": skipped}
 
 
@@ -249,7 +294,7 @@ def cmd_show(name: str, case: str | None = None, script: bool = False) -> dict:
         cases[c] = {"file": v["file"], "desc": v.get("desc") or "",
                     "version": version_of(p) if p.is_file() else None}
     res = {"name": name, "desc": e["desc"], "words": e.get("words") or [], "cases": cases,
-           "created": e.get("created"), "updated": e.get("updated"), "notes": notes(name)}
+           "created": e.get("created"), "updated": e.get("updated"), "notes": notes(name), **_metadata(e)}
     if script:
         c = case or DEFAULT_CASE
         if c not in e["cases"]:
@@ -259,8 +304,12 @@ def cmd_show(name: str, case: str | None = None, script: bool = False) -> dict:
     return res
 
 
-def cmd_add(name: str, file: str, desc: str | None = None, case: str | None = None,
-            words: str | None = None) -> dict:
+def _add_check(name: str, file: str, desc: str | None, case: str | None, words: str | None,
+               metadata: dict) -> tuple[str, Path, dict | None]:
+    """All checks of `cmd_add` that come before its first write. `seed` runs them for each entry first (xval 1qij P2)."""
+    if set(metadata) - set(TYPED_FIELDS):
+        raise PlaybookError("unknown metadata field")
+    _validate_metadata(metadata)
     _check_name(name)
     c = _check_name(case or DEFAULT_CASE, "case name")
     src = Path(file)
@@ -268,21 +317,42 @@ def cmd_add(name: str, file: str, desc: str | None = None, case: str | None = No
         raise PlaybookError("script file must end in .sh or .py")
     if not src.is_file():
         raise PlaybookError("script file not found")
-    if desc is not None and (len(desc) > DESC_MAX or "\n" in desc):
+    if desc is not None and (not isinstance(desc, str) or len(desc) > DESC_MAX or "\n" in desc):
         raise PlaybookError(f"desc must be one line of {DESC_MAX} characters or fewer")
-    data = src.read_bytes()
+    if words is not None and not isinstance(words, str):
+        raise PlaybookError("words must be one comma-separated string")
     d = entry_dir(name)
-    now = _now_iso()
     try:
         e = load(name)
-        created = False
     except PlaybookError:
         if _meta_file(d, "entry.json").exists():
             raise
         if not desc:
             raise PlaybookError("a new entry needs --desc")
+        e = None
+    _case_file(d, f"{c}{src.suffix}")
+    old = (e or {}).get("cases", {}).get(c)
+    if old:
+        op = _case_file(d, old["file"])
+        if op.is_file() and op.read_bytes() != src.read_bytes():   # cmd_add archives the old file (xval ryl6 P2)
+            _inside(d, d / "old" / f"{old['file']}.{version_of(op)}")
+    return c, src, e
+
+
+def cmd_add(name: str, file: str, desc: str | None = None, case: str | None = None,
+            words: str | None = None, *, metadata: dict | None = None) -> dict:
+    metadata = {} if metadata is None else metadata
+    c, src, loaded = _add_check(name, file, desc, case, words, metadata)
+    data = src.read_bytes()
+    d = entry_dir(name)
+    now = _now_iso()
+    if loaded is not None:
+        e = loaded
+        created = False
+    else:
         e = {"name": name, "desc": desc, "words": [], "cases": {}, "created": now}
         created = True
+    e.update(metadata)
     variant = c != DEFAULT_CASE
     if desc and (created or not variant):
         e["desc"] = desc
@@ -312,6 +382,55 @@ def cmd_add(name: str, file: str, desc: str | None = None, case: str | None = No
     _atomic_write(d / "entry.json", (json.dumps(e, indent=2, sort_keys=True) + "\n").encode())
     return {"name": name, "case": c, "file": new_file, "version": version_of(d / new_file),
             "old_version": old_version, "kept_old": kept is not None, "created": created}
+
+
+SEED_DIR = Path(__file__).resolve().parent / "playbook_seed"
+
+
+def cmd_seed(store: str, seed_dir: str | None = None) -> dict:
+    """Register the repo seed procedures with all typed fields in the store `store`. Check all before a write."""
+    if not store:
+        raise PlaybookError("seed needs --store")
+    sd = Path(seed_dir) if seed_dir else SEED_DIR
+    try:
+        spec = json.loads((sd / "seed.json").read_text())
+    except (OSError, ValueError) as ex:
+        raise PlaybookError(f"bad seed.json ({type(ex).__name__})")
+    items = spec.get("entries") if isinstance(spec, dict) else None
+    if not isinstance(items, list) or not items:
+        raise PlaybookError("seed.json has no entries")
+    plan = []
+    for it in items:
+        if not isinstance(it, dict) or not isinstance(it.get("file"), str) or not isinstance(it.get("desc"), str):
+            raise PlaybookError("bad seed entry")
+        _check_name(it.get("name"))
+        meta = {k: it[k] for k in TYPED_FIELDS if k in it}
+        if set(meta) != set(TYPED_FIELDS):
+            raise PlaybookError(f"seed entry {it['name']} must declare all typed fields")
+        _validate_metadata(meta)
+        if not it["desc"] or len(it["desc"]) > DESC_MAX or "\n" in it["desc"]:
+            raise PlaybookError(f"seed entry {it['name']}: desc must be one line of 1 to {DESC_MAX} characters")
+        src = _inside(sd, sd / it["file"])
+        if src.is_symlink() or not src.is_file() or src.suffix not in EXTS:
+            raise PlaybookError(f"seed entry {it['name']}: bad script file")
+        plan.append((it, src, meta))
+    old = os.environ.get("APEX_PLAYBOOK_DIR")
+    os.environ["APEX_PLAYBOOK_DIR"] = str(Path(store).expanduser())
+    try:
+        # Every cmd_add rule for every entry before the first write (xval 1qij P2).
+        for it, src, meta in plan:
+            try:
+                _add_check(it["name"], str(src), it["desc"], None, it.get("words"), meta)
+            except PlaybookError as ex:
+                raise PlaybookError(f"seed entry {it['name']}: {ex}") from None
+        rows = [cmd_add(it["name"], str(src), it["desc"], None, it.get("words"), metadata=meta)
+                for it, src, meta in plan]
+    finally:
+        if old is None:
+            os.environ.pop("APEX_PLAYBOOK_DIR", None)
+        else:
+            os.environ["APEX_PLAYBOOK_DIR"] = old
+    return {"store": str(Path(store).expanduser()), "entries": rows}
 
 
 def cmd_note(name: str, text: str) -> dict:
@@ -397,7 +516,7 @@ def cmd_index(max_lines: int = 40) -> dict:
     # the most used entries get the lines; the order of the lines is by name, so a new run does not change the text
     entries.sort(key=lambda e: (-counts.get(e["name"], 0), e["name"]))
     keep = sorted(entries[:n], key=lambda e: e["name"])
-    lines = [f"{e['name']}: {e['desc']} [{', '.join(sorted(e['cases']))}]" for e in keep]
+    lines = [f"{e['name']}: {e['desc']} [{', '.join(sorted(e['cases']))}]" + _scope(e) for e in keep]
     return {"lines": lines, "total": len(entries), "skipped": skipped}
 
 
@@ -558,10 +677,19 @@ def _fmt(cmd: str, res: dict) -> str:
     if cmd == "find":
         out = [f"{h['name']}: {h['desc']} [{', '.join(h['cases'])}] score={h['score']}" for h in res["hits"]]
         return "\n".join(out) if out else "no match"
+    if cmd == "graph":
+        out = [f"{n['id']} ({n['kind']})" for n in res["nodes"]]
+        out += [f"{e['source']} --{e['kind']}--> {e['target']}" for e in res["edges"]]
+        out.append(f"nodes={len(res['nodes'])} edges={len(res['edges'])} skipped={res['skipped']}")
+        return "\n".join(out)
+    if cmd == "chain":
+        return " -> ".join(res["scripts"]) if res["found"] else "no chain"
     if cmd == "show":
         if "script" in res:
             return res["script"].rstrip("\n")
         out = [f"{res['name']}: {res['desc']}", f"words: {', '.join(res['words'])}"]
+        for field, value in _metadata(res).items():
+            out.append(f"{field}: {', '.join(value) if isinstance(value, list) else value}")
         for c, v in res["cases"].items():
             out.append(f"case {c}: {v['file']} version={v['version']} {v['desc']}".rstrip())
         out += ["notes:"] + [f"  {n}" for n in res["notes"]] if res["notes"] else []
@@ -571,6 +699,8 @@ def _fmt(cmd: str, res: dict) -> str:
         return s + (f" (old {res['old_version']} kept in old/)" if res["kept_old"] else "")
     if cmd == "note":
         return f"{res['name']}: {res['note']}"
+    if cmd == "seed":
+        return "\n".join([_fmt("add", r) for r in res["entries"]] + [f"store: {res['store']}"])
     if cmd == "index":
         return "\n".join(res["lines"])
     if cmd == "report":
@@ -606,6 +736,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--desc")
     p.add_argument("--case")
     p.add_argument("--words")
+    for field in TYPED_LISTS:
+        p.add_argument(f"--{field}", help=f"comma-separated {field}; empty text clears the list")
+    p.add_argument("--xclass", choices=sorted(XCLASSES))
+    p = sub.add_parser("seed", help="register the repo seed procedures with typed fields in a given store")
+    p.add_argument("--store", required=True, help="store folder (the seed never uses the default store)")
+    p.add_argument("--seed", help="seed folder (default: playbook_seed in the package)")
     p = sub.add_parser("note", help="add one dated note line")
     p.add_argument("name")
     p.add_argument("text", nargs="+")
@@ -614,6 +750,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--case")
     p = sub.add_parser("index", help="one line for each entry (the most used entries, in name order)")
     p.add_argument("--max-lines", type=int, default=40)
+    sub.add_parser("graph", help="derive script, skill, artifact and system nodes from local files")
+    p = sub.add_parser("chain", help="find a shortest executable artifact path; do not run it")
+    p.add_argument("--from", dest="from_type", required=True, choices=sorted(ARTIFACT_TYPES))
+    p.add_argument("--to", dest="to_type", required=True, choices=sorted(ARTIFACT_TYPES))
     p = sub.add_parser("report", help="runs, exit 0 share, characters saved, outside result")
     p.add_argument("--days", type=float)
     p = sub.add_parser("mine", help="inline scripts and helpers that the sessions wrote again: candidates for `add`")
@@ -637,11 +777,21 @@ def main(argv: list[str] | None = None) -> int:
         elif a.cmd == "show":
             res = cmd_show(a.name, a.case, a.script)
         elif a.cmd == "add":
-            res = cmd_add(a.name, a.file, a.desc, a.case, a.words)
+            metadata = {k: [v.strip() for v in getattr(a, k).split(",") if v.strip()]
+                        for k in TYPED_LISTS if getattr(a, k) is not None}
+            if a.xclass is not None:
+                metadata["xclass"] = a.xclass
+            res = cmd_add(a.name, a.file, a.desc, a.case, a.words, metadata=metadata)
+        elif a.cmd == "seed":
+            res = cmd_seed(a.store, a.seed)
         elif a.cmd == "note":
             res = cmd_note(a.name, " ".join(a.text))
         elif a.cmd == "index":
             res = cmd_index(a.max_lines)
+        elif a.cmd in ("graph", "chain"):
+            from .playbook_graph import build_graph, find_chain
+            graph = build_graph()
+            res = graph if a.cmd == "graph" else find_chain(graph, a.from_type, a.to_type)
         elif a.cmd == "mine":
             res = cmd_mine(a.days, a.min_calls, a.top, a.show)
         else:

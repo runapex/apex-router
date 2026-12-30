@@ -12,6 +12,95 @@ There are two layers, usable independently or together:
 | **Proxy wiring** | `integrations/pi/models.json` | Points pi's `anthropic` + `moonshotai` providers at the apex-router proxy (`:8788`). pi always speaks its normal API; apex-router measures and can re-route underneath. |
 | **Per-task router** | `integrations/pi/apex-route.ts` | A pi extension that switches the active model per task, by inline cue (`>>local …`) or sticky command (`/apex-route …`). |
 
+## Model-call errors (W2)
+
+Pi keeps failed attempts in session history, including attempts that it retries successfully.
+Do not count every `stopReason: error` as a failed turn.
+Run `python3 scripts/w2_model_errors.py` from the checkout to read errors, retry markers, and proxy telemetry.
+A `context_edit` with `replacement: null` marks retry preparation.
+The next assistant message before a user message proves a retry attempt.
+The proxy's `apex upstream unreachable` response covers both connect failures and header timeouts.
+Check `error_cause` and `transport_detail` before changing retry settings.
+The network hold recognizes wrapped OS resolver messages after the host wake window ends.
+A DNS error can start a hold only after that host returned response headers in this process.
+An unknown host fails on its first DNS error, including errors near a wake.
+All connect retries, hold delays, and response-header waits share one 270-second budget.
+Each response-header wait uses the remaining budget, even when `APEX_HEADER_TIMEOUT` is off.
+The completion-path check and client-disconnect check stay active.
+The proxy does not replay a failed response stream.
+
+| Field or limit | Value | Meaning |
+|---|---|---|
+| Total pre-header budget | 270 s | Leaves 30 s before pi's 300 s idle limit |
+| `network_hold_reason` | `sleep` | The host wake clock records a recent wall clock jump |
+| `network_hold_reason` | `dns` | The host stays awake during the network hold |
+| Legacy hold row | Reason absent | Keeps the previous sleep classification |
+
+Awake DNS holds do not count as host sleep failures.
+See [W2 evidence and proposals](research/W2-model-call-errors.md) for the error inventory and timeout proposal.
+
+## Owner STOP tool gate
+
+`integrations/pi/apex-stop.ts` blocks every new tool call after an owner STOP.
+It uses machine state, not the model summary.
+The gate has no environment switch.
+
+| Input or event | Result |
+|---|---|
+| Owner text contains only `stop`, `halt`, `pause`, or `stop now` | STOP becomes active. Case and punctuation do not matter. |
+| Next non-empty typed or RPC owner prompt | STOP clears, unless the prompt is another STOP. An image-only owner prompt also clears STOP. |
+| Extension input, automatic continuation, tool result, or job completion | STOP stays active. |
+| Compaction, `/reload`, or `/resume` | STOP stays active for that session. |
+| A new session or a child session | The session has its own STOP state. |
+| Any tool call while stopped | Pi returns `Owner STOP active: wait for a new owner message.` |
+
+The extension stores state in an `apex-owner-stop` custom entry.
+It also stores state in `~/.apex-router/stop/<session>.json` with mode `0600`.
+It uses the newest record after reload or resume.
+A damaged record blocks tools until a new owner prompt writes valid state.
+Tree navigation does not clear the session-wide state.
+Slash commands do not count as new owner prompts because Pi handles them before the input hook.
+
+The compaction ledger adds `STOP active` to its pinned block without an item budget.
+The STOP extension also adds this block to built-in compaction summaries in model context.
+It does not change the saved built-in summary.
+The custom entry and state file keep the gate active independently of summary text.
+
+WARNING: STOP does not cancel a tool call that already passed tool preflight.
+Jobs started before STOP keep running.
+The extension reports known job ids without a tool call.
+Job completion messages do not clear STOP.
+New job calls remain blocked.
+
+1. Load `apex-stop.ts` before extensions that transform or handle input.
+2. Use `./install.sh --pi-integration` for a fresh installation.
+3. Use `pi -e integrations/pi/apex-stop.ts` for a single-session test.
+4. Send `STOP!` as an owner prompt.
+5. Make sure the status shows `STOP active`.
+6. Send a new owner prompt when work can start again.
+
+For an existing installation, make sure STOP loads before other input handlers.
+Use CLI extension paths in that order if the installed extension order is unknown.
+This change does not edit `~/.pi/agent/settings.json` during development.
+The installer uses Pi's normal `pi install` command when the owner runs it.
+
+CAUTION: A storage failure can prevent STOP recovery after process exit.
+1. Keep the session open if Pi reports a state-store failure.
+2. Correct the storage problem before reload or resume.
+3. Send `STOP` again to save the state in both stores.
+
+Run the TypeScript tests with a temporary HOME:
+
+```bash
+home=$(mktemp -d)
+HOME="$home" node --test integrations/pi/tests/*.test.ts
+result=$?
+rm -rf "$home"
+exit "$result"
+```
+
+`integrations/pi/tests/stop.test.ts` covers input sources, tool blocking, private storage, session recovery, compaction, and existing jobs.
+
 ## 1. Prerequisites
 
 - pi installed (`pi --version`).
@@ -407,17 +496,83 @@ Those units read `ornith.env` at startup — no plist edits required.
 
 ## 3b. STE format, hang guard and sub-agents
 
-`install.sh --pi-integration` installs three more extensions. Each one is independent.
+`install.sh --pi-integration` installs these extensions. Each one is independent.
 
 | Extension | Function | Off |
 |---|---|---|
-| `apex-ste.ts` | Adds the ASD-STE100 rules to the system prompt (see `docs/STE.md`). `/ste` shows them. | `APEX_STE=0` |
+| `apex-ste.ts` | Adds STE and D21 C-narrow rules. Blocks posting without the required evidence. `/ste` shows STE. | `APEX_STE=0` disables STE only. |
 | `apex-hangguard.ts` | Changes bash calls that can hang (see below). Log: `~/.apex-router/pi-hangguard/YYYY-MM-DD-<pid>.jsonl` (no command text, 14 days). | `APEX_HANGGUARD=0`, or `# apex-hangguard: off` in one command |
 | `apex-coldmask.ts` | After a long gap, puts a short stub on old long tool results (see "Cold mask" below). | `APEX_COLDMASK=0` |
 | `apex-agents.ts` | Tools `agent_spawn`, `agent_status`, `agent_wait`, `agent_cancel`, `agent_result`, and `/agents`. | remove the package |
 | `apex-toollimit.ts` | Cuts a long bash result to head, tail and a file path (see "Tool output limit"). Log: `~/.apex-router/pi-toollimit/YYYY-MM-DD-<pid>.jsonl` (counts only, 14 days). | off by default; on with `APEX_TOOL_LIMIT=<N>` (N ≥ 2000) |
+| `apex-maskedpipe.ts` | Warns when a bash pipeline exits 0 but output starts with an error marker (see "Masked pipeline warning"). Blocks a piped test run that chains to git commit, push or merge, and warns after a run with no tests (see "False-green guards"). | `APEX_MASKED_PIPE_WARN=0` |
 | `apex-playbook.ts` | Adds the index of the playbook store to the system prompt (section `playbooks`; see "Playbook store"). `/playbooks` shows it. | `APEX_PLAYBOOK=0` |
 | `apex-filter.ts` | Opt-in, not in `install.sh`. Rewrites a final report that needs your decision, so the decision comes first (see "Message filter" below). `/filter`. | off by default; `APEX_MSG_FILTER=0` |
+
+### C-narrow autonomy (D21)
+
+The session prompt and builtin coordinator use the same C-narrow block from `integrations/pi/lib/c-narrow.ts`.
+`apex-ste.ts` adds the session block at `before_agent_start` and checks bash calls at `tool_call`.
+`APEX_STE=0` does not disable C-narrow rules or the posting guard.
+
+| Rule | Action |
+|---|---|
+| R-a | Run X0 and X1 without a question. Report X1 writes. |
+| R-b | Use `apex-router post-comment` after an unused same-session xval GO with matching `DRAFT-SHA256` and `TARGET`. Record the job id. |
+| R-c | Write Jira and Confluence text to a draft file. Stop for the owner. Never post. |
+| R-d | Do not auto-pick an option. Collect open questions. Ask one batch at task end. |
+| R-e | Stop and ask before push, merge, approve, delete or deploy. |
+
+The PR merge gate and approved-PR scope lock in `~/.pi/agent/AGENTS.md` stay unchanged and win over C-narrow.
+
+| Visible bash request | Guard result |
+|---|---|
+| POST, PUT, PATCH or DELETE to Stash REST paths | Block with R-b. Use `apex-router post-comment` for a PR comment. |
+| POST, PUT, PATCH or DELETE to Jira or Confluence REST paths | Block with R-c. Keep text in a draft file. |
+| POST to `/rest/api/2/search` or `/rest/api/latest/search` on Jira | Allow the JQL read. Other write methods stay blocked. |
+| GET or HEAD | Allow. |
+| `wget -T 10 -d URL` | Allow the read. `-T` sets timeout. `-d` sets debug. |
+| Literal `echo curl ...` or a local draft command | Allow. |
+| An unrelated request beside a REST GET | Allow. The guard checks each request separately. |
+
+1. Write the Stash comment to a JSON draft file with a nonempty string field `text`.
+2. Start `agent_spawn` with `agent=xval` and `xclass=X2` after the draft write ends.
+3. Set `DRAFT-SHA256: <sha256 of the exact payload>` on a separate line in the xval task.
+4. Set `TARGET: <PR comments path>` on a separate line in the xval task.
+5. Get the xval result with `agent_wait`.
+6. Keep the draft unchanged after the xval starts.
+7. Run `apex-router post-comment --draft FILE --target PATH --xval JOB_ID` after `VERDICT: GO`.
+8. Record the xval job id in the task report.
+
+`apex-ste.ts` sets `PI_SESSION_ID` from the active pi session for the posting command.
+The command reads the draft once and hashes and sends those same bytes.
+The command reads `meta.json` and `result.md` from `$APEX_HOME/pi-jobs`, or `~/.apex-router/pi-jobs` by default.
+The specified job must be an xval in this session with state `done`.
+Its start time must be strictly after the draft file modification and change times.
+Its end time must not precede its start time or be in the future.
+The final nonempty result line must be exactly `VERDICT: GO`.
+The task must contain exactly one matching `DRAFT-SHA256` line and one matching `TARGET` line.
+The target must be an exact `/rest/api/1.0/projects/P/repos/R/pull-requests/1/comments` path.
+The command resolves the draft folder once (macOS `/tmp` is a link), then refuses a symlinked draft file, job evidence, ledger files and ledger folders. It refuses `APEX_STASH_URL`; the Stash host comes from `~/.apex-router/hosts.json`. The guard blocks `post-comment` with a `PI_SESSION_ID=`, `APEX_HOME=` or `APEX_STASH_URL=` prefix, `env` or `export` (xval n6ym P2).
+It uses the `stash` origin from `src/apex_router/hosts.py`.
+It uses `STASH_ACCESS_TOKEN` from the environment or `~/.bash_profile` in an Authorization header, never in argv.
+It refuses HTTP redirects.
+
+WARNING: A failed or uncertain POST uses its GO. Do not retry with the same job.
+
+The command records hash, target, job and time in `$APEX_HOME/posts/used.jsonl` before sending.
+The default ledger path is `~/.apex-router/posts/used.jsonl`.
+A file lock protects the check and record from concurrent posts.
+Each job permits one POST, including after an extension or command restart.
+A validation failure before the ledger record does not use the GO.
+
+The guard never reads approval evidence or authorizes a direct shell write.
+It checks visible clients inside shell commands, functions, `eval`, `watch`, command substitutions and `xargs`.
+It handles common combined curl flags, URL globs and client-specific method flags.
+Different services with the same REST paths can receive a false block.
+Hidden scripts, dynamically constructed URLs and other clients remain outside this guard; it is not a sandbox.
+The prompt rules still apply to those commands.
+The guard does not add automatic approval for any R-e action.
 
 Hang guard rules:
 
@@ -499,6 +654,144 @@ Log: `~/.apex-router/pi-coldmask/YYYY-MM-DD-<pid>.jsonl`. Mode 0600. Files older
 | `tokens_before` | context tokens before the mask |
 
 Test: `node --test integrations/pi/tests/coldmask.test.ts`.
+
+### Compaction ledger: type budgets, facts file, cold start
+
+`apex-compact.ts` adds a pinned block to each compaction summary. The block comes from a ledger of the session text, not from the summary model.
+Measured on 65 compactions (2026-12): the summary model missed 1 or more rules in 63 %, a NO-GO in 54 % and ids in 74 %.
+The ledger was at its cap in 34 of 65. A replay of 178 stored compactions showed what the old cap dropped:
+
+| Dropped type | Items | Note |
+|---|---|---|
+| id (active) | 1,670 | lost; no copy |
+| nogo (closed) | 885 | lost; no copy |
+| rule (active), nogo (open), error | 0 | the largest kept rule set was 1,910 tokens, open NO-GO 1,071 tokens |
+
+The old cap dropped rules after ids and open NO-GO after ids. Rules plus open NO-GO came to 2,981 of 3,000 tokens in one session.
+
+Cap rules (C1):
+
+| Class | Items | Budget | Env |
+|---|---|---|---|
+| protected | active rules, open NO-GO, the latest error | never dropped from the ledger | - |
+| protected in the pinned block | the latest error, then rules and open NO-GO, newest first | 12,000 tokens (hard ceiling) | `APEX_COMPACT_PROTECTED_TOKENS` (minimum 1,000) |
+| id | active ids (sha, EYE key, job id, #PR) | 1,200 tokens | `APEX_COMPACT_LEDGER_ID_TOKENS` |
+| closed | retired and done rules, closed NO-GO, done ids | 400 tokens | `APEX_COMPACT_LEDGER_CLOSED_TOKENS` |
+| whole ledger | closed first, then ids, oldest first | 3,000 tokens | `APEX_COMPACT_LEDGER_TOKENS` |
+
+The ledger can be over the whole cap when the protected items alone are over it. The pinned block cannot: a test with 1,400 long rules gave a block of 218,016 tokens before the ceiling.
+
+Protected ceiling (xval mgmj P2):
+
+1. The pinned block shows protected items up to the ceiling. The first item that does not fit and all older items are over. At the exact ceiling no item is over.
+2. The items over the ceiling stay active in the ledger. A later compaction can show them again, and `forget R<n>` still ends them.
+3. The items over the ceiling go to the facts file. The section `### Over the pinned ceiling` gives their count and a `grep` line.
+4. When the facts file is off or the write fails, the block keeps the newest protected items. The count line then says that the items are not in a file.
+
+Facts write failure (xval mgmj P1): the dropped items go back to the ledger. Then only the whole-ledger cap applies (the cap rule before C1). Items over the whole cap still drop, oldest first.
+
+Telemetry fields:
+
+| Field | Meaning |
+|---|---|
+| `ledger_dropped`, `ledger_dropped_by` | dropped items (count, count for each type) |
+| `ledger_protected_tokens` | tokens of all protected items in the ledger |
+| `facts_added`, `facts_error` | new lines in the facts file; true when the write failed |
+| `ledger_restored` | items put back in the ledger after a failed facts write |
+| `protected_ceiling`, `protected_over` | the ceiling in tokens; protected items over it |
+| `protected_unsaved` | items over the ceiling that are not in the facts file |
+
+Session facts file:
+
+1. Each dropped item goes to `~/.apex-router/pi-compact-facts/<session id>.md` (`APEX_COMPACT_FACTS_DIR`). One item for each line: label, type, status, source entry id, verbatim text.
+2. The file is append only. A line that is in the file already is not written again. Mode 0600. Files not written for 30 days are deleted at session start.
+3. Each pinned block has the section `### Session facts file` with the path and the line `grep -n -i -F '<text>' <path>`.
+4. `details.apexFacts` of the compaction entry holds the path and the item count. Old entries with no `apexFacts` stay readable.
+5. `APEX_COMPACT_FACTS=0` stops the file. The dropped items are then lost, as before. The items over the protected ceiling are then not in the pinned block and not in a file.
+
+Compaction at a cold start (C2, default off):
+
+1. Set `APEX_COMPACT_COLD=1` to start it.
+2. At the `input` event of a new user message, the extension starts `ctx.compact()` and waits for its end. Then the run starts.
+3. Conditions: pi is idle with no queued message, the gap since the last assistant message is above 3,600 s (`APEX_COMPACT_COLD_GAP_S`), and the context is above 100,000 tokens (`APEX_COMPACT_COLD_MIN_TOKENS`).
+4. The `input` event comes before `before_agent_start`. Thus this compaction comes before the cold mask and before the first request writes the cache.
+5. A failed compaction does not stop the message. The telemetry row has `reason: "cold"`.
+6. A module lock (`coldStart` in `lib/compactrun.ts`) is taken before the idle check. Two inputs in one chunk start 1 compaction. The second input waits for its end and starts none (xval mgmj P1).
+
+CAUTION: `ctx.compact()` first aborts the active run. The handler starts it only when pi is idle and the message is not a steer or follow-up.
+
+Test: `node --test integrations/pi/tests/compactrounds.test.ts` (5 rounds with a summary that drops all items: rule recall and open NO-GO recall must be exactly 1.0; also the cold lock, the facts write failure and the protected ceiling).
+
+### Ticket handoff (C3, default off)
+
+`apex-compact.ts` adds `/handoff` when `APEX_HANDOFF=1`.
+The command reuses the typed ledger and facts file.
+It makes no model request.
+
+| Setting | Default | Effect |
+|---|---|---|
+| `APEX_HANDOFF` | unset | `1` enables the command and nudge; other values disable both. |
+| State directory | `~/.apex-router/handoff/` | Fixed location outside the worktree; `APEX_HANDOFF_DIR` has no effect. |
+| `APEX_COMPACT_FACTS_DIR` | `~/.apex-router/pi-compact-facts` | Existing facts directory; handoff copies archived lines for the replacement session. |
+
+WARNING: State files can contain private ticket text, rules, paths, ids and error messages.
+Keep the state directory private.
+
+1. Set `APEX_HANDOFF=1` before you load the extension.
+2. Run `/handoff <next steps>` in the long session.
+3. Read the state file path from the notification.
+4. Review the state file before you confirm the session switch.
+5. Confirm the switch to start a short session.
+6. Send the next instruction when ready.
+The command creates the directory with mode 0700 and the file with mode 0600.
+It never replaces an existing file.
+
+The state includes ticket keys, branch, worktree, active rules, open NO-GO, ids, last user request and next steps.
+It also includes the latest summary, last assistant text and archived facts.
+The command marks truncation with a cut note.
+Active rules and open findings have no handoff size cap.
+Archived facts stay archival; they do not become active rules or open findings.
+
+| State field | Character limit | Cut note |
+|---|---|---|
+| Last user request | 4,000, including the note | Read the source for more. |
+| Archived facts copy | 20,000, including the note | Read the source for more. |
+| Latest summary | 24,000, before the note | Read the source session for more. |
+| Last assistant text | 8,000, before the note | Read the source session for more. |
+
+Pi's `ctx.newSession({ setup, withSession })` API loads the file content as the first user message.
+The setup carries the typed ledger and session `/guard` rules.
+The replacement session starts no model request until you send an instruction.
+Cancellation keeps the old session and the state file.
+Without UI or the new-session API, the command prints one exact `cd ... && APEX_HANDOFF=1 pi '@...'` command.
+It never runs that command.
+
+The state file includes a marker line: `<!-- apex-handoff:state <base64 JSON> -->`.
+Both start paths restore the typed ledger from this marker before compaction scans new messages.
+The restored ledger keeps labels, statuses and the original last request.
+Compaction does not scan the imported template or archived text for rules and findings.
+Keep the marker when you edit the state file.
+The setup also keeps the custom seed for session facts and older seed support.
+
+| Review finding | Correction |
+|---|---|
+| P2-1 | Restore the marker ledger in both start paths; exclude template text and archived findings. |
+| P2-2 | Write state files outside the worktree, under `~/.apex-router/handoff/`, with mode 0600. |
+| P2-3 | Keep compaction's original id pattern; use wider ticket keys only in handoff. |
+| P3-4 | Exclude `[entry …]` source ids from the handoff id list. |
+| P3-5 | Cap the request and facts copy with cut notes. |
+
+Handoff excludes the ticket prefixes `UTF`, `SHA`, `ISO` and `RFC`.
+Ordinary compaction keeps EYE keys, commit ids, pi job ids and PR ids.
+Handoff also finds ticket keys such as `OPS-123` and `ABC2-456`.
+
+The nudge is one line after 24 hours of session wall time or 3 successful compactions.
+The extension checks at session start, successful compaction and agent settlement.
+It saves a custom entry to limit the nudge to once per rolling 24 hours, across reloads and tree navigation.
+It never starts a session from a nudge.
+Unset `APEX_HANDOFF` and reload the extension to disable both features.
+
+Test: `node --test integrations/pi/tests/handoff.test.ts`.
 
 ### wait_until
 
@@ -888,6 +1181,71 @@ Procedure: use the limit in one main session.
 3. Make sure that the result shows the marker line.
 4. Read the full text with `read` (offset, limit) or `grep` on the path of the marker line.
 
+### Masked pipeline warning
+
+The extension `apex-maskedpipe.ts` warns after a bash pipeline returns exit code 0 and the visible output has an error line.
+It does not change the exit code or the output. It checks only the text that the model sees, not the full stored output.
+
+| Item | Value |
+|---|---|
+| Error line | starts with `Traceback`, `fatal:` or `error:`; or ends with `No such file or directory`, `command not found` or `Permission denied` after `prog: path: ` prefixes |
+| Result | One line: `[apex-maskedpipe: ...]` |
+| Off switch | `APEX_MASKED_PIPE_WARN=0` |
+| Skipped | no pipe; nonzero exit code; a search stage anywhere (`rg`, `grep`, `egrep`, `fgrep`, `ag`, `ack`, `zgrep`, `git grep`, `git log`, `git show`); a file reader as the first stage (`cat`, `tail`, `head`, `less`, `sed`, `awk`, `jq` and others); a `case` statement |
+| Parser | ignores bars in quotes, after a backslash, in `\|\|` and in `>\|` |
+
+Replay over the pi session files (2026-12-29): 577 warnings in 95,465 bash results.
+In a random sample of 20, 18 or 19 were real failures (judged by hand). Text of a downloaded log can still give a warning.
+
+### False-green guards (G3, G2, G5)
+
+Incident G3 (2026-12-30): `scripts/test.sh <glob with no match> -q 2>&1 | tail -2 && git commit` made a commit.
+pytest printed `no tests ran`. The pipeline returned the exit code of `tail` (0).
+
+The extension `apex-maskedpipe.ts` has 2 more guards. The off switch `APEX_MASKED_PIPE_WARN=0` stops all guards of the extension.
+
+| Guard | Event | Condition | Result |
+|---|---|---|---|
+| Chain block | `tool_call` (bash) | A pipeline sends a test run into `head` or `tail`, there is no `set -o pipefail` before it, and a later item runs `git commit`, `git push` or `git merge` | Block. The reason gives the fixed command `set -o pipefail; <command>` (600 characters or fewer) |
+| No-tests warning | `tool_result` (bash) | A visible output line starts with `no tests ran`, `collected 0 items` or `ERROR: file or directory not found:` | One line: `[apex-maskedpipe: pytest ran no test ...]` |
+
+| Item | Value |
+|---|---|
+| Test runners | `pytest`, `py.test`, `python -m pytest\|unittest\|tox\|nox`, `*test.sh`, `node --test`, `npm\|pnpm\|yarn\|bun test`, `go\|cargo\|make test`, `jest`, `vitest`, `rspec`, `tox`, `nox`; also after `uv run`, `npx`, `bundle exec`, `poetry run` |
+| Chain operators | `&&`, `;` and a new line. A `git` step after `\|\|` is not blocked |
+| Not blocked | a real `set` (also `builtin set`, `command set`) with `-o pipefail` or a combined option (`-euo pipefail`) before the pipeline; read-only git (`status`, `diff`, `log`); a runner name as an argument (`echo pytest`); text in quotes; here-document bodies; `bash -o pipefail -c '...'` |
+| Blocked on purpose | a hand-written `${PIPESTATUS[...]}` test: it is not parsed (two review rounds found a bypass or a false block in each parse rule). Use `set -o pipefail` or run tests and git as separate calls. |
+| No-tests skips | a search stage anywhere, or a file reader as the first stage (same lists as the masked pipeline warning) |
+
+Procedure: correct a blocked call.
+
+1. Add `set -o pipefail; ` at the start of the command. The block reason shows the full command.
+2. Or run the tests in one call. Read the result. Run `git commit` in a separate call.
+
+Incident G2 (2026-12-29): a `.venv` symlink in a worktree and `uv run` changed the main editable install.
+`_editable_impl_apex_router.pth` of `~/dev/apex-router/.venv` then pointed to the worktree.
+
+`python -m apex_router.agent_runs collect` (launchd `com.apex-router.collect`, every 1800 s) checks the `.pth` at each start (`agent_runs.editable_install_alert`).
+
+| Item | Value |
+|---|---|
+| Expected target | `<repo>/src` when the venv is `<repo>/.venv` and `<repo>/src/apex_router` exists; else the `src` folder of the running module |
+| Mismatch | The `.pth` target or the running module `src` is not the expected target |
+| Result | One line on stderr (`~/.apex-router/logs/com.apex-router.collect.err`): `ALERT apex-router editable install: ... Fix: <command>`. The collection continues |
+| Fix command | `printf '%s\n' '<repo>/src' > '<pth>'`; when only `PYTHONPATH` gives another module: `unset PYTHONPATH` |
+| No check | no `.pth` (not an editable install); an error in the check |
+
+Procedure: repair the install after an alert.
+
+1. Read the last line of `~/.apex-router/logs/com.apex-router.collect.err`.
+2. Run the command after `Fix:`. Do not use `uv run` in a worktree.
+3. Run `~/dev/apex-router/.venv/bin/python -c "import apex_router; print(apex_router.__file__)"`.
+4. Make sure that the path is below `~/dev/apex-router/src`.
+
+Incident G5: workers wrote rows to the live `~/.apex-router` during tests.
+The built-in `worker` prompt (`integrations/pi/lib/agentdefs.ts`) now has the line: run tests and CLI tries with a temp `APEX_HOME` (`export APEX_HOME=$(mktemp -d)`).
+A file `~/.pi/agent/agents/worker.md` overrides the built-in prompt. Add the line there too when that file exists.
+
 ### Job end: resume, partial result, git head
 
 The code is in `integrations/pi/lib/agents.ts` (`JobManager`).
@@ -957,19 +1315,43 @@ A judge of a second model family labels the ended jobs of a test arm a second ti
 | Item | Value |
 |---|---|
 | Opt-in marker | `labels/job_outcomes_outside.on` (the job text goes to a second upstream) |
-| Judge | `APEX_OUTCOME_JUDGE_OUTSIDE`, default `it-entra-gpt-6.1-sol`, pi provider `foundry-gpt` (local URL only) |
-| Wire | `POST <baseUrl>/responses?api-version=<V>`; `<V>` is `foundry-gpt.env.AZURE_OPENAI_API_VERSION` in `~/.pi/agent/auth.json`, default `2025-04-01-preview` |
+| Judge for Claude jobs | `APEX_OUTCOME_JUDGE_OUTSIDE`, default `it-entra-gpt-6.1-sol`, provider `foundry-gpt` |
+| Judge for GPT jobs | `APEX_OUTCOME_JUDGE_OUTSIDE_CLAUDE`, default `it-entra-claude-sonnet-5-5`, provider `foundry` |
+| GPT wire | `POST <baseUrl>/responses?api-version=<V>`; `<V>` uses `foundry-gpt.env.AZURE_OPENAI_API_VERSION` in `~/.pi/agent/auth.json`, default `2025-04-01-preview` |
+| Claude wire | `POST <baseUrl>/v1/messages`; the same guide, rubric and output values as the inside pass; thinking off |
+| Proxy safety | Local URLs only; no redirects; check the URL before the key command |
 | Jobs | ended pi jobs in an arm of a lever: `route_arm` is a scout, worker or reviewer arm (`TEST_ARMS` in the script), or `think_arm` is `think-medium` or `think-keep`, or `turn_arm` is `turn-steer` or `turn-keep`. `route_eligible` alone is not an arm, and route arm `explicit` alone is not an arm. Such a job can still be in a think arm or a turn arm. |
 | Output | `labels/job_outcomes_outside.jsonl`, the same row fields as `job_outcomes.jsonl`, `labeler` `<judge>/guide-v1` |
-| Limit | `--outside-limit` (default 60 jobs in one run). A job with an outside row gets no second outside label. |
+| Limit | `--outside-limit` (default 60 jobs in one run). A job with a valid outside row (judge family known and different from the job family) gets no second outside label. A job with only a same-family row is labelled again; the job record keeps the last row. |
 | Summary line | `outside labelled N, not labelled M; tokens in X out Y` |
 
-The script refuses an outside judge of the same family as the inside judge (`claude` or `gpt` in both names). It prints one line and skips the pass.
-A failure of the outside pass does not change the exit code and does not change the inside labels.
+The script selects the judge from the job model, not the parent model or the inside judge.
+It skips unknown job families and unknown judge families.
+It also skips a job when the judge has the job family.
+A family name must be a separate token. A model name with both family tokens has no known family.
+The script selects the oldest eligible jobs before it applies `--outside-limit`.
+The script splits each oldest-first group by family. Each request holds only one job family.
+Both providers share the run time budget and retry state.
+A failed initial key read stops further key reads for that provider in the run.
+A failure of one provider does not stop calls to the other provider.
+A failure of the outside pass does not change the exit code or the inside labels.
 
-1. To see the count of test arm jobs with no outside label, run `scripts/job_outcome_labels.py --dry-run`. Read the second line.
-2. To start the outside pass, create `labels/job_outcomes_outside.on`.
-3. To stop the outside pass, delete `labels/job_outcomes_outside.on`.
+1. Run `scripts/job_outcome_labels.py --dry-run` to see the eligible count and both judge ids.
+2. Read the second line.
+3. Create `labels/job_outcomes_outside.on` to start the outside pass.
+4. Delete `labels/job_outcomes_outside.on` to stop the outside pass.
+
+#### Outside judge selection
+
+| Job model family | Default outside judge | RSI family check |
+|---|---|---|
+| `claude` | `it-entra-gpt-6.1-sol` | `gpt` differs from `claude` |
+| `gpt` | `it-entra-claude-sonnet-5-5` | `claude` differs from `gpt` |
+| Unknown or ambiguous | None | The job gets no outside judge label |
+
+An environment override must name a judge of another known family.
+RSI counts only exact judge ids in `OUTSIDE_JUDGES`. An override outside that table gives no RSI evidence.
+The inside judge remains a gate only. This change does not change `MIN_OUTSIDE` or any threshold.
 
 ### Job record: unit record
 
@@ -1041,10 +1423,13 @@ For `thin` and `same_judge`, `proposed` is the current value. Why: the nightly j
 
 | Field | Source | Value |
 |---|---|---|
-| `outcome_out` | `labels/job_outcomes_outside.jsonl` (`judge:gpt`) | `success`, `partial`, `fail`; a bad value gives `null` |
+| `outcome_out` | `labels/job_outcomes_outside.jsonl` (`judge:gpt`, for either judge family) | `success`, `partial`, `fail`; a bad value gives `null` |
 | `labeler_out` | the same row | the judge, in the form `<judge model>/guide-vN[/variant]`; each other value gives `null`, and `outcome_out` is then `null` too |
 | `xval_first` | the xval jobs of the job branch (`outcome:xval`) | `GO` or `NO-GO` of the earliest xval job with a verdict; `null` when none has one |
 | `xval_rounds` | the same xval jobs | the count of these xval jobs |
+
+The source name `judge:gpt` stays unchanged for compatibility. It also includes Claude outside labels for GPT jobs.
+RSI requires `<judge id>/guide-vN` without a variant and a known job family that differs from the registered judge family.
 
 The job branch is `git_branch` in `meta.json`, else `apexjob/<last folder of cwd>`. Only a job in a worktree (`/pi-jobs-wt/`) has a branch.
 An xval job joins when its `kind` is `xval`, its `branch` is equal to the job branch, and it was created after the job started.
@@ -1077,13 +1462,19 @@ Design: `docs/research/2026-12-21-rsi-core.md`. The output holds codes and numbe
 |---|---|
 | `outcome:git` | `git` is `kept`, `reverted` or `fixed_later` |
 | `outcome:xval` | `xval_first` is `GO` or `NO-GO` |
-| `judge:gpt` | `outcome_out` is valid, `labeler_out` is exactly `<judge id>/guide-vN` with a judge id of the table `OUTSIDE_JUDGES` in `rsi_core.py` (today `it-entra-gpt-6.1-sol`, family `gpt`), and the family of the job model (`claude` or `gpt` as its own word) is known and is not the family of the judge. Each other case does not count. |
+| `judge:gpt` | Valid `outcome_out`; exact `<judge id>/guide-vN`; registered judge id; known job family that differs from the judge family. Each other case does not count. |
+| `outcome:pr` | `merge_ready` is `true` or `false` (see "Stash PR outcome (outcome:pr)"). `null` (open PR, running or unknown build, failed request) does not count. |
+
+| Registered outside judge (`OUTSIDE_JUDGES` in `rsi_core.py`) | Family |
+|---|---|
+| `it-entra-gpt-6.1-sol` | `gpt` |
+| `it-entra-claude-sonnet-5-5` | `claude` |
 
 | Arm column | Value |
 |---|---|
 | `out` | jobs with 1 or more outside sources (the L3 gate counts this value) |
-| `git`, `xval`, `gpt` | jobs with each source (`out_git`, `out_xval`, `out_gpt` in the JSON) |
-| `osucc` | share of `out` where the first source in the order above says `kept`, `GO` or `success` |
+| `git`, `xval`, `gpt` | jobs with each source (`out_git`, `out_xval`, `out_gpt` in the JSON; `out_pr` is in the JSON only) |
+| `osucc` | share of `out` where the first source in the order above says `kept`, `GO`, `success` or `merge_ready` `true` |
 
 The line `agree inside/judge:gpt k of n` shows each arm lever. n is the count of jobs with an `outcome` label and a `judge:gpt` label that counts. k is the count where `outcome` is equal to `outcome_out`.
 A low share means that the inside label is not a safe gate.
@@ -1300,7 +1691,7 @@ This lowers cost: agents do not write the same helper again. The store is local.
 | Module | `src/apex_router/playbook.py` |
 | Store root | `~/.apex-router/playbooks` (`APEX_PLAYBOOK_DIR` replaces it) |
 | Entry | folder `<name>/` with `entry.json`, script files, `notes.md`, `old/` |
-| `entry.json` | `name`, `desc` (max 120 characters), `words`, `cases` (case -> `{file, desc}`), `created`, `updated` |
+| `entry.json` | `name`, `desc` (max 120 characters), `words`, `cases` (case -> `{file, desc}`), `created`, `updated`; optional typed fields below |
 | Name, case name | `[a-z0-9][a-z0-9-]{0,39}` |
 | Case `default` | script for the usual case; other cases are variants |
 | Version | first 12 hex characters of the SHA-256 of the script file |
@@ -1312,10 +1703,12 @@ This lowers cost: agents do not write the same helper again. The store is local.
 | `apex-router playbook list` | all entries, with run count |
 | `apex-router playbook find WORDS` | entries with a word match in name, desc, words, case desc or notes |
 | `apex-router playbook show NAME [--case C] [--script]` | entry, versions and notes; `--script` shows the script text |
-| `apex-router playbook add NAME --file F [--desc D] [--case C] [--words a,b]` | add or update a case |
+| `apex-router playbook add NAME --file F [--desc D] [--case C] [--words a,b]` | add or update a case; accepts typed metadata flags below |
 | `apex-router playbook note NAME TEXT` | add one dated line to `notes.md` |
 | `apex-router playbook run NAME [--case C] [-- ARGS]` | run the case; append one use row |
-| `apex-router playbook index [--max-lines N]` | one line for each entry (`name: desc [cases]`): the most used entries, in name order |
+| `apex-router playbook index [--max-lines N]` | one line for each entry, with declared systems and effects; the most used entries, in name order |
+| `apex-router playbook graph [--json]` | rebuild a local graph from entry files, skill files and the use log |
+| `apex-router playbook chain --from TYPE --to TYPE [--json]` | find a shortest ordered script plan by artifact types; run no script |
 | `apex-router playbook mine [--days N] [--min N] [--top N] [--show K]` | candidates for a new entry: inline scripts and helper functions that the pi sessions wrote again |
 | `apex-router playbook report [--days N]` | runs, exit 0 share, characters saved, outside result for each version |
 
@@ -1350,6 +1743,196 @@ The report column `chars_saved` is the script size times the runs after the firs
 The outside result comes from `rsi_core._outside_success` on the `labels/job_record.jsonl` row of the job.
 `out` is the count of jobs with an outside result. `out_ok` is their success share.
 
+### Playbook store: typed entry metadata
+
+Typed fields are optional. Old entries remain valid and keep their original index text.
+Declarations apply to every case of an entry.
+`show --json` and `list --json` include declared fields.
+
+| Field | JSON type | Closed word list |
+|---|---|---|
+| `inputs`, `outputs` | list of unique strings | `text`, `json`, `file`, `script`, `pr`, `pr-status`, `ci-status`, `jira-ticket`, `worktree`, `diff`, `test-result`, `gate-result`, `review-result`, `commit`, `report`, `model-list`, `session-stats`, `deployment`, `traffic`, `policy` |
+| `systems` | list of unique strings | `local`, `git`, `stash`, `jenkins`, `jira`, `avenger`, `thor`, `pce`, `ven`, `dev-box`, `pi`, `apex-router`, `confluence`, `ollama`, `azure`, `github`, `vcenter` |
+| `auth` | list of unique strings | `none`, `ssh`, `stash-token`, `jenkins-token`, `jira-token`, `api-key`, `bearer-token`, `basic`, `sso`, `entra` |
+| `effects` | list of unique strings | `read`, `write-local`, `write-remote` |
+| `xclass` | string | `X0`, `X1`, `X2`, `X3` |
+
+`add` accepts `--inputs`, `--outputs`, `--systems`, `--auth`, `--effects` and `--xclass`.
+List flags take comma-separated words. Use empty text to clear a list: `--systems ''`.
+Omitted flags keep existing metadata. Unknown words, duplicate words, wrong JSON types and `null` are invalid.
+`add` checks metadata before it writes files. Store scans skip invalid entries.
+
+WARNING: Do not put credentials in `entry.json`. The `auth` field names an authentication method, not a credential.
+
+Example:
+
+```bash
+apex-router playbook add fetch-pr --file fetch-pr.sh --desc "Fetch PR status" \
+  --inputs pr --outputs pr-status --systems stash --auth stash-token --effects read --xclass X0
+apex-router playbook add wait-ci --file wait-ci.sh --desc "Get CI status" \
+  --inputs pr-status --outputs ci-status --systems jenkins --auth jenkins-token --effects read --xclass X0
+```
+
+Metadata describes a script. It does not check its behavior or replace execution and review gates.
+
+### Playbook store: derived script graph
+
+`graph` rebuilds the graph on each call. It stores no graph file.
+It calls no model, network service or subprocess.
+
+| Source | Result |
+|---|---|
+| Store `entry.json` and case scripts | current script nodes; declared artifact and system nodes |
+| `old/` scripts and use log | historical script versions; run counts and exit-zero counts |
+| `~/.claude/skills/*/SKILL.md` | skill nodes and literal script references |
+| Script files below each skill folder | script nodes for `.sh`, `.py`, `.rb`, `.js` and `.ts` files |
+| `APEX_PLAYBOOK_SKILLS_DIR` | replaces the skill root; useful for temporary stores and tests |
+
+| Edge | Direction and evidence |
+|---|---|
+| `consumes` | script to artifact; entry `inputs` |
+| `produces` | script to artifact; entry `outputs` |
+| `calls` | script to system; entry `systems` |
+| `calls` | script or skill to script; literal local file references or `apex-router playbook run NAME [--case C]` |
+| `part_of` | script to skill; folder membership or a literal playbook reference in `SKILL.md` |
+| `supersedes` | current case to each other known version; archive or use-log evidence |
+
+A current store script has id `script:NAME:CASE`.
+A historical script adds `@VERSION`. A skill script uses `script:skill:SKILL:RELATIVE_FILE`.
+Other ids use `skill:NAME`, `artifact:TYPE` and `system:NAME`.
+JSON output has `nodes`, `edges` and `skipped`. Node and edge order stays stable for unchanged sources.
+Missing scripts and invalid sources increase `skipped`. Paths that leave their owner folder are refused.
+The graph refuses file symlinks. It does not print source text or use-log job ids.
+Literal references show a possible call, not proof of execution.
+Shared use-log jobs do not create call edges.
+A script never gets a call edge to itself (a usage comment names the script).
+The skill scan skips hidden folders, `node_modules`, `venv`, `__pycache__`, `site-packages`, `dist` and `build`, and files above 256 KiB.
+The parser supports a literal `--case` directly after the entry name.
+Other option orders and shell line continuations can select the default target.
+The parser does not resolve arbitrary shell variables or `$(dirname "$0")` paths.
+
+1. Show the graph: `apex-router playbook graph --json`.
+2. Find a plan: `apex-router playbook chain --from pr --to ci-status`.
+3. Check each script with `apex-router playbook show NAME --script` before execution.
+
+The example chain prints `script:fetch-pr:default -> script:wait-ci:default`.
+`chain` uses current scripts with declared nonempty inputs and outputs.
+Every input must be available. Earlier artifacts remain available after each step.
+Breadth-first search finds the fewest steps. Script id order resolves ties.
+Cycles stop when they add no new artifact. Historical versions cannot enter a chain.
+When no script set can reach the target type, `chain` answers `no chain` at once, before the search.
+JSON output has `from`, `to`, `found`, `scripts` and `skipped`.
+No path gives `found=false`, an empty script list and exit 0. Equal types give an empty successful plan.
+Unknown types give exit 2. The command does not execute the plan or check authentication.
+
+### Playbook store: seed procedures (PR intake, dev-box suite)
+
+Two procedures are kept in the repo, not in the live store. The seed command registers them in a store that you name.
+Why (avenger data, 21 days): 201 Stash PR fetches, 433 Jenkins status calls, 442 Jira calls, 1,721 worktree and diff calls,
+969 dev-box suite calls (20 errors, 6 timeouts) and 133 sleep polls. One PR review waited 864 s before its first helper.
+
+| Item | Value |
+|---|---|
+| Seed folder | `src/apex_router/playbook_seed/` (`seed.json`, `pr-bundle.sh`, `devbox-suite.sh`, `skill_meta.json`) |
+| Register | `apex-router playbook seed --store DIR [--seed DIR]`; `--store` is required |
+| Types added | artifact types `pr-id` and `review-bundle` |
+| Skill metadata | `skill_meta.json`: typed fields for reused skill scripts; `APEX_PLAYBOOK_SKILL_META` replaces the path |
+
+`seed` checks every entry before it writes. Each seed entry must declare all typed fields.
+A second `seed` with unchanged scripts changes no script and keeps no `old/` copy.
+`graph` adds typed fields and edges to a skill script node when `skill_meta.json` has the key `SKILL/RELATIVE_FILE`.
+`graph` makes no node for a key with no file. A bad record increases `skipped`. Skill files stay unchanged.
+
+| Entry | inputs -> outputs | systems | effects | xclass |
+|---|---|---|---|---|
+| `pr-bundle` | `pr-id` -> `review-bundle`, `pr`, `pr-status`, `diff`, `ci-status`, `test-result`, `jira-ticket`, `worktree`, `report` | stash, jenkins, jira, git, local | read, write-local | X0 |
+| `devbox-suite` | `deployment` -> `test-result`, `report` | dev-box, pce, local | read, write-local, write-remote | X1 |
+
+Reused skill scripts (called by path, not copied; `APEX_SKILLS_DIR` replaces `~/.claude/skills`):
+
+| Script | Used by | Override |
+|---|---|---|
+| `pr-merge-gate/scripts/*_api.sh` (token load only; the first match) | `pr-bundle` | `STASH_API_LIB` |
+| `jira-tracker/scripts/jira_track.py` (`fetch`, no snapshot) | `pr-bundle` | `JIRA_TRACK` |
+| `ultron-regression-repro/scripts/run_ultron_suites.sh` (`--dry-run` gives the remote command) | `devbox-suite` | `ULTRON_RUNNER` |
+| `ultron-regression-repro/scripts/classify_results.py` | `devbox-suite` | `ULTRON_CLASSIFY` |
+| `avenger-ssh-troubleshooting/scripts/pce_ssh.sh` | `devbox-suite` | `PCE_SSH` |
+
+#### pr-bundle (W7)
+
+`pr-bundle.sh REPO PR_ID [--out DIR] [--git-dir DIR] [--no-worktree]` writes one bundle folder.
+The default folder is `$TMPDIR/pr-bundles/REPO-ID-TIME` (`PR_BUNDLE_ROOT` replaces the root). A full folder is refused.
+
+| File | Content |
+|---|---|
+| `pr.json` | Stash PR |
+| `diff`, `diffstat.txt` | Stash raw diff; local `git diff BASE...HEAD` if Stash fails |
+| `comments.json` | comments and replies from the activities (5 pages of 100 maximum) |
+| `approvals.json` | approved, needs work, pending |
+| `builds.json`, `failed_tests.json` | Stash build status of the head; Jenkins result and failed cases (3 builds maximum) |
+| `jira/KEY.json` | Jira fields for the keys in title, description and branch (5 keys maximum; CVE ids ignored) |
+| `worktree/` | detached worktree at the PR head (`~/dev/REPO` or `--git-dir`) |
+| `summary.md`, `errors.txt` | one-page summary; one line for each failed part |
+
+| Exit | Meaning |
+|---|---|
+| 0 | all parts written |
+| 3 | partial bundle; see `errors.txt` |
+| 1 | PR fetch failed, or a token value was in the bundle (bundle files removed) |
+| 2 | usage error |
+
+Limits: Stash and Jenkins calls use GET only, with `PR_BUNDLE_CURL_MAX_S` (default 30 s) for each call.
+Git calls stop after `PR_BUNDLE_GIT_S` (default 120 s). Jira calls stop after 60 s.
+A missing head commit causes one `git fetch` of `refs/pull-requests/ID/from` (ssh, batch mode).
+Jenkins credentials go only to https URLs on `*<jenkins_suffix>` (see Owner host configuration). With no suffix, pr-bundle sends no Jenkins request. With no Stash host, pr-bundle stops with exit 2.
+Tokens go to curl in a config on stdin (`-K -`), never in a process argv. A token with a control character is refused.
+
+WARNING: The script never prints tokens. Do not run it with `bash -x`: the trace shows the token values.
+
+CAUTION: The worktree adds metadata to the source repo. Remove it with `git -C ~/dev/REPO worktree remove --force BUNDLE/worktree`.
+
+A merged PR often has no Jenkins PR job: Jenkins deletes it. Then `errors.txt` shows
+`Jenkins job of build N is gone (HTTP 404, PR is merged)` and the exit is 3. This is not a CI result.
+The Stash build status in `summary.md` stays correct.
+
+#### devbox-suite (W8)
+
+`devbox-suite.sh --box HOST --testbed NAME --cfg CFG.yml --suites s1,s2 [--out DIR] [--timeout S] [--interval S] [--check-timeout S] [--dry-run]`
+
+| Step | Bound |
+|---|---|
+| preflight `pce_ssh.sh HOST -c` (box clock = run start) | `--check-timeout` (default 120 s) |
+| launch with `--async` | `--check-timeout` |
+| check loop `--tail LOG 200` | every `--interval` (30 s), total `--timeout` (1800 s); stop after 3 failed checks in a row |
+| fetch mtime and text of `Jenkins-CI.xml`, classify | `--check-timeout`; classify 60 s |
+
+Results: `results.md` (table Suite, Result, Tests, Failures, Errors, Skipped) and `results.json`.
+Result is PASS (`ok`), FAIL (`regression`), GAP, INCONCLUSIVE, TIMEOUT, CHECK-FAILED, PREFLIGHT-FAILED or LAUNCH-FAILED.
+An old or missing `Jenkins-CI.xml` (mtime not above the run start on the box clock) gives INCONCLUSIVE for all suites.
+
+| Exit | Meaning |
+|---|---|
+| 0 | all suites pass, remote rc is 0 and `Jenkins-CI.xml` is newer than the run start |
+| 1 | one suite or more do not pass, or the remote rc is not 0 |
+| 2 | usage error |
+| 4 / 5 | preflight / launch failed |
+| 6 | timeout; the remote run continues (`remote_log` in `results.json`) |
+| 7 | 3 failed checks in a row |
+
+`--dry-run` prints the plan with the real remote command and calls no box.
+
+#### Procedure
+
+1. Register in a test store: `apex-router playbook seed --store /tmp/pb-store`.
+2. Find the plan: `APEX_PLAYBOOK_DIR=/tmp/pb-store apex-router playbook chain --from pr-id --to review-bundle`.
+3. Read the script: `APEX_PLAYBOOK_DIR=/tmp/pb-store apex-router playbook show pr-bundle --script`.
+4. Run it: `APEX_PLAYBOOK_DIR=/tmp/pb-store apex-router playbook run pr-bundle -- avenger 18894`.
+5. Read `summary.md`, then `errors.txt`.
+
+CAUTION: `playbook run` writes a use row below `APEX_HOME`. Set `APEX_HOME` to a test folder for a test run.
+
+Tests: `tests/test_playbook_seed.py` uses fake Stash, Jenkins, Jira, runner, ssh and classifier commands.
+
 ### Playbook store: the index in the system prompt
 
 The extension `apex-playbook.ts` reads the `entry.json` files one time at the start of a session.
@@ -1363,6 +1946,8 @@ Sub-agents get the section too. An empty store gives no section.
 | Show | `/playbooks` |
 | New entry | shows in the next session (or after `/reload`) |
 | Description text | control characters, `<`, `>` and the backtick are removed; 120 characters maximum |
+| Typed scope | appends `systems=git,stash effects=read` when declared; sorts each list; an empty list prints `-` |
+| Invalid typed metadata | skips the entry; adds no unvalidated scope text to the prompt |
 
 ### Playbook store: candidates from the sessions (`mine`)
 
@@ -1390,10 +1975,10 @@ The store is local. It calls no model and no network.
 | Module | `src/apex_router/notes.py` |
 | Store root | `~/.apex-router/notes` (`APEX_NOTES_DIR` replaces it) |
 | Repo key | first 12 hex characters of the SHA-256 of the absolute path of the git common dir (`repo` in `meta.json`) |
-| Notes file | `<key>/notes.jsonl`; row fields `id`, `text`, `state`, `created`, `src_job` |
+| Notes file | `<key>/notes.jsonl`; row fields `id`, `text`, `state`, `created`, `src_job`; optional `paths`, `branch`, `commit`, `check` |
 | Note id | first 10 hex characters of the SHA-256 of the text in lower case, with spaces joined |
 | State | `candidate`, `active` or `retired` |
-| Active file | `<key>/active.md`; one line `- <text>` for each active note |
+| Active file | `<key>/active.md`; legacy line `- <text>`, or one JSON line with text and scope fields |
 | Modes | folder 0700, file 0600; each write is an atomic replace under the lock `<key>/.lock` |
 | Text | 160 characters or fewer, one line, no control character, no `<` or `>` |
 | Backtick | formatting, not content; `collect` and `add` remove each backtick before the checks |
@@ -1407,6 +1992,31 @@ The store is local. It calls no model and no network.
 | `apex-router notes retire KEY ID...` | sets the notes to `retired`; writes `active.md` again |
 | `apex-router notes add --repo PATH TEXT` | adds one `active` note; writes `active.md` again |
 | `apex-router notes show --repo PATH` | the key and the active notes of the repo |
+
+Add scope with `notes add --repo PATH --path 'src/**' --branch main --commit SHA --check src/file.py:10 TEXT`.
+Repeat `--path` for more globs.
+Old notes stay valid without scope fields.
+`collect` copies the source job commit when available.
+`collect` does not copy the job branch.
+Only an explicit `notes add --branch NAME` sets a branch scope.
+
+| Scope field | Spawn behavior |
+|---|---|
+| `paths` | send only when a glob matches a task path token; make absolute paths relative to the repo root first |
+| No `paths` | send to all tasks |
+| `branch` | send only on the named branch; the reader counts mismatches and branch lookup failures in `branchSkipped` |
+| `commit` | source commit hash |
+| `check` | file:line citation or command name; command names never run |
+| Citation token | must have a file extension; skip tokens with `://` or `//` |
+| Citation path | resolve by one unique suffix match in `git ls-files`; bare names and subfolder-relative paths use the same rule |
+| Unknown path | no match or many matches: no stale evidence from this citation; the note is sent (as before scopes) |
+| Stale check | skip changed citations after `commit`; include dirty files and reverted changes |
+| Git failure | skip citations with unknown freshness; count them as stale |
+| Git budget | read-only commands and suffix checks share 1500 ms per spawn; read the tracked file list once |
+| Delivery limit | 12 notes per spawn; the store keeps its 12-active-note limit |
+
+`branchSkipped` stays in the reader result.
+The job record fields and the A/B draw do not change.
 
 Each command takes `--json`. `PATH` is a work tree or a git dir. The command gets the git common dir from `git rev-parse`.
 
@@ -1443,8 +2053,8 @@ WARNING: A note text must not go into the job record, a label row or a log. Thes
 | Item | Value |
 |---|---|
 | Lever | `notes`, kind `arm`, scope `worker`, field `notes_arm`, arms `notes-on`, `notes-off` |
-| `meta.json` fields (pi side) | `notes_arm` (`notes-on`, `notes-off`, `none`), `notes_n` (count of note lines given) |
-| Job record fields | `notes_arm`, `notes_n`, `search_turns`, `first_change`, `search_src` |
+| `meta.json` fields (pi side) | `notes_arm` (`notes-on`, `notes-off`, `none`), `notes_n` (notes sent), `notes_stale` (stale notes skipped during selection) |
+| Job record fields | `notes_arm`, `notes_n`, `notes_stale`, `search_turns`, `first_change`, `search_src` |
 | `search_turns` | count of assistant turns before the first file change (`write`, `edit`, or a bash command that writes a file) |
 | `first_change` | `true` when the job made a file change; with no change, `search_turns` counts all assistant turns |
 | `search_src` | `events`, or `none` when `events.jsonl` is missing, bad, a symlink or above 200 MB |
@@ -1458,15 +2068,112 @@ The graded reward `rsi_core.reward(row)` uses the first outside source of the ro
 | `outcome:git` | 1.0 for `kept`, else 0.0 |
 | `outcome:xval` | 1.0 for a GO at review round 1, 0.5 for a GO at round 2, else 0.0; `xval_last` must be GO |
 | `judge:gpt` | 1.0 for `success`, else 0.0 |
+| `outcome:pr` | 1.0 for `merge_ready` `true`, else 0.0 |
 | no source | no reward |
 
 `apex-router rsi status` shows `rew` (mean reward) and `search` (median `search_turns`) for each arm of each arm lever.
 The reward is report only. It does not change a level gate.
+The notes A/B draw and reward stay unchanged.
+
+`job-record report --by notes_arm` also shows notes sent per job and the first-review GO share.
+The report splits `notes-on` and `notes-off` by worker model family.
+The delivery mean uses only jobs with counts; old jobs with no counts do not mean zero.
+The GO share uses jobs with at least one review; the first round must give GO.
+Jobs with no review do not enter the GO denominator.
+`notes-off` sends zero notes; `notes_stale` counts stale selection skips before the arm draw.
+The report shows counts only, not note text.
 
 1. Run `apex-router job-record build`.
 2. Run `apex-router job-record report --by notes_arm`.
 3. Run `apex-router rsi status --no-ledger`.
 4. Compare `rew` and `search` of `notes-on` and `notes-off`. Use 30 or more jobs in each arm.
+
+## Stash PR outcome (outcome:pr)
+
+Tests passed is not the outcome. MergeReady-Bench (arXiv 2612.02506) found 172 merge-ready results in 400 solved attempts.
+`apex-router pr-outcomes collect [--max-jobs N] [--json]` reads the Stash pull requests of pi jobs. It sends GET requests only.
+It writes `labels/pr_outcomes.jsonl` under `APEX_HOME`. It never posts, approves or merges.
+
+| Step | Link rule (job to PR) |
+|---|---|
+| 1 | The job has commits `git_head_start..git_head_end` in a repo whose `origin` is on `<stash host>` (key `stash`, see Owner host configuration). No host: no link. |
+| 1a | Only a commit with a committer time in the job window (`started` to `ended` of `meta.json`, both ends included) is job work. A job with no window has no job work. |
+| 2 | Candidate PRs: the PRs of the end commit (`/commits/{sha}/pull-requests`) and the outgoing PRs of `git_branch` or `branch` of `meta.json`. |
+| 3 | A candidate links when a PR commit has the sha of a job commit (`link` `sha`), or its author time and subject (`link` `amend`). |
+| 4 | A branch name with no common commit does not link. |
+
+| Row field | Value |
+|---|---|
+| `repo`, `pr` | `PROJECT/repo` and the PR id |
+| `state`, `merged` | `OPEN`, `MERGED` or `DECLINED`; `merged` is `true` for `MERGED` |
+| `approvals` | count of reviewers with status `APPROVED` |
+| `reviews` | count of `APPROVED`, `REVIEWED` and `COMMENTED` events of a person who is not the author and not `svc_*` |
+| `rework` | count of PR commits with a committer time (else author time) after the first change request; 0 with no change request. A change request is a `REVIEWED` (needs work) or `COMMENTED` event of a person who is not the author and not `svc_*`. An `APPROVED` event is not a change request. |
+| `build` | `green`, `red`, `running` or `none`, from the last state of each build key of the PR head commit; `unknown` when the build request failed and no stored row exists |
+| `merge_ready` | `null` for `OPEN`, for `MERGED` with `build` `running` or `unknown`, and after a failed request with no stored row; `true` for `MERGED`, `build` `green` and `rework` 0; else `false` |
+| `jobs`, `link` | the linked job ids; `sha`, `amend` or `mixed` |
+
+`apex-router job-record build` adds `merge_ready` and `pr_n` to the row of each linked job. A job with 2 or more PRs gets `false` when one PR is `false`, else `null` when one is open, else `true`.
+A job with no linked PR gets no field. The fields of other sources do not change.
+`rsi status` adds `outcome:pr` as the last outside source. The order and the rules of the other sources do not change.
+A row holds ids, enums and counts only. It holds no title, branch name, commit subject or user name.
+
+| Refresh rule | Result |
+|---|---|
+| `state` `MERGED` or `DECLINED`, `build` not `running` or `unknown`, and `merge_ready` not `null` | The row is final. The next run does not read the PR again. |
+| Any other row | The next run reads the PR again, also when no examined job links it. |
+| A stored job link | The next run keeps it and adds new links. A run never drops a link. |
+| A Stash error on a stored PR (PR, commits, activities or build request) | The stored values stay. The row is not made final. |
+
+The token comes from `STASH_ACCESS_TOKEN` or `~/.bash_profile`. The collector never prints it.
+
+WARNING: Do not add a request that writes to Stash. The collector must stay read-only.
+
+1. Run `apex-router pr-outcomes collect`.
+2. Run `apex-router job-record build`.
+3. Run `apex-router rsi status --no-ledger --json` and read `out_pr` of each arm.
+
+## GPT job cost at the D19 price (read time)
+
+Until 2026-12-29 14:45 local (PST), `models.json` priced each GPT model at 15 / 1.5 / 60 USD per 1M. Old GPT jobs keep that cost in `meta.json`.
+D19 set the estimate prices: sol 1.25 / 0.125 / 10, astra 0.60 / 0.06 / 4.50, terra 0.25 / 0.025 / 2, luna 0.10 / 0.01 / 0.50.
+
+1. `meta.json` is never rewritten. `src/apex_router/gpt_cost.py` (`corrected_cost`, `row_cost`) and `integrations/pi/lib/gptcost.ts` (`correctedCost`, `rowCost`) correct the cost at read time.
+2. Formula: `cache_read = (cost - input*15e-6 - output*60e-6) / 1.5e-6`. New cost = input, cache and output at the tier price.
+3. Scope: a GPT job that ended before `D19_CUTOFF_MS` (1798584300000). Claude jobs, newer jobs and jobs with no `ended` stay unchanged.
+4. Flags: `kept:negative_cache`, `kept:unknown_tier`, `kept:no_tokens`, `kept:no_meta`. The stored cost stays and the flag marks it.
+5. Readers that use it: `cost_advice.done_costs`, `costAdvice` (spawn tool, `agents.ts`), `agent_runs.run_row` and its report, `agent_inbox._pi_item`, `preflight` job list, `job_record` row, `rsi_core` cost sums (so `route_bandit` data). The live cost cap in `agents.ts` reads the running job at the current price: no change.
+6. Report (read only): `python -m apex_router.gpt_cost` prints old and new p50 and p75 of done GPT jobs for each agent and model.
+7. A row in `agent_runs.jsonl` that was written before D19 keeps the old `cost_usd`. Readers correct it from the job `meta.json` (pi-jobs, then pi-jobs-archive). A row with no job file keeps the stored value.
+
+## Wave 2 score (`apex-router wave2-score`)
+
+The command measures each deployed Wave 2 item before and after the deploy. It is read only.
+It opens each source for reading. It writes no file and no state. A row holds counts only, no text.
+
+| Value | Setting |
+|---|---|
+| Deploy | 2026-12-29 11:55 local (America/Los_Angeles): pivot of W3, C1-C4, M1-M2, W5, W6, W7 |
+| Proxy restart | 2026-12-29 14:26:35 local: pivot of W2 (the proxy fix runs after the restart only) |
+| Before window | `--days` (default 7) before the pivot |
+| After window | the pivot to `--now` (default: now) |
+| Verdict | `no data` (a side has no value), `too few` (fewer than 5 units on a side; rates: 5 events in total), `info`, `same`, `better`, `worse`. No noise test. |
+
+| Item | Measure | Source |
+|---|---|---|
+| W2 | DNS 502 and header stalls per day (all proxy clients); pi `502 apex upstream unreachable` per 1,000 assistant turns, joined to the proxy row (same model, end time within 1 s) | `~/.apex/telemetry.jsonl[.N]`, `~/.pi/agent/sessions/*/*.jsonl` |
+| W3 | masked results per 1,000 bash results (Python port of `lib/maskedpipe.ts`); share with the warning line; share with a fix in the next 3 bash calls (`pipefail`, `PIPESTATUS`, or the first stage again with no pipe) | pi sessions |
+| C1-C4 | items dropped per compaction; dropped with no facts-file copy; rules and NO-GO dropped; rows of the new code; cold-start share; rules missed by the summary; facts file items and lookups; handoff seeds; repeated owner lines (30 characters or more) after a compaction | `~/.apex-router/pi-compact/*.jsonl`, `~/.apex-router/pi-compact-facts/*.md`, pi sessions |
+| M1-M2 | notes sent per worker spawn; stale share; spawns with a notes count | `meta.json` of `~/.apex-router/pi-jobs[-archive]/*` |
+| W5 | PRs with `merge_ready` true, false, null, by the start of the first linked job | `labels/pr_outcomes.jsonl` |
+| W7, W8 | playbook runs per day; exit 0 share; `pr-bundle` and `devbox-suite` runs | `labels/playbook_uses.jsonl` |
+| W6 | share of GPT and Claude jobs with an outside judge label (`rsi_core.outside_judge_ok`) | `labels/job_record.jsonl` |
+
+1. Run `apex-router wave2-score`.
+2. For JSON, run `apex-router wave2-score --json`. Read `rows` and `no_data`.
+3. Do not use a `better` or `worse` verdict with `too few` units as a result.
+
+Limits: the after window is short (about 1 day on 2026-12-30). A pi session started before the deploy keeps the old extensions; the field `protected_ceiling` shows a compaction row of the new code. `job_record.jsonl` is a view: run `apex-router job-record build` first for W6 rows after the deploy.
 
 ## xval cost
 
@@ -1768,3 +2475,245 @@ A `pi-claude` row has no `arm` and no `ctx_arm`. The bandit state, the bandit re
 2. The sandbox can send each request to the local proxy port, not only model requests.
 3. The `apiKey` command of `foundry` runs in the sandbox. It can read a cached token. It cannot refresh the token (no write, no network). Keep the token warm outside.
 4. `osascript` waits and does not fail (Apple events are denied).
+
+## W11 per-request PR review arm
+
+`integrations/pi/apex-w11.ts` tests `solo` against `spawn` for one PR review request in a main session.
+The extension stays off unless `APEX_W11=1`.
+It does not change the existing child tool arm or notes arm.
+
+| Item | Rule |
+|---|---|
+| Detection | One `https://<stash host>/projects/PROJECT/repos/REPO/pull-requests/N` URL, or `PR N` plus review words. No configured Stash host: no detection |
+| Bare PR number | Use the Stash `origin` of the current repo; skip unknown repos and ambiguous requests |
+| Assignment | Draw independently per request; below 0.5 selects `solo`, otherwise `spawn` |
+| `solo` | Use `pr-bundle`; no helper except the required xval |
+| `spawn` | Start scouts for bundle parts at once; write the verdict after their results |
+| Prompt | Append one system prompt line at `before_agent_start`, before the first model turn |
+| Scope | Skip child jobs; keep the active arm for its `apex-agent-done` notices |
+| Request id | Generate a UUID before pi stores the starting user message |
+| Arm record | Session custom entry `apex-w11-arm`: schema, request id, PR key, arm, start time |
+| End record | Session custom entry `apex-w11-end`: arm fields, end time, wall time, main cost, child ids, abort flag |
+| Continuation | Update the end record after each job-done verdict run; the join uses the latest end |
+| New input | A new user request stops attribution to the earlier request |
+| Privacy | Custom entries hold ids and counts only; no request text, review text, URL or user path |
+| Failure | No stored assignment means no prompt change; missing end records stay incomplete |
+
+1. Start pi with `APEX_W11=1 pi -e ./integrations/pi/apex-w11.ts` from the repo root.
+2. Keep the existing helper extensions and the `pr-bundle` procedure available in both arms.
+3. Send one PR review request.
+4. Run `apex-router pr-outcomes collect` to refresh available W5 labels.
+5. Run `apex-router w11 --sessions ~/.pi/agent/sessions --json` to join the records.
+6. Set `APEX_W11=0` to stop new assignments and end records.
+
+The join reads files only.
+It never posts, approves, pushes or merges.
+`--outcomes FILE` selects another W5 label file.
+
+| Report field | Meaning |
+|---|---|
+| `n` | Distinct request UUIDs assigned to the arm; copied entries in forks or clones do not add requests |
+| `completed` | Requests with an end record, including aborted requests |
+| `merge_ready`, `merge_ready_n` | True W5 values and known final W5 values, joined by `PROJECT/repo#N` |
+| `merge_ready_unknown` | Requests without a known final W5 value |
+| `wall_s_mean`, `wall_n` | Mean request wall time in seconds and its count |
+| `cost_usd_mean`, `cost_n` | Mean main cost plus child and descendant costs, and its count |
+| Missing child cost | Unknown total; do not use zero for a missing or unfinished child |
+| Codex xval cost | Use the existing Codex telemetry cost join; no telemetry means unknown cost |
+| Claude xval cost | Use recorded `usage.cost` with `xval_run_id`; never match it to Codex telemetry |
+| `minimum`, `need` | 30 requests per arm and the remaining count |
+| `minimum_met` | Both arms have at least 30 requests; this alone does not permit a decision |
+
+The W5 collector links commit-producing jobs, not review requests.
+A review-only PR without an existing W5 row stays unknown in this join.
+No label means no merge-ready claim.
+Queued steering messages do not create a new arm because pi does not call `before_agent_start` for them.
+Keep one review request active at a time for the experiment.
+Wait for helpers and the final verdict before starting another request or reloading pi.
+An end record before a job-done continuation is provisional.
+An unrelated custom run stops attribution; late notices from other jobs can therefore leave the latest end provisional.
+A URL alone enters the test as specified; use the opt-in session for PR review requests only.
+Author-confirmed findings and an outside score still need separate collection before a decision.
+
+## Login check at task start (`apex-router login-check`)
+
+Run `apex-router login-check` at the start of a task that uses az, tsh, Stash, Jenkins, Jira or Confluence.
+The command is read only. It does not log in, refresh or write a credential. It never prints a token.
+
+| System | Credential source | Probe (one bounded request) |
+|---|---|---|
+| az | az cache | `az account get-access-token --resource https://cognitiveservices.azure.com --query expiresOn -o tsv` (checks the credential; the token is not printed) |
+| tsh | tsh profile | `tsh status` |
+| stash | `STASH_ACCESS_TOKEN` | GET `https://<stash host>/rest/api/1.0/projects?limit=1` |
+| jenkins | `JENKINS_API_TOKEN`, `JENKINS_USER` (else key `jenkins_user`) | GET `https://<jenkins host>/me/api/json?tree=id` |
+| jira | `JIRA_ACCESS_TOKEN` | GET `https://<jira host>/rest/api/2/myself` |
+| confluence | `CONF_ACCESS_TOKEN` | GET `https://<confluence host>/rest/api/user/current` |
+
+A token comes from the environment, then from `export NAME="value"` in `~/.bash_profile`.
+The command checks all environment names of a system before it reads any profile value.
+The profile reader skips heredoc bodies. It decodes `\\`, `\"`, `\$` and `\`` in double quotes like bash.
+It ignores a value with an unescaped `$` or backtick.
+curl gets the token by stdin. curl runs with `-q` as the first argument, so `~/.curlrc` has no effect. The request is an explicit GET.
+
+| State | Meaning |
+|---|---|
+| ok | The probe worked. |
+| expired | The system refused the credential (HTTP 401 or 403, or "expired"). |
+| missing | No credential found, or the host is not configured (the command starts with `host not configured`; no request). |
+| unreachable | Timeout (15 s), no program or network error. |
+
+1. Run `apex-router login-check [--json] [--only az,tsh,...]`.
+2. Read the command in the last column for each system that is not ok.
+3. Ask the human to run the commands. The agent must not log in.
+
+Exit code 0: all requested systems are ok. Exit code 1: stderr holds one line that starts with `LOGIN NEEDED:`. Exit code 2: unknown system.
+
+## Arena: live map of one session (`apex-router arena`)
+
+The arena shows one pi main session and its jobs as a live map in the terminal. Rules: `docs/DESIGN-arena.md`.
+The view is read-only. It writes no file and sends no signal. Quit stops only the view.
+
+1. Make sure the install has the `arena` extra (rich): `uv tool install --force "<apex-router repo>[proxy,arena]"`.
+2. Open a new terminal tab.
+3. Run `apex-router arena latest`, or give the session id or a prefix of 4 or more characters.
+4. Compare the full id on line 1 with the session that you want. `latest` takes the newest session file.
+5. Press `?` for the keys. Press `q` to quit.
+
+| Command | Result |
+|---|---|
+| `apex-router arena 01a2` | Live view of the session with this id prefix |
+| `apex-router arena latest --cwd /path/to/repo` | Newest session of this working folder |
+| `apex-router arena <id> --once` | One frame on stdout, then exit (80x24 when stdout is not a tty) |
+| `apex-router arena <id> --once --size 160x48` | One wide frame |
+| `apex-router arena <id> --replay 20` | Play the session from its files at 20x speed |
+| `apex-router arena <id> --no-color --ascii` | No color, ASCII glyphs |
+| `apex-router arena <id> --all` | Also the older ended units (key `A` toggles) |
+
+| Option | Value |
+|---|---|
+| `--fps` | 2 (default), 3 or 4 |
+| `--replay SPEED` | above 0; a non-tty replay prints frames and stops at the end |
+| `NO_COLOR`, `TERM=dumb` | no color |
+| `APEX_PI_SESSIONS` | session folder (default `~/.pi/agent/sessions`) |
+| `APEX_ROUTER_HOME` | job folders `pi-jobs` and `pi-jobs-archive` (default `~/.apex-router`) |
+
+| Exit code | Meaning |
+|---|---|
+| 0 | View ended, or one frame printed |
+| 1 | No session matches, or the session file cannot be read |
+| 2 | Usage error, prefix below 4 characters, many matches in non-tty mode (the list goes to stderr), or rich is not installed (one install line on stderr) |
+| 128 + signal | SIGTERM or SIGHUP; the terminal is restored first |
+
+| Measured | Value |
+|---|---|
+| CPU, live, 71 units, 20 s, 2 fps and 4 fps | 3.1 % and 3.0 % of one core (start included) |
+| `--once` on a session with 70 jobs | 0.4 s |
+
+| Problem | Cause | Action |
+|---|---|---|
+| A job is missing | No spawn result in the session and no parent link in `meta.json` | Jobs spawned before this change have no `parentSession`; nested jobs need the parent job events |
+| A listed job is missing | Its `meta.json` parent link names another session | None; the job shows in that session |
+| xval cost shows `?` | The codex backend records no cost | None |
+| `QUIET` on a running xval | xval writes its text only at the end | Read the job state with `agent_status` |
+| A line is missing | A line above 8 MiB is dropped | None; the counter is `Tailer.dropped` |
+
+Spawn link: `agent_spawn` sets `meta.parentSession` (session file) and `meta.parent_session_id` (session id) through
+`parentSessionOf` in `integrations/pi/lib/agents.ts`. A failure gives no field and never stops the spawn.
+
+## Owner host configuration (`~/.apex-router/hosts.json`)
+
+The repo is public. It holds no employer host name. The code reads the hosts from a local file that git does not track.
+Example: `docs/hosts.example.json` (placeholder values only).
+
+| Key | Env (wins over the file) | Value | Consumers |
+|---|---|---|---|
+| `stash` | `APEX_STASH_URL` | `<stash host>` or `https://<stash host>` | `login_check.py`, `pr_outcomes.py`, `pr-bundle.sh`, `integrations/pi/lib/w11.ts` |
+| `jira` | `APEX_JIRA_URL` | `<jira host>` | `login_check.py` |
+| `confluence` | `APEX_CONFLUENCE_URL` | `<confluence host>` | `login_check.py` |
+| `jenkins` | `APEX_JENKINS_URL` | `<jenkins host>` | `login_check.py` |
+| `jenkins_suffix` | `APEX_JENKINS_SUFFIX` | `.<domain>` (leading dot) | `pr-bundle.sh` (Jenkins URLs that get credentials) |
+| `jenkins_user` | `APEX_JENKINS_USER` | `<user email>` | `login_check.py` (when `JENKINS_USER` is not set) |
+
+| Item | Value |
+|---|---|
+| File | `~/.apex-router/hosts.json`; `APEX_HOSTS_FILE` sets another path |
+| Loaders | `src/apex_router/hosts.py`, `integrations/pi/lib/hosts.ts` (same rules) |
+| Bad or missing value | Not configured. The feature prints `host not configured` (CLI) or does nothing (W11 detection). It sends no request. |
+| Shell | `python -m apex_router.hosts <key>` prints one value; exit 1 when not configured |
+
+1. Copy `docs/hosts.example.json` to `~/.apex-router/hosts.json`.
+2. Set the real values. Do not commit the file.
+3. Run `apex-router login-check` to make sure the hosts work.
+
+Hygiene test: `tests/test_hygiene.py` reads `~/.apex-router/hygiene-denylist.txt` of the real home (passwd entry, not `$HOME`).
+The file holds one case-insensitive regular expression on each line. `#` starts a comment.
+The test fails when a tracked file matches. It prints the file, the line and the pattern number only. It skips when the file is missing.
+
+### Arena: default map and NO-GO clear
+
+The default map shows only the units that need attention now. A fold line counts the other units.
+
+| Unit | Default map |
+|---|---|
+| Main session | shown |
+| Running (RUN, TOOL, WAIT, ERR, QUEUE) | shown |
+| Needs: active STOP or NO-GO alert, or FAIL, CAP or STOP that no parent got | shown |
+| Ended 30 min ago or less (exactly 30 min: shown) | shown |
+| Parent of a shown unit | shown |
+| Other units | folded: one line `N older (A: show all)` |
+
+| NO-GO alert | Result |
+|---|---|
+| A later GO in the same cwd and branch (the repo when the cwd is not known) | cleared; one log line `NO-GO cleared (later GO <id>)` |
+| The parent got the result more than 2 h ago (exactly 2 h: stays) | cleared; one log line `NO-GO cleared (delivered 2h ago)` |
+| Other | stays |
+
+"The parent got the result" needs proof (`agent_inbox.delivered`): `meta.delivered_at` (set by `JobManager.markDelivered` only after a real send, or after `agent_wait`/`agent_result` gave the result), or the parent session file holds the `apex-agent-done` notice or a final `# job <id> — <state>` result for this job id. `meta.notified` alone is not proof (a held notice also sets it). A read failure means "not delivered".
+
+1. Press `A` to show all units. Press `A` again to fold.
+2. Use `--all` to start with all units.
+3. Press `0` to reset the filters. `0` keeps the `A` setting.
+
+Note: key `a` stays the alerts view. The fold line names `A` (upper case).
+
+## Agent inbox: needs, handled, done
+
+`apex-router agents` and the pi widget count only the items that need the owner.
+Owner report 2026-12-30: "45 need you", and the count only grew. Each worker reports OPEN lines, and the main
+session gets each result.
+
+| Group | Rule |
+|---|---|
+| `needs` | A BLOCKED verdict or a BLOCKED section item, in any item |
+| `needs` | A bad state, a NO-GO or a BLOCKED verdict on an item that no parent session got |
+| `running` | The item runs |
+| `handled` | Not `needs`; a parent session got it, or a later GO replaced its NO-GO; it has a bad state, a bad verdict or an OPEN line |
+| `done` | Other ended items |
+
+| Term | Rule |
+|---|---|
+| Bad state | `failed`, `capped`, `blocked`, `cancelled`, `timed_out` |
+| Parent session got it: `pi-job` | `meta.delivered_at`, or the done notice or final result for this id in the parent session file (xval 9rgd P1) |
+| Parent session got it: `claude-sub` | the parent transcript has a `queued_command` attachment with the agent id, or a `toolUseResult` with that `agentId` and `status: completed` |
+| Parent session got it: `claude-bg` | never (no parent session) |
+| Later GO | a GO item in the same cwd and branch with a later end time (the same time is not later) |
+| OPEN line | information only; never makes an item `needs` |
+| `agents resolve`, age above 48 h | as before: a resolved or old item is not `needs` |
+| Old job adopted by a new session, no `delivered_at` | stays `needs`; resolve it with `apex-router agents resolve <id>` |
+| Arena | uses the same `agent_inbox.collect(save_cache=False)` result; if it fails, the map folds nothing |
+
+| Surface | Shows |
+|---|---|
+| `apex-router agents` | all groups; header `● running ⚠ need you ○ handled ✓ done` |
+| `apex-router agents --line`, pi widget | running and needs only |
+| pi overlay | `handled` items only in the `All` filter |
+| `apex-router agents --new-blockers` | `needs` items only |
+
+| Live data, 2026-12-30 (read only) | Old rule | New rule |
+|---|---|---|
+| needs | 46 | 0 |
+| handled | - | 46 in the last 48 h (198 in total) |
+| done with OPEN lines, delivered | needs (30) | handled |
+| NO-GO, delivered (6 with a later GO) | needs (12) | handled |
+| bad state, delivered | needs (4) | handled |
+

@@ -34,6 +34,9 @@ worldmodel = ["mlx>=0.32.3; platform_system == 'Darwin' and platform_machine == 
 # measures composition/usage, and runs the offline policy tuner. Heavy deps live ONLY here, so the
 # routing core stays pure-stdlib — install with `pip install apex-router[proxy]` to run the proxy.
 proxy = ["starlette>=1.3", "uvicorn>=0.34", "httpx>=0.28", "brotli>=1.2.0", "numpy>=1.26"]
+# `apex-router arena` (the live session map) draws with rich. Only the arena imports it, and only lazily:
+# without the extra, the command prints one install line and exits 2.
+arena = ["rich>=13"]
 # The offline tuner adds stats + tokenizer on top of [proxy].
 tuner = ["scipy>=1.13", "tiktoken>=0.7"]
 # booksearch (scripts/booksearch.py): local semantic index over a folder of PDF books.

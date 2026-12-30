@@ -271,14 +271,13 @@ import apex_router.proxy_engine.proxy.upstream as _um  # noqa: E402
 
 
 class _FakeClock:
-    """Each call advances by `step` seconds — so one attempt (2 reads) measures exactly `step` s."""
+    """Advance in the transport handler, not when the code reads the clock."""
 
     def __init__(self, step):
         self.t = 1000.0
         self.step = step
 
     def __call__(self):
-        self.t += self.step
         return self.t
 
 
@@ -287,6 +286,8 @@ def _count_attempts(tmp_path, make_exc, *, method="POST", url="http://x/v1/messa
 
     def handler(request):
         calls["n"] += 1
+        if isinstance(_um._attempt_clock, _FakeClock):
+            _um._attempt_clock.t += _um._attempt_clock.step
         raise make_exc(request)
 
     async def run():
@@ -359,8 +360,8 @@ def test_fast_read_error_non_post_get_method_is_not_retried(tmp_path, monkeypatc
 
 
 def test_connect_error_on_batches_is_still_retried(tmp_path, monkeypatch):
-    # ConnectError never sent a body -> no double-submit risk -> retried on ANY path, even slow.
-    monkeypatch.setattr(_um, "_attempt_clock", _FakeClock(step=180.0))
+    # Pre-write retries remain safe on any path within the shared 270-second budget.
+    monkeypatch.setattr(_um, "_attempt_clock", _FakeClock(step=80.0))
     n, raised, stats = _count_attempts(tmp_path, lambda r: httpx.ConnectError("boom", request=r),
                                        url="http://x/v1/messages/batches")
     assert n == 3 and raised == "ConnectError"
@@ -380,6 +381,7 @@ def test_handler_slow_read_error_not_retried_records_error_cause(tmp_path, monke
 
     def handler(request):
         calls["n"] += 1
+        _um._attempt_clock.t += _um._attempt_clock.step
         raise httpx.ReadError("reset", request=request)
 
     up = _upstream(tmp_path, handler, retries=2, backoff=0.0)

@@ -12,7 +12,7 @@ Flow (owner decisions):
 Repo key = first 12 hex characters of the SHA-256 of the absolute path of the git common dir (``repo`` in
 ``meta.json``, for example ``/home/u/dev/x/.git``).
 Store: ``<root>/<key>/notes.jsonl`` (rows: id, text, state, created, src_job) and ``<root>/<key>/active.md`` (one
-line ``- <text>`` for each active note). Root: ``~/.apex-router/notes``; ``APEX_NOTES_DIR`` replaces it.
+legacy line ``- <text>`` or JSON with optional paths, branch, commit and check for each active note). Root: ``~/.apex-router/notes``; ``APEX_NOTES_DIR`` replaces it.
 Folder mode 0700, file mode 0600. Each write is an atomic replace under a lock (``<key>/.lock``).
 Limits: a text has 160 characters or fewer, one line, no control character, no ``<`` or ``>``. A backtick is
 removed before the checks (``collect`` and ``add``). ``collect`` counts a refused line as ``too_long`` or ``bad_chars``.
@@ -147,11 +147,24 @@ def _now_iso() -> str:
 
 # ---- read and write one repo store ---------------------------------------------------------------------------------
 
+SCOPE_FIELDS = ("paths", "branch", "commit", "check")
+
+
+def valid_scope(r: dict) -> bool:
+    paths = r.get("paths", [])
+    return (isinstance(paths, list) and len(paths) <= 12
+            and all(isinstance(p, str) and 0 < len(p) <= 256 and not _BAD_CHARS_RE.search(p) for p in paths)
+            and all(f not in r or (isinstance(r[f], str) and 0 < len(r[f]) <= 256
+                                  and not _BAD_CHARS_RE.search(r[f])) for f in ("branch", "check"))
+            and ("commit" not in r or (isinstance(r["commit"], str)
+                                      and re.fullmatch(r"[0-9a-fA-F]{7,64}", r["commit"]) is not None)))
+
+
 def _valid_row(r) -> bool:
     # the text must be a string: None == clean_text(None) took a row with no text, and `collect` stopped (xval kd0k P1)
     return (isinstance(r, dict) and isinstance(r.get("id"), str) and ID_RE.fullmatch(r["id"]) is not None
             and isinstance(r.get("text"), str) and clean_text(r["text"]) == r["text"]
-            and isinstance(r.get("state"), str) and r["state"] in STATES)
+            and isinstance(r.get("state"), str) and r["state"] in STATES and valid_scope(r))
 
 
 def read_store(key: str) -> dict:
@@ -228,7 +241,10 @@ def active_rows(rows: list[dict]) -> list[dict]:
 def _write(d: Path, rows: list[dict], raw_bad: list[str]) -> None:
     body = "".join(json.dumps(r, sort_keys=True) + "\n" for r in rows) + "".join(ln + "\n" for ln in raw_bad)
     _atomic_write(d / STORE_FILE, body.encode())
-    _atomic_write(d / ACTIVE_FILE, "".join(f"- {r['text']}\n" for r in active_rows(rows)).encode())
+    _atomic_write(d / ACTIVE_FILE, "".join(
+        (json.dumps({"text": r["text"], **{f: r[f] for f in SCOPE_FIELDS if f in r}}, sort_keys=True)
+         if any(f in r for f in SCOPE_FIELDS) else f"- {r['text']}") + "\n"
+        for r in active_rows(rows)).encode())
 
 
 def keys() -> list[str]:
@@ -265,7 +281,7 @@ def cmd_collect(days: float | None = None, now: float | None = None) -> dict:
     now = time.time() if now is None else now
     stats = {"jobs": 0, "jobs_with_notes": 0, "lines": 0, "added": 0, "dup": 0, "too_long": 0, "bad_chars": 0,
              "no_repo": 0, "bad_result": 0, "skipped_repos": 0, "bad_lines": 0}
-    found: dict[str, list[tuple[str, str]]] = {}          # key -> [(text, job id)]
+    found: dict[str, list[tuple[str, str, dict]]] = {}    # key -> [(text, job id, source)]
     for jid, (meta, d) in sorted(jr._scan().items()):
         if meta.get("kind") != "pi" or meta.get("agent") != "worker" or jr.end_class(meta) == "open":
             continue
@@ -296,7 +312,11 @@ def cmd_collect(days: float | None = None, now: float | None = None) -> dict:
             if t is None:
                 stats[why] += 1
             else:
-                found.setdefault(repo_key(repo), []).append((t, src))
+                source = {}
+                commit = meta.get("git_head_end") or meta.get("git_head_start")
+                if isinstance(commit, str) and re.fullmatch(r"[0-9a-fA-F]{7,64}", commit):
+                    source["commit"] = commit
+                found.setdefault(repo_key(repo), []).append((t, src, source))
     for key, items in sorted(found.items()):
         try:
             with _locked(key) as d:
@@ -306,11 +326,11 @@ def cmd_collect(days: float | None = None, now: float | None = None) -> dict:
                 have = {norm(r["text"]) for r in rows}
                 ids = {r["id"] for r in rows}
                 changed = False
-                for t, src in items:
+                for t, src, source in items:
                     if norm(t) in have or note_id(t) in ids:
                         stats["dup"] += 1
                         continue
-                    r = {"id": note_id(t), "text": t, "state": "candidate", "created": _now_iso(), "src_job": src}
+                    r = {"id": note_id(t), "text": t, "state": "candidate", "created": _now_iso(), "src_job": src, **source}
                     rows.append(r)
                     have.add(norm(t))
                     ids.add(r["id"])
@@ -333,7 +353,7 @@ def cmd_list(key: str | None = None, state: str | None = None) -> dict:
         skipped += st["symlink"]
         for r in st["rows"]:
             if state is None or r["state"] == state:
-                out.append({"key": k, **{f: r.get(f) for f in ("id", "state", "created", "src_job", "text")}})
+                out.append({"key": k, **{f: r.get(f) for f in ("id", "state", "created", "src_job", "text", *SCOPE_FIELDS)}})
     return {"notes": out, "bad_lines": bad, "skipped_repos": skipped}
 
 
@@ -371,7 +391,11 @@ def cmd_retire(key: str, ids: list[str]) -> dict:
     return _set_state(key, ids, "retired")
 
 
-def cmd_add(repo: str, text: str) -> dict:
+def cmd_add(repo: str, text: str, *, paths: list[str] | None = None, branch: str | None = None,
+            commit: str | None = None, check: str | None = None) -> dict:
+    scope = {k: v for k, v in dict(paths=paths, branch=branch, commit=commit, check=check).items() if v is not None}
+    if not valid_scope(scope):
+        raise NotesError("bad note scope")
     t, why = check_text(text)
     if t is None:
         raise NotesError(f"bad text ({why}): one line, {TEXT_MAX} characters or fewer after backticks are removed, "
@@ -386,7 +410,7 @@ def cmd_add(repo: str, text: str) -> dict:
         n = sum(1 for r in rows if r["state"] == "active")
         if n >= MAX_ACTIVE:
             raise NotesError(f"repo {key} has {n} active notes, the limit is {MAX_ACTIVE}. Retire a note first")
-        r = {"id": note_id(t), "text": t, "state": "active", "created": _now_iso(), "src_job": None}
+        r = {"id": note_id(t), "text": t, "state": "active", "created": _now_iso(), "src_job": None, **scope}
         rows.append(r)
         _write(d, rows, st["raw_bad"])
         return {"key": key, "id": r["id"], "active": len(active_rows(rows))}
@@ -439,6 +463,10 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("ids", nargs="+")
     p = sub.add_parser("add", help="add one active note")
     p.add_argument("--repo", required=True)
+    p.add_argument("--path", action="append", dest="paths", help="task path glob; repeat for more paths")
+    p.add_argument("--branch")
+    p.add_argument("--commit", help="source commit hash")
+    p.add_argument("--check", help="file:line citation or command name; never executed")
     p.add_argument("text", nargs="+")
     p = sub.add_parser("show", help="the active notes of a repo")
     p.add_argument("--repo", required=True)
@@ -455,7 +483,7 @@ def main(argv: list[str] | None = None) -> int:
         elif a.cmd == "retire":
             res = cmd_retire(a.key, a.ids)
         elif a.cmd == "add":
-            res = cmd_add(a.repo, " ".join(a.text))
+            res = cmd_add(a.repo, " ".join(a.text), paths=a.paths, branch=a.branch, commit=a.commit, check=a.check)
         else:
             res = cmd_show(a.repo)
     except NotesError as e:

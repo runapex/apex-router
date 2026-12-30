@@ -66,7 +66,7 @@ test("parseInbox: keeps valid items, drops an unsafe id, strips control characte
 		assert.ok(it.label.length <= 60 + 1);
 		for (const b of it.open) assert.ok(b.text.length <= 160 + 1 && !/[\x00-\x1f]/.test(b.text));
 	}
-	assert.deepEqual(r.inbox.counts, { running: 2, needs: 3, done: 2 });
+	assert.deepEqual(r.inbox.counts, { running: 2, needs: 3, handled: 0, done: 2 });
 	assert.equal(r.inbox.items[0]!.open[0]!.pri, "P1");
 });
 
@@ -82,6 +82,40 @@ test("parseInbox: junk, wrong shape and too many items never throw", () => {
 	const badOpen = { now: 1, items: [{ id: "a", group: "needs", state: "done", open: Array.from({ length: 999 }, () => ({ key: "0123456789abcdef", text: "t" })) }] };
 	const r2 = parseInbox(JSON.stringify(badOpen));
 	assert.ok(r2.ok && r2.inbox.items[0]!.open.length <= 50, "open list is bounded");
+});
+
+test("handled: parsed, shown only in the All filter, never in the widget", () => {
+	const doc = {
+		now: 1000, complete: true, counts: { running: 0, needs: 1, handled: 46, done: 6 },
+		items: [
+			{ id: "need-1", group: "needs", state: "failed", label: "the parent is gone", open: [], end: 900 },
+			{ id: "hand-1", group: "handled", state: "done", verdict: "NO-GO", label: "a delivered review", end: 950,
+				open: [{ key: "0123456789abcdef", pri: "P2", text: "open line as info", resolved: false }] },
+			{ id: "done-1", group: "done", state: "done", label: "clean work", open: [], end: 800 },
+		],
+	};
+	const r = parseInbox(JSON.stringify(doc));
+	assert.ok(r.ok);
+	assert.deepEqual(r.inbox.counts, { running: 0, needs: 1, handled: 46, done: 6 });
+	assert.deepEqual(r.inbox.items.map(i => i.group), ["needs", "handled", "done"]);
+	const s = new InboxStore({ run: async () => ({ ok: true, stdout: "" }) });
+	s.data = r.inbox;
+	assert.deepEqual(widgetText(s), { text: "⚠ 1 need you", tone: "normal" });
+	s.data = { ...r.inbox, counts: { running: 0, needs: 0, handled: 46, done: 6 } };
+	assert.equal(widgetText(s), undefined, "46 handled items: no widget line");
+	s.data = r.inbox;
+	const { o } = overlay(s);
+	let out = text(o.render(100));
+	assert.match(out, /Needs 1/);
+	assert.match(out, /All 53/, "All counts the handled items");
+	assert.ok(!/a delivered review/.test(out), "handled is not in the Needs filter");
+	o.handleInput(KEY.tab);
+	o.handleInput(KEY.tab);
+	assert.ok(!/a delivered review/.test(text(o.render(100))), "handled is not in the Done filter");
+	o.handleInput(KEY.tab);
+	out = text(o.render(100));
+	assert.match(out, /○ a delivered review/);
+	assert.match(out, /the parent is gone/);
 });
 
 // ---- 9. CLI calls: execFile, 3 s, 2 MiB ---------------------------------------------------------------------

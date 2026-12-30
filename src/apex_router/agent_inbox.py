@@ -1,8 +1,17 @@
 """Agent inbox in the terminal (contract: ``docs/design/AGENTS-INBOX.md`` sections 2-6; owner decisions D24, D25).
 
 One list of all sub-agents: pi jobs, Claude Code sub-agents and Claude Code background agents. Each item is
-``needs`` (you must act), ``running`` or ``done``. The blockers of a done agent stay until the owner resolves them
-(``agents resolve``).
+``needs`` (you must act), ``running``, ``handled`` (a parent session got the result, or a later GO replaced a
+NO-GO) or ``done``. Rule of ``needs`` (owner report 2026-12-30: "45 need you" and only growing):
+  1. a BLOCKED verdict or a BLOCKED section item, in any item; or
+  2. a bad state, a NO-GO or a BLOCKED verdict on an item that no parent session got.
+"Delivered" is proven, never assumed (xval 9rgd): ``delivered(item)`` reads ``meta.delivered_at`` (pi.ts writes it
+when the notice is really sent or a tool gave the result), else the parent session file: a pi job needs an
+``apex-agent-done`` notice or an ``agent_spawn``/``agent_wait``/``agent_result`` result with its id; a Claude sub-agent needs a
+``queued_command`` attachment or a completed tool result with its id. A read failure is "not delivered".
+A claude-bg agent has no parent: never delivered.
+A NO-GO with a later GO in the same cwd and branch is replaced. OPEN lines are information only: they never make
+an item ``needs``. ``agents resolve`` (acks) and the 48 h age limit apply as before.
 
 Sources (read-only, every read capped, every listing capped):
   pi-job      ``<router home>/pi-jobs/<id>/meta.json`` (<= 256 KiB) + the last 8 KiB of ``result.md``.
@@ -70,6 +79,9 @@ NEW_LINES_MAX = 5
 SUB_RUNNING_S = 120.0
 LOCK_WAIT_S = 2.0
 CACHE_LOCK_WAIT_S = 0.2        # the parse cache is optional: skip the save when another run holds it
+SESS_READ_MAX = 64 * 1024 * 1024   # a parent session file above this cannot be read: not delivered
+PI_SESS_READS_MAX = 200            # pi session files read in one run to find a spawn result
+PROOF_LINES_MAX = 20000
 CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
 
 ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
@@ -81,6 +93,7 @@ ROLES = ("xval", "worker", "reviewer", "scout")
 NEEDS_STATES = ("failed", "capped", "blocked", "cancelled", "timed_out")
 NEEDS_MAX_AGE_S = 48 * 3600   # D27 (open): an ended item older than this is "done" with stale=true, not "needs"
 BAD_VERDICTS = ("NO-GO", "BLOCKED")
+GROUPS = ("needs", "running", "handled", "done")
 
 
 # ---- capped reads -----------------------------------------------------------------------------------------
@@ -524,6 +537,27 @@ def parse_blockers(text, labels: str = "all") -> list[dict]:
     return out
 
 
+_BLOCK_LABEL_RE = re.compile(r"^[#*_ \t]*BLOCK", re.I)
+
+
+def has_blocked(text) -> bool:
+    """True when the text has a BLOCKED or BLOCKERS section with at least one item that is not "none"."""
+    if not isinstance(text, str):
+        return False
+    lines = _body(text).splitlines()
+    k = 0
+    while k < len(lines):
+        inline = _start(lines[k], lines[k + 1] if k + 1 < len(lines) else "")
+        if inline is None:
+            k += 1
+            continue
+        got, nxt = _section(lines, k, inline)
+        if got and _BLOCK_LABEL_RE.match(lines[k]):
+            return True
+        k = max(nxt, k + 1)
+    return False
+
+
 def _keyed(iid: str, blockers) -> list[dict]:
     out = []
     for b in blockers:
@@ -591,8 +625,10 @@ def _pi_item(d: Path, name: str, dl) -> dict | None:
     cwd = meta.get("cwd")
     cs, br = _cwd_short(cwd), _branch(meta.get("branch"))
     usage = meta.get("usage") if isinstance(meta.get("usage"), dict) else {}
-    cost = usage.get("cost")
+    from .gpt_cost import corrected_cost
+    cost = corrected_cost(meta)[0]        # D19: old GPT jobs at the new estimate price (read time)
     ahead = meta.get("ahead")
+    ps, psid = meta.get("parentSession"), meta.get("parent_session_id")
     it = {"id": name, "kind": "pi-job", "role": agent if agent in ROLES else "other", "group": None,
           "state": state, "verdict": None, "label": _task_label(meta.get("task")) or _repo_branch(cs, br),
           "cwd_short": cs, "branch": br,
@@ -600,14 +636,26 @@ def _pi_item(d: Path, name: str, dl) -> dict | None:
           "start": _ms(meta.get("started")) or _ms(meta.get("created")),
           "end": None if state == "running" else _ms(meta.get("ended")),
           "cost": round(cost, 4) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None,
-          "open": [], "resume": _resume(cwd, "pi --session-id", meta.get("session_id"))}
+          "open": [], "resume": _resume(cwd, "pi --session-id", meta.get("session_id")),
+          "_delivered": False, "_delivered_at": _ms(meta.get("delivered_at")),
+          "_parents": [ps] if isinstance(ps, str) and ps.endswith(".jsonl") and len(ps) <= 4096 else [],
+          "_parent_sid": psid if isinstance(psid, str) and ID_RE.fullmatch(psid) else None,
+          "_created": _ms(meta.get("created")),
+          "_blocked": False, "_cwd": cwd if isinstance(cwd, str) else None,
+          "_br": _place_branch(meta.get("git_branch") or meta.get("branch"))}
     if state != "running":
         if not dl.ok():
             return None
         text = _tail_text(_read_tail(d / "result.md", RESULT_TAIL))
         it["verdict"] = parse_verdict(text)
         it["open"] = _keyed(name, parse_blockers(text))
+        it["_blocked"] = has_blocked(text)
     return it
+
+
+def _place_branch(b):
+    """The raw branch name for the NO-GO/GO match (never shown)."""
+    return b if isinstance(b, str) and 0 < len(b) <= 200 else None
 
 
 def _pi_items(rh: Path, dl, box) -> None:
@@ -687,7 +735,10 @@ def _bg_item(d: Path, name: str, dl) -> dict | None:
             "start": _iso(st.get("createdAt")), "end": None if state == "running" else _iso(st.get("updatedAt")),
             "cost": None, "open": _keyed(name, blockers),
             "resume": _resume(cwd, "claude attach", name) if BG_SHORT_RE.fullmatch(name) else None,
-            "_sid": sid if isinstance(sid, str) and UUID_RE.fullmatch(sid) else None}
+            "_sid": sid if isinstance(sid, str) and UUID_RE.fullmatch(sid) else None,
+            # a background agent has no parent session: the owner reads it (never delivered)
+            "_delivered": False, "_blocked": has_blocked(out[-RESULT_TAIL:]) if isinstance(out, str) else False,
+            "_cwd": cwd if isinstance(cwd, str) else None, "_br": None}
 
 
 def _bg_items(home: Path, dl, box) -> None:
@@ -803,7 +854,10 @@ def _sub_item(path: Path, aid: str, now: float) -> dict:
             "label": label or _repo_branch(cs, b), "cwd_short": cs, "branch": b, "ahead": None,
             "start": start, "end": None if running else (round(mtime, 3) if mtime else None), "cost": None,
             "open": _keyed(aid, parse_blockers(text, labels="open")),
-            "resume": _resume(cwd, "claude --resume", sid)}
+            "resume": _resume(cwd, "claude --resume", sid),
+            # the parent transcript (<slug>/<session>.jsonl) must hold the result: delivered() checks it
+            "_delivered": False, "_parents": [str(path.parent.parent) + ".jsonl"], "_blocked": has_blocked(text),
+            "_cwd": cwd if isinstance(cwd, str) else None, "_br": _place_branch(br)}
 
 
 def _sub_items(home: Path, now: float, dl, box) -> None:
@@ -896,6 +950,244 @@ def _add_now(it: dict, kind: str, dl, box, agent: str | None = None) -> None:
                      "short": _cut(_one_line(r["short"]), LABEL_MAX)}
 
 
+# ---- delivery proof (xval 9rgd) ---------------------------------------------------------------------------
+
+_JOB_ID_RE = commands.JOB_NAME_RE
+_DONE_TEXT_RE = re.compile(r"Sub-agent job (\d{14}-[a-z0-9]{1,16})(?![a-z0-9])")
+_JOB_HEAD_RE = re.compile(r"^# job (\d{14}-[a-z0-9]{1,16}) — ([a-z_]+)", re.MULTILINE)
+_CLAUDE_GOT_RE = re.compile(r'<task-id>([A-Za-z0-9_-]{1,64})</task-id>|<agent-message from="([A-Za-z0-9_-]{1,64})"')
+_PI_MARKS = (b"apex-agent-done", b'"agent_spawn"', b'"agent_wait"', b'"agent_result"')
+_CLAUDE_MARKS = (b"queued_command", b'"agentId"')
+
+
+def _lines_with(data: bytes, marks) -> list:
+    """The lines of ``data`` that hold one of the byte marks (each line once, at most PROOF_LINES_MAX)."""
+    out, seen = [], set()
+    for mk in marks:
+        i = data.find(mk)
+        while i >= 0 and len(out) < PROOF_LINES_MAX:
+            a = data.rfind(b"\n", 0, i) + 1
+            b = data.find(b"\n", i)
+            b = len(data) if b < 0 else b
+            if a not in seen:
+                seen.add(a)
+                out.append(data[a:b])
+            i = data.find(mk, b)
+    return out
+
+
+def _text_of(content) -> str:
+    if isinstance(content, str):
+        return content[:256 * 1024]
+    if isinstance(content, list):
+        return "\n".join(b["text"] for b in content[:50]
+                         if isinstance(b, dict) and isinstance(b.get("text"), str))[:256 * 1024]
+    return ""
+
+
+def _pi_proof(data: bytes) -> dict:
+    """{"spawn": ids spawned in this pi session, "got": ids whose result this session got}."""
+    spawn, got = set(), set()
+    for ln in _lines_with(data, _PI_MARKS):
+        r = _json(ln)
+        if not isinstance(r, dict):
+            continue
+        if r.get("type") == "custom_message" and r.get("customType") == "apex-agent-done":
+            det = r.get("details") if isinstance(r.get("details"), dict) else {}
+            ids = [det.get("id")] + (det.get("ids")[:100] if isinstance(det.get("ids"), list) else [])
+            got.update(x for x in ids if isinstance(x, str) and _JOB_ID_RE.fullmatch(x))
+            got.update(_DONE_TEXT_RE.findall(_text_of(r.get("content"))))
+        elif r.get("type") == "message" and isinstance(r.get("message"), dict):
+            m = r["message"]
+            if m.get("role") != "toolResult":
+                continue
+            tn = m.get("toolName")
+            if tn == "agent_spawn":
+                det = m.get("details")
+                x = det.get("id") if isinstance(det, dict) else None
+                if isinstance(x, str) and _JOB_ID_RE.fullmatch(x):
+                    spawn.add(x)
+            if tn in ("agent_spawn", "agent_wait", "agent_result"):
+                # the final result of a job starts with "# job <id> — <state>"; a running job shows a status line
+                got.update(i for i, st in _JOB_HEAD_RE.findall(_text_of(m.get("content")))
+                           if st not in ("running", "queued"))
+    return {"spawn": sorted(spawn), "got": sorted(got)}
+
+
+def _claude_proof(data: bytes) -> dict:
+    """{"got": agent ids whose result this Claude transcript got}: a queued_command attachment (the notice went
+    into the conversation) or a completed tool result. A queue entry alone or an async launch is no proof."""
+    got = set()
+    for ln in _lines_with(data, _CLAUDE_MARKS):
+        r = _json(ln)
+        if not isinstance(r, dict):
+            continue
+        att = r.get("attachment")
+        if r.get("type") == "attachment" and isinstance(att, dict) and att.get("type") == "queued_command" \
+                and isinstance(att.get("prompt"), str):
+            for a, b in _CLAUDE_GOT_RE.findall(att["prompt"][:256 * 1024]):
+                got.add(a or b)
+        tr = r.get("toolUseResult")
+        if r.get("type") == "user" and isinstance(tr, dict) and isinstance(tr.get("agentId"), str) \
+                and tr.get("status") == "completed":
+            got.add(tr["agentId"])
+    return {"spawn": [], "got": sorted(got)}
+
+
+def pi_sessions_root(home=None) -> Path:
+    v = os.environ.get("APEX_PI_SESSIONS")
+    if v:
+        return Path(v)
+    return (Path(home) if home else Path.home()) / ".pi" / "agent" / "sessions"
+
+
+class _Proofs:
+    """Reads parent session files for ``delivered``: each file at most once per run, the result kept in the parse
+    cache by (inode, size, mtime). Every read is capped; a file that cannot be read gives no proof."""
+
+    def __init__(self, home=None, pi_root=None, dl=None, cache=None):
+        self.home = Path(home) if home else Path.home()
+        self.pi_root = Path(pi_root) if pi_root else pi_sessions_root(self.home)
+        self.dl, self.cache = dl, cache
+        self.files: dict = {}
+        self.listing: list | None = None
+        self.cursor = 0
+        self.reads = 0
+        self.spawned: dict = {}
+        self.cut = False
+
+    def _ok(self) -> bool:
+        if self.dl is not None and not self.dl.ok():
+            self.cut = True
+            return False
+        return True
+
+    def proof(self, path, kind: str):
+        key = str(path)
+        if key in self.files:
+            return self.files[key]
+        sig = _sig(key)
+        if sig[0] is None:
+            self.files[key] = None
+            return None
+        ck = f"x:{kind}:{key}"
+        got = self.cache.get(ck, sig) if self.cache else None
+        if got is None:
+            if not self._ok():
+                return None
+            data = _read_small(key, SESS_READ_MAX)
+            if data is None:
+                self.files[key] = None
+                return None
+            got = _pi_proof(data) if kind == "pi" else _claude_proof(data)
+            if self.cache:
+                self.cache.put(ck, sig, got)
+        self.files[key] = got
+        return got
+
+    def _list(self) -> list:
+        if self.listing is None:
+            out = []
+            dirs, cut = _scan(self.pi_root, SLUG_DIRS_MAX)
+            self.cut |= cut
+            for d in dirs:
+                if not _is_dir(d) or len(out) >= STATS_MAX:
+                    continue
+                ents, cut = _scan(d.path)
+                self.cut |= cut
+                for f in ents:
+                    if not f.name.endswith(".jsonl") or len(out) >= STATS_MAX:
+                        continue
+                    try:
+                        st = f.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if stat.S_ISREG(st.st_mode):
+                        out.append((st.st_mtime, f.path))
+            out.sort(reverse=True)
+            self.listing = out
+        return self.listing
+
+    def by_sid(self, sid: str) -> list:
+        end = f"_{sid}.jsonl"
+        return [p for _, p in self._list() if os.path.basename(p).endswith(end) or os.path.basename(p) == sid + ".jsonl"]
+
+    def spawners(self, iid: str, created) -> list:
+        """Pi session files that hold the spawn result of ``iid``. Reads the session files newest first, only
+        those changed at or after ``created`` (the spawn result comes after the job start), at most
+        PI_SESS_READS_MAX in one run."""
+        lst = self._list()
+        while iid not in self.spawned and self.cursor < len(lst) and self.reads < PI_SESS_READS_MAX:
+            mt, p = lst[self.cursor]
+            if created is not None and mt < created:
+                break
+            if not self._ok():
+                break
+            self.cursor += 1
+            self.reads += 1
+            got = self.proof(p, "pi")
+            for x in (got or {}).get("spawn", ()):
+                self.spawned.setdefault(x, []).append(p)
+        return self.spawned.get(iid, [])
+
+
+def delivered(item: dict, proofs: _Proofs | None = None) -> bool:
+    """True only when a parent session got the result of ``item``; the one rule for the inbox and the arena.
+    pi-job: ``meta.delivered_at`` (preferred), else a done notice or a tool result with its id in a parent session
+    file (meta.parentSession, the file of parent_session_id, or the session that holds its spawn result).
+    claude-sub: a queued_command attachment or a completed tool result in the parent transcript.
+    claude-bg, a running item, or a read failure: False."""
+    if not isinstance(item, dict) or item.get("state") == "running":
+        return False
+    kind, iid = item.get("kind"), item.get("id")
+    if not isinstance(iid, str) or kind not in ("pi-job", "claude-sub"):
+        return False
+    da = item.get("_delivered_at")
+    if kind == "pi-job" and isinstance(da, (int, float)) and not isinstance(da, bool) and da > 0:
+        return True
+    px = proofs or _Proofs()
+    pk = "pi" if kind == "pi-job" else "claude"
+    seen = set()
+
+    def has(paths) -> bool:
+        for p in paths:
+            if p in seen:
+                continue
+            seen.add(p)
+            got = px.proof(p, pk)
+            if got and iid in got.get("got", ()):
+                return True
+        return False
+    if has(item.get("_parents") or []):
+        return True
+    if kind != "pi-job":
+        return False
+    sid = item.get("_parent_sid")
+    if isinstance(sid, str) and sid and has(px.by_sid(sid)):
+        return True
+    return has(px.spawners(iid, item.get("_created")))
+
+
+def _delivery_matters(it: dict) -> bool:
+    return it["state"] != "running" and (it["state"] in NEEDS_STATES or it.get("verdict") in BAD_VERDICTS
+                                         or bool(it.get("open")))
+
+
+def _deliveries(box, dl) -> None:
+    """Set ``_delivered`` of the ended items where it can change the group, newest first, inside the deadline."""
+    px = _Proofs(box.home, box.pi_root, dl, box.cache)
+    with box.lock:
+        items = [i for i in box.items if _delivery_matters(i)]
+    items.sort(key=lambda i: -(_t(i) or 0))
+    for it in items:
+        if not dl.ok() or box.closed:
+            box.incomplete()
+            return
+        it["_delivered"] = delivered(it, px)
+    if px.cut:
+        box.incomplete()
+
+
 # ---- collect ----------------------------------------------------------------------------------------------
 
 class _Deadline:
@@ -910,8 +1202,9 @@ class _Deadline:
 
 
 class _Box:
-    def __init__(self, home, rh, now):
+    def __init__(self, home, rh, now, pi_root=None):
         self.home, self.rh, self.now = home, rh, now
+        self.pi_root = pi_root
         self.items: list = []
         self.complete = True
         self.closed = False
@@ -944,7 +1237,7 @@ def _work(box: _Box, dl: _Deadline) -> None:
     except Exception:  # noqa: BLE001
         box.cache = None
     for fn in (lambda: _bg_items(box.home, dl, box), lambda: _sub_items(box.home, box.now, dl, box),
-               lambda: _pi_items(box.rh, dl, box)):
+               lambda: _pi_items(box.rh, dl, box), lambda: _deliveries(box, dl)):
         if box.closed:
             return
         try:
@@ -953,7 +1246,33 @@ def _work(box: _Box, dl: _Deadline) -> None:
             box.incomplete()
 
 
-def _apply_acks(it: dict, acks: dict | None, now: float | None = None) -> None:
+def _t(it: dict):
+    t = it.get("end") or it.get("start")
+    return t if isinstance(t, (int, float)) and not isinstance(t, bool) and t == t and abs(t) < 1e15 else None
+
+
+def _go_index(items: list) -> dict:
+    """(cwd, branch) -> time of the newest GO in that place."""
+    out: dict = {}
+    for it in items:
+        if it.get("verdict") == "GO" and it.get("_cwd") and it["state"] != "running":
+            t = _t(it)
+            if t is not None:
+                k = (it["_cwd"], it.get("_br"))
+                out[k] = max(out.get(k, t), t)
+    return out
+
+
+def _superseded(it: dict, gos: dict | None) -> bool:
+    """A NO-GO with a later GO in the same cwd and branch (a fix round after a failed review round)."""
+    if it.get("verdict") != "NO-GO" or not it.get("_cwd") or not gos:
+        return False
+    later, t = gos.get((it["_cwd"], it.get("_br"))), _t(it)
+    return later is not None and t is not None and later > t
+
+
+def _apply_acks(it: dict, acks: dict | None, now: float | None = None, gos: dict | None = None) -> None:
+    """Set ``group`` and ``stale`` of one item (rule: module doc). ``gos`` is ``_go_index`` of all items."""
     e = (acks or {}).get(it["id"])
     keys = set(e.get("keys", ())) if isinstance(e, dict) else set()
     all_ = isinstance(e, dict) and e.get("all") is True
@@ -963,8 +1282,13 @@ def _apply_acks(it: dict, acks: dict | None, now: float | None = None) -> None:
     s_ok = all_ and e.get("state") == it["state"]
     it["_bad_state"] = it["state"] in NEEDS_STATES and not s_ok
     it["_bad_verdict"] = it["verdict"] in BAD_VERDICTS and not v_ok
+    sup = _superseded(it, gos)
+    delivered = it.get("_delivered") is True
+    blocked = (it["verdict"] == "BLOCKED" and not v_ok) or (it.get("_blocked") is True and not all_)
+    bad_verdict = it["_bad_verdict"] and not sup
+    needs = blocked or (not delivered and (it["_bad_state"] or bad_verdict))
     it["stale"] = False
-    if it["_bad_state"] or it["_bad_verdict"] or any(not o["resolved"] for o in it["open"]):
+    if needs:
         t = it.get("end") or it.get("start")
         if it["state"] != "running" and now is not None and isinstance(t, (int, float)) and now - t > NEEDS_MAX_AGE_S:
             it["group"], it["stale"] = "done", True     # 522 old items on the real home hid the new ones
@@ -972,6 +1296,9 @@ def _apply_acks(it: dict, acks: dict | None, now: float | None = None) -> None:
             it["group"] = "needs"
     elif it["state"] == "running":
         it["group"] = "running"
+    elif (delivered or sup) and (it["_bad_state"] or it["_bad_verdict"]
+                                 or any(not o["resolved"] for o in it["open"])):
+        it["group"] = "handled"
     else:
         it["group"] = "done"
 
@@ -982,8 +1309,9 @@ def _order(items: list) -> list:
         return (-t, _neg(i["id"]))
     needs = sorted((i for i in items if i["group"] == "needs"), key=newest)
     run = sorted((i for i in items if i["group"] == "running"), key=lambda i: (i.get("start") or 0, i["id"]))
+    handled = sorted((i for i in items if i["group"] == "handled"), key=newest)
     done = sorted((i for i in items if i["group"] == "done"), key=newest)
-    return needs + run + done
+    return needs + run + handled + done
 
 
 def _neg(s: str):
@@ -994,8 +1322,8 @@ def _public(it: dict) -> dict:
     return {k: v for k, v in it.items() if not k.startswith("_")}
 
 
-def _gather(home, rh, now, deadline_s):
-    box = _Box(home, rh, now)
+def _gather(home, rh, now, deadline_s, pi_root=None, save_cache=True):
+    box = _Box(home, rh, now, pi_root)
     dl = _Deadline(deadline_s)
     t = threading.Thread(target=_work, args=(box, dl), name="agent-inbox", daemon=True)
     t.start()
@@ -1004,20 +1332,24 @@ def _gather(home, rh, now, deadline_s):
         box.closed = True
         items = list(box.items)
     complete = box.complete and not t.is_alive()
-    if box.cache is not None:
+    if box.cache is not None and save_cache:
         box.cache.save()
     acks = ack_read(rh)
+    gos = _go_index(items)
     for it in items:
-        _apply_acks(it, acks if isinstance(acks, dict) else None, now)
+        _apply_acks(it, acks if isinstance(acks, dict) else None, now, gos)
     return _order(items), complete
 
 
-def collect(*, home=None, router_home=None, now: float | None = None, deadline_s: float = DEADLINE_S) -> dict:
-    """The ``apex-router agents --json`` document (contract section 4)."""
+def collect(*, home=None, router_home=None, now: float | None = None, deadline_s: float = DEADLINE_S,
+            pi_sessions=None, save_cache: bool = True) -> dict:
+    """The ``apex-router agents --json`` document (contract section 4). ``pi_sessions``: the pi session root for
+    the delivery proof (default: $APEX_PI_SESSIONS, else <home>/.pi/agent/sessions). ``save_cache=False``: no
+    write (the arena is read-only)."""
     now = time.time() if now is None else now
     home, rh = _homes(home, router_home)
-    items, complete = _gather(home, rh, now, deadline_s)
-    counts = {"running": 0, "needs": 0, "done": 0}
+    items, complete = _gather(home, rh, now, deadline_s, pi_sessions, save_cache)
+    counts = {g: 0 for g in GROUPS}
     for it in items:
         counts[it["group"]] += 1
     return {"now": round(now, 3), "complete": complete, "counts": counts,
@@ -1030,8 +1362,9 @@ def _cap(items: list) -> list:
     run = [i for i in items if i["group"] == "running"][:ITEMS_MAX]
     rest = ITEMS_MAX - len(run)
     needs = [i for i in items if i["group"] == "needs"][:rest]
-    done = [i for i in items if i["group"] == "done"][:rest - len(needs)]
-    return needs + run + done
+    handled = [i for i in items if i["group"] == "handled"][:rest - len(needs)]
+    done = [i for i in items if i["group"] == "done"][:rest - len(needs) - len(handled)]
+    return needs + run + handled + done
 
 
 def _find(iid: str, home, rh, now, deadline_s=DEADLINE_S):
@@ -1170,7 +1503,7 @@ def ack_write(rh, iid: str, *, keys=(), all_: bool = False, verdict=None, state=
 
 # ---- surfaces ---------------------------------------------------------------------------------------------
 
-_GROUP_MARK = {"needs": "⚠", "running": "●", "done": "✓"}
+_GROUP_MARK = {"needs": "⚠", "running": "●", "handled": "○", "done": "✓"}
 
 
 def _age(now, t):
@@ -1187,14 +1520,15 @@ def _table(doc) -> str:
     now = doc["now"]
     out = []
     c = doc["counts"]
-    out.append(f"agents: ● {c['running']} running  ⚠ {c['needs']} need you  ✓ {c['done']} done"
+    out.append(f"agents: ● {c['running']} running  ⚠ {c['needs']} need you  ○ {c['handled']} handled"
+               f"  ✓ {c['done']} done"
                + ("" if doc["complete"] else "  (not complete: deadline)"))
     last = None
     for it in doc["items"]:
         if it["group"] != last:
             last = it["group"]
             out.append("")
-            out.append({"needs": "NEEDS YOU", "running": "RUNNING", "done": "DONE"}[last])
+            out.append({"needs": "NEEDS YOU", "running": "RUNNING", "handled": "HANDLED", "done": "DONE"}[last])
         n_open = sum(1 for o in it["open"] if not o["resolved"])
         extra = []
         if it["verdict"]:
@@ -1477,7 +1811,7 @@ def result_lines(rh, iid: str) -> list[str] | None:
 
 def main(argv=None, *, home=None, router_home=None, now: float | None = None) -> int:
     ap = argparse.ArgumentParser(prog="apex-router agents", description="agent inbox: pi jobs, Claude Code "
-                                 "sub-agents and background agents (needs you, running, done)")
+                                 "sub-agents and background agents (needs you, running, handled, done)")
     ap.add_argument("--json", action="store_true", help="the contract JSON document")
     ap.add_argument("--line", action="store_true", help="one status line: ● running ⚠ need you")
     ap.add_argument("--new-blockers", action="store_true", help="new unresolved blockers since the last call")

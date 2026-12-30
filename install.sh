@@ -38,7 +38,7 @@
 #                       plus apex-ste (STE format), apex-hangguard (bash hang guard), apex-compact (compaction
 #                       ledger + guard rules), apex-coldmask (mask old tool output after a long gap),
 #                       apex-agents (sub-agents), apex-toollimit (bash result limit; off until
-#                       APEX_TOOL_LIMIT is set)
+#                       APEX_TOOL_LIMIT is set), apex-maskedpipe (pipeline failure warning)
 #         --no-ste      do not add the ASD-STE100 format block to ~/.claude/CLAUDE.md
 #         --books-index  install the local booksearch tool ([books] extra + wrapper + pi/claude commands)
 #         --proxy-config F  wire Claude Code through a proxy via ~/.claude/settings.json
@@ -196,7 +196,8 @@ install_package() {
 
   say "creating venv + installing the package"
   # Core is dependency-free; add extras only for the tiers the user opted into.
-  local extras="dev"
+  # [arena] is rich (one pure-Python package) for `apex-router arena`, the live agent map.
+  local extras="dev,arena"
   # The [ornith] extra is mlx-lm, needed only by the RETIRED MLX server. Local inference is ollama
   # now (an external binary, not a Python dep) and nothing under src/ imports mlx_lm, so a fresh
   # install no longer pulls it. The extra stays declared in pyproject for the legacy replay path.
@@ -720,6 +721,12 @@ install_pi() {
     echo "     and merge $src/models.json into ~/.pi/agent/models.json (see docs/RUNBOOK-pi-integration.md)"
     return 0
   fi
+  # Load owner STOP before extensions that can transform or handle owner input.
+  if pi install "$src/apex-stop.ts" >/dev/null 2>&1; then
+    ok "apex-stop extension installed (persistent owner STOP tool gate)"
+  else
+    warn "pi install failed — add it manually: pi install $src/apex-stop.ts"
+  fi
   say "installing pi per-task router extension"
   if pi install "$src/apex-route.ts" >/dev/null 2>&1; then
     ok "apex-route extension installed (>>local / >>kimi / >>frontier / >>deep, and /apex-route)"
@@ -727,10 +734,10 @@ install_pi() {
     warn "pi install failed — add it manually: pi install $src/apex-route.ts"
   fi
   # STE default format, hang guard, sub-agents (docs/DESIGN-pi-subagents.md). Each one is opt-out by env:
-  # APEX_STE=0, APEX_HANGGUARD=0, APEX_COLDMASK=0; apex-agents adds tools only; apex-toollimit acts only with
-  # APEX_TOOL_LIMIT.
+  # APEX_STE=0, APEX_HANGGUARD=0, APEX_COLDMASK=0 and APEX_MASKED_PIPE_WARN=0 stop their extensions.
+  # apex-agents adds tools only; apex-toollimit acts only with APEX_TOOL_LIMIT set.
   local ext
-  for ext in apex-ste apex-hangguard apex-compact apex-coldmask apex-agents apex-playbook apex-toollimit; do
+  for ext in apex-ste apex-hangguard apex-compact apex-coldmask apex-agents apex-playbook apex-toollimit apex-maskedpipe; do
     if pi install "$src/$ext.ts" >/dev/null 2>&1; then ok "$ext extension installed"
     else warn "pi install failed — add it manually: pi install $src/$ext.ts"; fi
   done

@@ -38,6 +38,14 @@ test("extractIds: sha, EYE-n, pi job id, #PR; not words, dates or plain numbers"
 	assert.deepEqual(extractIds(t), ["3076a01", "EYE-147593", "20261026-101112-ab12", "#4521"]);
 });
 
+test("P2-3: ordinary compaction keeps the original id pattern", () => {
+	const ids = "EYE-1 OPS-2 ABC2-3 UTF-8 SHA-256 ISO-8601 RFC-2119 2818dd4 #1234";
+	assert.deepEqual(extractIds(ids), ["EYE-1", "2818dd4", "#1234"]);
+	const s = new FakeSession();
+	s.user(ids);
+	assert.deepEqual(active(updateLedger(null, s.entries), "id").map(i => i.text), ["EYE-1", "2818dd4", "#1234"]);
+});
+
 test("extractNogo: NO-GO lines, max 3 per message", () => {
 	assert.deepEqual(extractNogo("verdict: NO-GO — race in lock\nok\nNO GO: missing test"), ["verdict: NO-GO — race in lock", "NO GO: missing test"]);
 	assert.deepEqual(extractNogo("GO"), []);
@@ -196,7 +204,8 @@ test("cap: drop retired, then done, then oldest ids; active rules and the error 
 	assert.ok(l.items.includes(ids.at(-1)!));
 	capLedger(l, 200);
 	assert.ok(l.items.includes(err), "the error is never dropped");
-	assert.ok(ledgerTokens(l) <= 200 || l.items.length === 1);
+	assert.ok(l.items.includes(rule), "C1: an active rule is never dropped");
+	assert.deepEqual(l.items, [rule, err], "only protected items stay over the cap");
 });
 
 test("cap: default 3000 tokens holds a big ledger", () => {

@@ -1,0 +1,28 @@
+{
+  "entries": [
+    {
+      "name": "pr-bundle",
+      "file": "pr-bundle.sh",
+      "desc": "Review bundle for one Stash PR: pr.json, diff, comments, approvals, builds, failed tests, Jira, worktree, summary",
+      "words": "pr,review,bundle,stash,jenkins,jira,worktree,diff",
+      "inputs": ["pr-id"],
+      "outputs": ["review-bundle", "pr", "pr-status", "diff", "ci-status", "test-result", "jira-ticket", "worktree", "report"],
+      "systems": ["stash", "jenkins", "jira", "git", "local"],
+      "auth": ["stash-token", "jenkins-token", "jira-token", "ssh"],
+      "effects": ["read", "write-local"],
+      "xclass": "X0"
+    },
+    {
+      "name": "devbox-suite",
+      "file": "devbox-suite.sh",
+      "desc": "Start ultron suites on a dev box, wait with a bounded check loop, write a pass/fail table (--dry-run)",
+      "words": "ultron,suite,devbox,devtest,junit,regression",
+      "inputs": ["deployment"],
+      "outputs": ["test-result", "report"],
+      "systems": ["dev-box", "pce", "local"],
+      "auth": ["ssh"],
+      "effects": ["read", "write-local", "write-remote"],
+      "xclass": "X1"
+    }
+  ]
+}

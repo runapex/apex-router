@@ -21,11 +21,12 @@ less than 20 s left, the run stops and the other jobs stay for the next run. Why
 
 Outside pass (design docs/research/2026-12-21-rsi-core.md, section 10): the inside label (haiku) is a gate only; a level
 change needs an outside label. After the inside pass, in the same run and lock, with the time that is left of
---max-seconds, a judge of a second model family (APEX_OUTCOME_JUDGE_OUTSIDE, default it-entra-gpt-6.1-sol, pi provider
-`foundry-gpt`, Responses API) labels the ended jobs of a test arm a second time, into labels/job_outcomes_outside.jsonl.
+--max-seconds, a judge of another job model family labels ended test arm jobs into labels/job_outcomes_outside.jsonl.
+Claude jobs use APEX_OUTCOME_JUDGE_OUTSIDE (default it-entra-gpt-6.1-sol), provider `foundry-gpt`, Responses API.
+GPT jobs use APEX_OUTCOME_JUDGE_OUTSIDE_CLAUDE (default it-entra-claude-sonnet-5-5), provider `foundry`, Messages API.
 Opt-in: the pass runs only when labels/job_outcomes_outside.on exists (the text goes to a second upstream). A test arm
 job is a job in an arm of a lever (TEST_ARMS: route arm, think arm, turn arm, tool arm, notes arm; see is_test_arm). --outside-limit
-(default 60). A judge of the same family as the inside judge is refused. A failure of the outside pass never changes
+(default 60). Unknown job families and judges of the job family are refused. A failure of the outside pass never changes
 the exit code and never touches the inside labels.
 
 Usage:
@@ -41,6 +42,7 @@ import fcntl
 import glob
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -58,6 +60,7 @@ JUDGE = os.environ.get("APEX_OUTCOME_JUDGE", "it-entra-claude-haiku-5-5")
 THINK = os.environ.get("APEX_OUTCOME_THINK", "0") == "1"  # adaptive thinking of the judge: no gain measured (0.89 vs 0.90), default off
 LABELER = f"{JUDGE}/guide-v1{'/think' if THINK else ''}"
 JUDGE_OUTSIDE = os.environ.get("APEX_OUTCOME_JUDGE_OUTSIDE", "it-entra-gpt-6.1-sol")
+JUDGE_OUTSIDE_CLAUDE = os.environ.get("APEX_OUTCOME_JUDGE_OUTSIDE_CLAUDE", "it-entra-claude-sonnet-5-5")
 OUTSIDE_PROVIDER = "foundry-gpt"
 OUTSIDE_API_VERSION = "2025-04-01-preview"   # default when auth.json has no foundry-gpt.env.AZURE_OPENAI_API_VERSION
 OUTSIDE_LIMIT = 60                            # jobs in one run (--outside-limit)
@@ -178,14 +181,16 @@ def _open(req, timeout):
     return urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout)
 
 
-def ask(base: str, key: str, items: list[dict], timeout: int = 180) -> tuple[list[dict], dict]:
-    """One judge call for a group of items. Returns (valid label rows, usage)."""
+def ask(base: str, key: str, items: list[dict], timeout: int = 180, *,
+        model: str | None = None, think: bool | None = None) -> tuple[list[dict], dict]:
+    """One Messages API judge call. Defaults to the inside judge and its thinking setting."""
     body = {
-        "model": JUDGE, "max_tokens": 400 * len(items) + 200,
+        "model": JUDGE if model is None else model, "max_tokens": 400 * len(items) + 200,
         "system": [{"type": "text", "text": GUIDE, "cache_control": {"type": "ephemeral"}}],
         "messages": [{"role": "user", "content": "\n".join(json.dumps(i, ensure_ascii=False) for i in items)}],
     }
-    if THINK:
+    thinking = THINK if think is None else think
+    if thinking:
         body["thinking"] = {"type": "adaptive"}
         body["max_tokens"] += 4000
     req = urllib.request.Request(
@@ -236,9 +241,33 @@ def parse_rows(text: str, items: list[dict]) -> list[dict]:
     return list(rows.values())
 
 
-def family(model: str) -> str | None:
-    m = (model or "").lower()
-    return next((f for f in ("claude", "gpt") if f in m), None)
+# Same token rule as job_record.family. The standalone script must also reject ambiguous model names.
+_FAMILY_RES = tuple((f, re.compile(rf"(?<![a-z0-9]){f}(?![a-z0-9])")) for f in ("claude", "gpt"))
+
+
+def family(model) -> str | None:
+    if not isinstance(model, str):
+        return None
+    hit = [f for f, rx in _FAMILY_RES if rx.search(model.lower())]
+    return hit[0] if len(hit) == 1 else None
+
+
+def outside_judge(model) -> str | None:
+    """Select a judge only for a known job family, with a known and different judge family."""
+    fm = family(model)
+    if fm is None:
+        return None
+    judge = JUDGE_OUTSIDE_CLAUDE if fm == "gpt" else JUDGE_OUTSIDE
+    fj = family(judge)
+    return judge if fj is not None and fj != fm else None
+
+
+def valid_outside_row(row) -> bool:
+    """True when a stored outside row is from a judge of another, known family than its job model."""
+    if not isinstance(row, dict) or not isinstance(row.get("labeler"), str):
+        return False
+    fj, fm = family(row["labeler"].split("/", 1)[0]), family(row.get("model"))
+    return fj is not None and fm is not None and fj != fm
 
 
 def same_family(a: str, b: str) -> bool:
@@ -322,13 +351,14 @@ class Calls:
     time budget. Why (xval qgm3): 5 groups x (180 s + 45 s + 180 s) = 2025 s is above the 1500 s limit of the
     nightly step, so each call gets only the time that is left, and a failed retry stops all later retries."""
 
-    def __init__(self, base: str, key: str, wait: float, deadline: float | None, outside: bool = False):
+    def __init__(self, base: str, key: str, wait: float, deadline: float | None, outside: bool = False,
+                 job_family: str = "claude"):
         self.base, self.key, self.wait, self.deadline = base, key, wait, deadline
         self.retry = bool(wait and wait > 0)
-        self.outside = outside  # True: ask_outside and proxy_outside (looked up at call time: tests replace them)
+        self.outside, self.job_family = outside, job_family
 
     def reread(self) -> tuple[str, str]:
-        return proxy_outside() if self.outside else proxy()
+        return proxy_outside() if self.outside and self.job_family == "claude" else proxy()
 
     def left(self) -> float:
         return float("inf") if self.deadline is None else self.deadline - CLOCK()
@@ -337,7 +367,10 @@ class Calls:
         left = self.left()
         if left < MIN_CALL:
             raise RunBudget()
-        return (ask_outside if self.outside else ask)(self.base, self.key, items, timeout=max(1, int(min(CALL_TIMEOUT, left))))
+        timeout = max(1, int(min(CALL_TIMEOUT, left)))
+        if self.outside and self.job_family == "gpt":
+            return ask(self.base, self.key, items, timeout=timeout, model=JUDGE_OUTSIDE_CLAUDE, think=False)
+        return (ask_outside if self.outside else ask)(self.base, self.key, items, timeout=timeout)
 
 
 def ask_retry(st: Calls, items: list[dict], label: str) -> tuple[list[dict], dict]:
@@ -359,24 +392,27 @@ def ask_retry(st: Calls, items: list[dict], label: str) -> tuple[list[dict], dic
     return out
 
 
-def labelled_ids(path: str | None = None) -> set[str]:
+def labelled_ids(path: str | None = None, counts=None) -> set[str]:
+    """Job ids with a row in ``path``. ``counts(row)`` (optional) decides which rows count as done."""
     done = set()
     try:
         with open(path or OUT) as fh:
             for line in fh:
                 try:
-                    done.add(json.loads(line)["job"])
-                except (ValueError, KeyError):
+                    row = json.loads(line)
+                    if counts is None or counts(row):
+                        done.add(row["job"])
+                except (ValueError, KeyError, TypeError, AttributeError):
                     continue
     except OSError:
         pass
     return done
 
 
-def pending(max_age_days: float, limit: int, out_path: str | None = None, keep=None) -> list[tuple[dict, dict]]:
+def pending(max_age_days: float, limit: int, out_path: str | None = None, keep=None, counts=None) -> list[tuple[dict, dict]]:
     """(judge item, job facts) for ended pi jobs with no label in ``out_path`` (default OUT), oldest first.
-    ``keep(meta)`` is an extra filter (the outside pass: test arm jobs only)."""
-    done = labelled_ids(out_path)
+    ``keep(meta)`` is an extra filter (the outside pass: test arm jobs only). ``counts(row)``: see labelled_ids."""
+    done = labelled_ids(out_path, counts)
     floor = (time.time() - max_age_days * 86400) * 1000
     out = []
     for g in JOB_GLOBS:
@@ -480,17 +516,17 @@ def _outside(a, start: float) -> None:
     """The outside pass. Its own summary line; no job text in an output line."""
     limit = getattr(a, "outside_limit", OUTSIDE_LIMIT)
     on = outside_on()
+    if not on and not a.dry_run:
+        return
+    # A stored row of a judge of the job family is not an outside label (xval qoaq P2): label the job again.
+    # The job record keeps the last row of a job, so the new row replaces the old one there.
+    todo = [p for p in pending(a.max_age_days, 0, out_outside(), is_test_arm, valid_outside_row)
+            if outside_judge(p[1].get("model")) is not None]
     if a.dry_run:
-        n = len(pending(a.max_age_days, 0, out_outside(), is_test_arm))
-        print(f"outside labels: {n} ended test arm jobs with no outside label (judge {JUDGE_OUTSIDE}, limit {limit}, "
-              f"marker {'on' if on else 'off'})")
+        print(f"outside labels: {len(todo)} ended test arm jobs with no outside label "
+              f"(judges {JUDGE_OUTSIDE}, {JUDGE_OUTSIDE_CLAUDE}, limit {limit}, marker {'on' if on else 'off'})")
         return
-    if not on:
-        return
-    if same_family(JUDGE_OUTSIDE, JUDGE):
-        print(f"outside labels: skipped; judge {JUDGE_OUTSIDE} is of the same family as {JUDGE}")
-        return
-    todo = pending(a.max_age_days, limit, out_outside(), is_test_arm)
+    todo = todo[:limit] if limit else todo
     if not todo:
         print("  outside labelled 0, not labelled 0; tokens in 0 out 0")
         return
@@ -502,24 +538,47 @@ def _outside(a, start: float) -> None:
         print(f"  outside labelled 0, not labelled {len(todo)}; tokens in 0 out 0")
         print(f"  outside: the time budget of the run ({budget:g} s) is used; {len(todo)} jobs stay for the next run", file=sys.stderr)
         return
-    base, key = proxy_outside()
-    st = Calls(base, key, getattr(a, "retry_wait", RETRY_WAIT), deadline, outside=True)
-    labeler = f"{JUDGE_OUTSIDE}/guide-v1"
-    n_ok = n_fail = 0
-    tok = collections.Counter()
+    # Split each oldest-first group by family. Do not send later groups ahead of older groups.
+    parts = []
     for k in range(0, len(todo), a.group):
-        part = todo[k:k + a.group]
-        label = f"outside group {k // a.group + 1}"
+        by_family = collections.defaultdict(list)
+        for p in todo[k:k + a.group]:
+            by_family[family(p[1]["model"])].append(p)
+        parts.extend(by_family.items())
+    states = {}
+    unavailable = set()
+    wait = getattr(a, "retry_wait", RETRY_WAIT)
+    retry = bool(wait and wait > 0)  # a failed retry stops later retries across both providers
+    n_ok, n_fail = 0, len(todo)
+    tok = collections.Counter()
+    for k, (fam, part) in enumerate(parts):
+        label = f"outside group {k + 1}"
+        if fam in unavailable:
+            continue
         try:
-            rows, usage = ask_retry(st, [i for i, _ in part], label)
+            if fam not in states:
+                if deadline is not None and deadline - CLOCK() < KEY_TIMEOUT + MIN_CALL:
+                    raise RunBudget()
+                try:
+                    base, key = (proxy if fam == "gpt" else proxy_outside)()
+                except Exception:  # no repeated failed key reads; the other provider can still start
+                    unavailable.add(fam)
+                    raise
+                states[fam] = Calls(base, key, wait, deadline, outside=True, job_family=fam)
+            st = states[fam]
+            st.retry = retry
+            try:
+                rows, usage = ask_retry(st, [i for i, _ in part], label)
+            finally:
+                retry = st.retry
         except RunBudget:
-            n_fail += len(todo) - k
-            print(f"  {label}: the time budget of the run ({budget:g} s) is used; {len(todo) - k} jobs stay for the next run", file=sys.stderr)
+            left_jobs = sum(len(p) for _, p in parts[k:])
+            print(f"  {label}: the time budget of the run ({budget:g} s) is used; {left_jobs} jobs stay for the next run", file=sys.stderr)
             break
         except Exception as e:  # noqa: BLE001
-            n_fail += len(part)
             print(f"  {label}: call failed ({why(e)}); skipped", file=sys.stderr)
             continue
+        labeler = f"{outside_judge(part[0][1]['model'])}/guide-v1"
         for u in ("input_tokens", "output_tokens"):
             v = usage.get(u, 0)
             tok[u] += v if isinstance(v, int) and not isinstance(v, bool) else 0
@@ -528,11 +587,11 @@ def _outside(a, start: float) -> None:
             for _, facts in part:
                 r = by.get(facts["job"])
                 if not r:
-                    n_fail += 1
                     continue
                 lab = {x: r[x] for x in (*ENUMS, "conf")}
                 fh.write(json.dumps({**facts, **lab, "labeler": labeler, "ts": round(time.time(), 1)}) + "\n")
                 n_ok += 1
+                n_fail -= 1
     print(f"  outside labelled {n_ok}, not labelled {n_fail}; tokens in {tok['input_tokens']} out {tok['output_tokens']}")
 
 

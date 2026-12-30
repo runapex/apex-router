@@ -13,8 +13,10 @@ row (the upstream answered), a `midstream_*` row (the response had started) and 
 connection (`transport_detail.errno` ECONNREFUSED: a host answered) always count as upstream. Not covered: a network drop just BEFORE sleep (the wake is not known yet when that row
 is written), and a stream that broke because the host slept during it (kept as upstream: safe side).
 A raised error after the proxy HELD the request for the network is host-side when the hold ended
-still offline or because the client left (`network_hold_end` offline | client_gone, v14). A hold
-that ended on an upstream-side error (`upstream`) is never host-side, even near a wake.
+still offline or because the client left (`network_hold_end` offline | client_gone, v14).
+New rows also require `network_hold_reason` sleep; awake DNS holds do not count as sleep.
+Legacy rows without a reason keep the previous rule.
+A hold that ended on an upstream-side error (`upstream`) is never host-side, even near a wake.
 """
 from __future__ import annotations
 
@@ -36,8 +38,11 @@ def is_host_sleep_failure(row: dict) -> bool:
     if not isinstance(cause, str) or not cause or cause.startswith(("http_", "midstream_")):
         return False
     end = row.get("network_hold_end")
+    reason = row.get("network_hold_reason")
+    if reason == "dns":
+        return False
     if end in HOST_SIDE_HOLD_ENDS:
-        return True
+        return reason in (None, "sleep")  # keep legacy rows readable
     if end == "upstream":
         return False                    # the hold saw the network back and the upstream fail
     detail = row.get("transport_detail")

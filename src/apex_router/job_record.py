@@ -28,6 +28,10 @@ Outside sources (design section 10):
                 joined xval job -> ``xval_ctx_arm``: ctx-full or ctx-lean when all joined jobs have that arm,
                 ``mixed`` else. Absent when no joined job has an arm (a run of before the arm).
 
+  outcome:pr    ``labels/pr_outcomes.jsonl`` (``apex-router pr-outcomes collect``, Stash, read-only) -> ``merge_ready``
+                (true, false, or null for an open PR) and ``pr_n`` (count of linked PRs). Absent when no PR holds
+                a commit of the job. See ``pr_outcomes``.
+
 Search phase (no model call): ``search_turns`` = the count of assistant turns before the first file change of the job
 (tool ``write`` or ``edit``, or a bash command that writes a file), from ``events.jsonl``. ``first_change``: the job
 made a file change (with no change, ``search_turns`` is the count of all assistant turns). ``search_src``: ``events``,
@@ -130,7 +134,7 @@ def _token(v, pattern: re.Pattern = TOKEN_RE):
 # meta.json fields copied when they pass _token (enums, numbers and ids only)
 META_FIELDS = ("route_arm", "route_eligible", "think_arm", "turn_arm", "turn_steer_at", "tool_arm", "parent_model",
                "brief_steps", "brief_chars", "resumes", "resume_cause", "no_resume", "pred_xclass", "pred_test_oracle", "pred_task_type",
-               "pred_source", "notes_arm", "notes_n")
+               "pred_source", "notes_arm", "notes_n", "notes_stale")
 
 
 # Port of briefSize (integrations/pi/lib/briefsize.ts). A numbered step is a line that starts with a number and
@@ -165,6 +169,25 @@ def _read_jsonl(path: Path) -> list[dict]:
     except OSError:
         pass
     return rows
+
+
+def _d19_cost(meta: dict):
+    from .gpt_cost import corrected_cost
+    return corrected_cost(meta)[0]
+
+
+def _d19_row_cost(run: dict | None, meta: dict):
+    """cost_usd of a job row. With no run row: the corrected job cost. With a run row: its stored cost, corrected
+    only when it is the job usage.cost of a GPT job (an xval or codex row keeps its own cost; xval dcz0 P2)."""
+    if not run:
+        return _num(_d19_cost(meta)) or None
+    stored = _num(run.get("cost_usd"))
+    usage = meta.get("usage") if isinstance(meta.get("usage"), dict) else {}
+    old = _num(usage.get("cost"))
+    from .gpt_cost import is_gpt, model_of
+    if stored is None or old is None or abs(stored - old) > 1e-5 or not is_gpt(run.get("model") or model_of(meta)):
+        return stored
+    return _num(_d19_cost(meta))
 
 
 def _num(v):
@@ -700,7 +723,7 @@ def _search_from_row(prev: dict) -> dict | None:
 
 def record(meta: dict, run: dict | None, label: dict | None, git: dict | None,
            out: dict | None = None, xval: dict | None = None, xcost: dict | None = None,
-           search: dict | None = None) -> dict:
+           search: dict | None = None, pr: dict | None = None) -> dict:
     argv = [str(a) for a in meta.get("argv") or []]
     usage = meta.get("usage") if isinstance(meta.get("usage"), dict) else {}
     started, ended = _num(meta.get("started")), _num(meta.get("ended"))
@@ -717,7 +740,7 @@ def record(meta: dict, run: dict | None, label: dict | None, git: dict | None,
         "end": end_class(meta),
         "turns": _num((run or {}).get("turns") if run else usage.get("turns")),
         "tool_calls": _num((run or {}).get("tool_calls")),
-        "cost_usd": _num((run or {}).get("cost_usd")) if run else (_num(usage.get("cost")) or None),
+        "cost_usd": _d19_row_cost(run, meta),
         "max_cost": _num(meta.get("max_cost")),
         "wall_s": round((ended - started) / 1000, 1) if started and ended else None,
         "xclass_spawn": _token(meta.get("xclass")),
@@ -728,6 +751,8 @@ def record(meta: dict, run: dict | None, label: dict | None, git: dict | None,
     row["id"] = _token(row["id"]) or ""
     for k in META_FIELDS:
         v = _token(meta.get(k), ID_RE if k == "parent_model" else TOKEN_RE)
+        if k in ("notes_n", "notes_stale") and (not isinstance(v, int) or isinstance(v, bool) or v < 0):
+            continue
         if v is not None:
             row[k] = v
     # A job before 2026-12-17 has no brief size in meta.json: count it from the task. Numbers only go to the row.
@@ -779,6 +804,10 @@ def record(meta: dict, run: dict | None, label: dict | None, git: dict | None,
         row["git_commits"] = git["commits"]
         row["git_fixes_after"] = git["fixes_after"]
         row["git_final"] = git["final"]
+    if pr:
+        mr, n = pr.get("merge_ready"), pr.get("pr_n")
+        row["merge_ready"] = mr if mr in (True, False) and isinstance(mr, bool) else None
+        row["pr_n"] = n if isinstance(n, int) and not isinstance(n, bool) and 0 <= n <= 10 ** 6 else None
     return row
 
 
@@ -789,6 +818,11 @@ def build(now: float | None = None) -> dict:
     labels = {str(r.get("job")): r for r in _read_jsonl(OUTCOMES)}
     outside = {str(r.get("job")): r for r in _read_jsonl(OUTSIDE)}
     old = {str(r.get("id")): r for r in _read_jsonl(OUT) + _read_jsonl(REPLAY_OUT)}
+    try:
+        from .pr_outcomes import load_job_values
+        prs = load_job_values(LABELS / "pr_outcomes.jsonl")
+    except Exception:  # noqa: BLE001 — a bad PR file gives no PR field, it does not stop the build
+        prs = {}
     scan = _scan()
     metas = {k: m for k, (m, _d) in scan.items()}
     xvals = XvalIndex(scan)
@@ -827,7 +861,7 @@ def build(now: float | None = None) -> dict:
     ctx = xval_ctx_arms({x: scan[x] for x in need}) if need else {}
     for jid, meta, git, xv, search in jobs:
         xc = {**xval_cost_fields((xv or {}).get("ids"), costs), **xval_ctx_field((xv or {}).get("ids"), ctx)}
-        (replay if is_replay(meta) else rows).append(record(meta, runs.get(jid), labels.get(jid), git, outside.get(jid), xv, xc, search))
+        (replay if is_replay(meta) else rows).append(record(meta, runs.get(jid), labels.get(jid), git, outside.get(jid), xv, xc, search, prs.get(jid)))
     LABELS.mkdir(parents=True, exist_ok=True)
     for part, path in ((rows, OUT), (replay, REPLAY_OUT)):
         part.sort(key=lambda r: (r.get("ts") or 0, r["id"]))
@@ -839,7 +873,8 @@ def build(now: float | None = None) -> dict:
             "xval_jobs_joined": len(need), "xval_jobs_with_cost": len(costs) if costs is not None else None,
             "with_xval_cost": sum(1 for r in rows if r.get("xval_requests")), "events_read": events_read,
             "with_xval_ctx": sum(1 for r in rows if r.get("xval_ctx_arm")),
-            "with_search": sum(1 for r in rows if r.get("search_turns") is not None), "path": str(OUT)}
+            "with_search": sum(1 for r in rows if r.get("search_turns") is not None),
+            "with_merge_ready": sum(1 for r in rows if r.get("merge_ready") in (True, False)), "path": str(OUT)}
 
 
 # ---- report --------------------------------------------------------------------------------------------
@@ -884,6 +919,16 @@ def report(by: str = "route_arm", since_days: float | None = None, now: float | 
             "git_kept": round(sum(1 for r in git if r["git"] == "kept") / len(git), 3) if git else None,
             "git_bad": sum(1 for r in git if r["git"] in ("reverted", "fixed_later")),
         })
+        if by == "notes_arm":
+            delivered = [r["notes_n"] for r in rs if _is_num(r.get("notes_n")) and r["notes_n"] >= 0]
+            reviewed = [r for r in rs if _is_num(r.get("xval_rounds")) and r["xval_rounds"] > 0]
+            first_go = sum(1 for r in reviewed if r.get("xval_go_round") == 1)
+            out[-1].update(notes_jobs=len(delivered), notes_sent=sum(delivered),
+                           notes_per_job=round(sum(delivered) / len(delivered), 3) if delivered else None,
+                           notes_stale=sum(r["notes_stale"] for r in rs if _is_num(r.get("notes_stale"))
+                                           and r["notes_stale"] >= 0),
+                           first_review_n=len(reviewed), first_review_go=first_go,
+                           first_review_go_share=round(first_go / len(reviewed), 3) if reviewed else None)
         if split:
             out[-1]["family"] = fam
     return {"by": by, "since_days": since_days, "jobs": len(rows), "groups": out}
@@ -900,6 +945,14 @@ def format_report(rep: dict) -> str:
         lines.append(f"{g['agent'][:11]:<12}{fam(g)}{str(g[by])[:29]:<30}{g['n']:>5}{g['labelled']:>5}{f(g['success']):>6}{f(g['partial']):>6}{f(g['fail']):>6}"
                      f"{f(g['cost_median']):>8}{f(g['cost_per_success']):>8}{f(g['turns_median'], '%.0f'):>6}{g['git_n']:>6}{f(g['git_kept']):>6}{g['git_bad']:>4}"
                      f"{f(g['search_median'], '%.0f'):>7}")
+    if by == "notes_arm":
+        lines.append("Notes delivery and first-review GO (counts only):")
+        lines.append("agent        family   arm          count jobs   sent  sent/job  stale review n  GO share")
+        for g in rep["groups"]:
+            lines.append(f"{g['agent']:<12} {g.get('family', '-'):<8} {g[by]:<12} {g['notes_jobs']:>10}"
+                         f" {g['notes_sent']:>6g} {f(g['notes_per_job']):>9} {g['notes_stale']:>6g}"
+                         f" {g['first_review_n']:>8} {f(g['first_review_go_share']):>9}")
+        lines.append("sent/job uses jobs with delivery counts. GO share uses jobs with at least one review; round 1 must be GO.")
     lines.append("succ/part/fail: share of the labelled jobs (judge model). git: commits of the job in the main branch; "
                  "bad = reverted or fixed later (no model). search: median assistant turns before the first file change. A group below 30 jobs is not evidence.")
     if split:

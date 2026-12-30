@@ -13,6 +13,7 @@ import pytest
 def pb(tmp_path, monkeypatch):
     monkeypatch.setenv("APEX_HOME", str(tmp_path / "apex"))
     monkeypatch.setenv("APEX_PLAYBOOK_DIR", str(tmp_path / "store"))
+    monkeypatch.setenv("APEX_PLAYBOOK_SKILLS_DIR", str(tmp_path / "skills"))
     monkeypatch.delenv("APEX_AGENT_JOB", raising=False)
     import apex_router.job_record as jr
     importlib.reload(jr)
@@ -271,3 +272,253 @@ def test_symlinked_notes_or_entry_json_is_refused(pb, tmp_path, capsys):
     r = json.loads(capsys.readouterr().out)
     assert "other2" not in [e["name"] for e in r["entries"]] and r["skipped"] >= 1
     assert pb.main(["add", "other2", "--file", f, "--desc", "d"]) == 2
+
+
+def test_typed_metadata_cli_roundtrip_and_updates(pb, tmp_path, capsys):
+    f = _script(tmp_path, "a.sh", "true\n")
+    assert pb.main(["add", "fetch", "--file", f, "--desc", "Fetch PR status", "--inputs", "pr",
+                    "--outputs", "pr-status", "--systems", "stash,git", "--auth", "stash-token",
+                    "--effects", "read", "--xclass", "X0"]) == 0
+    expected = {"inputs": ["pr"], "outputs": ["pr-status"], "systems": ["stash", "git"],
+                "auth": ["stash-token"], "effects": ["read"], "xclass": "X0"}
+    assert {k: pb.load("fetch")[k] for k in expected} == expected
+    capsys.readouterr()
+    for cmd in (["show", "fetch"], ["list"]):
+        assert pb.main([*cmd, "--json"]) == 0
+        row = json.loads(capsys.readouterr().out)
+        if cmd == ["list"]:
+            row = row["entries"][0]
+        assert {k: row[k] for k in expected} == expected
+    assert pb.cmd_index()["lines"] == ["fetch: Fetch PR status [default] systems=git,stash effects=read"]
+    assert pb.main(["show", "fetch"]) == 0
+    assert "xclass: X0" in capsys.readouterr().out
+    # Adding a case preserves metadata. Explicit empty text clears a list.
+    pb.cmd_add("fetch", f, case="mac")
+    assert pb.load("fetch")["inputs"] == ["pr"]
+    assert pb.main(["add", "fetch", "--file", f, "--systems", ""]) == 0
+    assert pb.load("fetch")["systems"] == []
+    assert pb.cmd_index()["lines"][0].endswith("systems=- effects=read")
+
+
+@pytest.mark.parametrize("field", ["inputs", "outputs", "systems", "auth", "effects", "xclass"])
+@pytest.mark.parametrize("bad", [None, 7, {}, "unknown", ["unknown"], [7], ["read", "read"]])
+def test_bad_typed_metadata_refuses_add_and_load(pb, tmp_path, field, bad):
+    f = _script(tmp_path, "a.sh", "true\n")
+    pb.cmd_add("legacy", f, "Legacy")
+    p = tmp_path / "store" / "legacy" / "entry.json"
+    before = p.read_bytes()
+    with pytest.raises(pb.PlaybookError):
+        pb.cmd_add("legacy", f, metadata={field: bad})
+    assert p.read_bytes() == before
+    with pytest.raises(pb.PlaybookError):
+        pb.cmd_add("new", f, "New", metadata={field: bad})
+    assert not (tmp_path / "store" / "new").exists()
+    e = json.loads(before)
+    e[field] = bad
+    p.write_text(json.dumps(e))
+    with pytest.raises(pb.PlaybookError):
+        pb.load("legacy")
+    assert pb.scan() == ([], 1)
+
+
+def test_closed_lists_and_legacy_entries(pb, tmp_path, capsys):
+    f = _script(tmp_path, "a.sh", "true\n")
+    metadata = {k: sorted(v) for k, v in pb.TYPED_LISTS.items()}
+    for xclass in sorted(pb.XCLASSES):
+        pb.cmd_add("typed", f, "Typed", metadata={**metadata, "xclass": xclass})
+        assert pb.load("typed")["xclass"] == xclass
+    pb.cmd_add("legacy", f, "Legacy")
+    assert not set(pb.TYPED_FIELDS) & pb.load("legacy").keys()
+    assert pb.cmd_index()["lines"][0] == "legacy: Legacy [default]"
+    assert pb.main(["add", "new", "--file", f, "--desc", "New", "--effects", "delete"]) == 2
+    assert pb.main(["add", "new", "--file", f, "--desc", "New", "--inputs", "pr,pr"]) == 2
+    assert not (tmp_path / "store" / "new").exists()
+
+
+def test_schema_word_lists_match_pi(pb):
+    import re
+    from pathlib import Path
+    ts = (Path(__file__).resolve().parents[1] / "integrations/pi/lib/playbook.ts").read_text()
+    for name, words in (("ARTIFACT_TYPES", pb.ARTIFACT_TYPES), ("SYSTEMS", pb.SYSTEMS), ("AUTH", pb.AUTH),
+                        ("EFFECTS", pb.EFFECTS), ("XCLASSES", pb.XCLASSES)):
+        match = re.search(rf"const {name} = (\[.*?\]) as const", ts, re.S)
+        assert match and set(json.loads(match[1])) == words
+
+
+def _typed_script(pb, tmp_path, name, inputs, outputs, text="true\n", **extra):
+    f = _script(tmp_path, name + ".sh", text)
+    pb.cmd_add(name, f, name, metadata={"inputs": inputs, "outputs": outputs, **extra})
+    return f
+
+
+def test_graph_derives_all_node_and_edge_kinds(pb, tmp_path, capsys, monkeypatch):
+    from apex_router.playbook_graph import build_graph
+    _typed_script(pb, tmp_path, "fetch", ["pr"], ["pr-status"], systems=["stash"], effects=["read"])
+    old_version = pb.cmd_show("fetch")["cases"]["default"]["version"]
+    pb.cmd_add("fetch", _script(tmp_path, "new.sh", "echo new\n"))
+    new_version = pb.cmd_show("fetch")["cases"]["default"]["version"]
+    pb.cmd_add("fetch", _script(tmp_path, "mac.sh", "true\n"), case="mac")
+    _typed_script(pb, tmp_path, "wait", ["pr-status"], ["ci-status"], "apex-router playbook run fetch --case mac\n")
+    pb.append_use({"ts": 1, "name": "fetch", "case": "default", "version": old_version, "exit": 1})
+    pb.append_use({"ts": 2, "name": "fetch", "case": "default", "version": new_version, "exit": 0})
+    skill = tmp_path / "skills" / "review"
+    (skill / "scripts").mkdir(parents=True)
+    (skill / "SKILL.md").write_text("Use `scripts/check.sh`.\nRun `apex-router playbook run fetch`.\n")
+    (skill / "scripts" / "check.sh").write_text("apex-router playbook run wait\n")
+    monkeypatch.setattr(pb.subprocess, "run", lambda *a, **k: pytest.fail("graph starts a process"))
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    graph = build_graph()
+    assert graph == build_graph()
+    assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == before
+    nodes = {n["id"]: n for n in graph["nodes"]}
+    assert {n["kind"] for n in nodes.values()} == {"script", "skill", "artifact", "system"}
+    assert nodes["script:fetch:default"]["runs"] == nodes["script:fetch:default"]["exit0"] == 1
+    assert nodes[f"script:fetch:default@{old_version}"]["runs"] == 1
+    assert nodes[f"script:fetch:default@{old_version}"]["exit0"] == 0
+    edges = {(e["source"], e["kind"], e["target"]) for e in graph["edges"]}
+    assert {e[1] for e in edges} == {"consumes", "produces", "calls", "part_of", "supersedes"}
+    assert ("script:fetch:default", "consumes", "artifact:pr") in edges
+    assert ("script:fetch:default", "produces", "artifact:pr-status") in edges
+    assert ("script:fetch:default", "calls", "system:stash") in edges
+    assert ("script:fetch:default", "supersedes", f"script:fetch:default@{old_version}") in edges
+    assert ("script:wait:default", "calls", "script:fetch:mac") in edges
+    assert ("skill:review", "calls", "script:skill:review:scripts/check.sh") in edges
+    assert ("script:skill:review:scripts/check.sh", "part_of", "skill:review") in edges
+    assert ("script:skill:review:scripts/check.sh", "calls", "script:wait:default") in edges
+    assert ("script:fetch:default", "part_of", "skill:review") in edges
+    assert pb.main(["graph", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == graph
+    assert pb.main(["graph"]) == 0
+    assert "--consumes--> artifact:pr" in capsys.readouterr().out
+
+
+def test_graph_handles_missing_bad_and_external_sources(pb, tmp_path):
+    from apex_router.playbook_graph import build_graph
+    assert build_graph() == {"nodes": [], "edges": [], "skipped": 0}
+    f = _script(tmp_path, "a.sh", "true\n")
+    pb.cmd_add("missing", f, "Missing")
+    (tmp_path / "store" / "missing" / "default.sh").unlink()
+    pb.cmd_add("external", f, "External")
+    p = tmp_path / "store" / "external" / "default.sh"
+    p.unlink()
+    p.symlink_to(f)
+    bad = tmp_path / "store" / "bad"
+    bad.mkdir()
+    (bad / "entry.json").write_text("{")
+    skill = tmp_path / "skills" / "safe"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("Use linked.sh\n")
+    (skill / "linked.sh").symlink_to(f)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "SKILL.md").write_text("PRIVATE\n")
+    (tmp_path / "skills" / "linked").symlink_to(outside, target_is_directory=True)
+    graph = build_graph()
+    assert graph["nodes"] == [{"id": "skill:safe", "kind": "skill", "name": "safe"}]
+    assert graph["edges"] == [] and graph["skipped"] == 5
+
+
+def test_graph_log_only_versions_and_invalid_rows(pb, tmp_path):
+    from apex_router.playbook_graph import build_graph
+    for row in ({"ts": 1, "name": "gone", "case": "default", "version": "a" * 12, "exit": 0},
+                {"ts": 2, "name": "gone", "case": [], "version": "b" * 12},
+                {"ts": 3, "name": "gone", "case": "default", "version": "bad"},
+                {"ts": 4, "name": "../secret", "case": "default", "version": "c" * 12}):
+        pb.append_use(row)
+    with pb.uses_path().open("a") as f:
+        f.write("not json\n[]\n")
+    graph = build_graph()
+    assert graph["edges"] == [] and len(graph["nodes"]) == 1
+    assert graph["nodes"][0]["id"] == "script:gone:default@" + "a" * 12
+    assert graph["nodes"][0]["current"] is False
+
+
+def test_chain_shortest_path_ties_cycles_and_rebuild(pb, tmp_path, capsys):
+    _typed_script(pb, tmp_path, "fetch", ["pr"], ["pr-status"])
+    _typed_script(pb, tmp_path, "wait", ["pr-status"], ["ci-status"])
+    _typed_script(pb, tmp_path, "cycle", ["pr-status"], ["pr"])
+    args = ["chain", "--from", "pr", "--to", "ci-status"]
+    assert pb.main([*args, "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["found"] and result["scripts"] == ["script:fetch:default", "script:wait:default"]
+    assert pb.main(args) == 0
+    assert capsys.readouterr().out == "script:fetch:default -> script:wait:default\n"
+    _typed_script(pb, tmp_path, "z-direct", ["pr"], ["ci-status"])
+    _typed_script(pb, tmp_path, "a-direct", ["pr"], ["ci-status"])
+    assert pb.main([*args, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["scripts"] == ["script:a-direct:default"]
+    assert pb.main(["chain", "--from", "pr", "--to", "pr", "--json"]) == 0
+    r = json.loads(capsys.readouterr().out)
+    assert r["found"] and r["scripts"] == []
+    assert pb.main(["chain", "--from", "pr", "--to", "report"]) == 0
+    assert capsys.readouterr().out == "no chain\n"
+    with pytest.raises(SystemExit) as ex:
+        pb.main(["chain", "--from", "unknown", "--to", "report"])
+    assert ex.value.code == 2
+
+
+def test_chain_requires_all_inputs_and_retains_artifacts(pb, tmp_path):
+    from apex_router.playbook_graph import build_graph, find_chain
+    _typed_script(pb, tmp_path, "fetch", ["pr"], ["ci-status"])
+    _typed_script(pb, tmp_path, "gate", ["worktree", "ci-status"], ["gate-result"])
+    assert not find_chain(build_graph(), "pr", "gate-result")["found"]
+    _typed_script(pb, tmp_path, "checkout", ["pr"], ["worktree"])
+    r = find_chain(build_graph(), "pr", "gate-result")
+    assert r["found"] and r["scripts"] == ["script:checkout:default", "script:fetch:default", "script:gate:default"]
+    (tmp_path / "store" / "gate" / "default.sh").unlink()
+    assert not find_chain(build_graph(), "pr", "gate-result")["found"]
+
+
+def test_graph_does_not_invent_literal_call_targets(pb, tmp_path):
+    from apex_router.playbook_graph import build_graph
+    _typed_script(pb, tmp_path, "fetch", ["pr"], ["pr-status"])
+    _typed_script(pb, tmp_path, "dynamic", [], [],
+                  "apex-router playbook run fetch --case $CASE\n"
+                  "apex-router playbook run fetch --case missing\n"
+                  "apex-router playbook run fetch/path\n"
+                  "apex-router playbook run unknown\n")
+    skill = tmp_path / "skills" / "check"
+    (skill / "scripts").mkdir(parents=True)
+    (skill / "SKILL.md").write_text("/outside/check.sh other/check.sh ../check.sh\n$S/check.sh\n")
+    (skill / "scripts" / "check.sh").write_text("true\n")
+    graph = build_graph()
+    calls = [e for e in graph["edges"] if e["kind"] == "calls"]
+    assert calls == [{"source": "skill:check", "kind": "calls", "target": "script:skill:check:scripts/check.sh"}]
+    (skill / "SKILL.md").write_text("check.sh\n")
+    (skill / "other").mkdir()
+    (skill / "other" / "check.sh").write_text("true\n")  # ambiguous basename: no call edge
+    assert not [e for e in build_graph()["edges"] if e["kind"] == "calls"]
+
+
+def test_chain_stops_fast_when_target_unreachable(pb, tmp_path):
+    """xval uxqv P3: many scripts and an unreachable target must not search all artifact sets."""
+    import time
+    from apex_router import playbook_graph as pg
+    types = sorted(pb.ARTIFACT_TYPES)
+    target = types[-1]
+    nodes = [{"id": f"script:s{i}:default", "kind": "script", "current": True, "inputs": [types[0]], "outputs": [t]}
+             for i, t in enumerate(types[1:-1])]
+    graph = {"nodes": nodes, "edges": [], "skipped": 0}
+    t0 = time.perf_counter()
+    assert pg.find_chain(graph, types[0], target)["found"] is False
+    assert time.perf_counter() - t0 < 0.5
+
+
+def test_graph_skips_self_calls_vendor_dirs_and_large_files(pb, tmp_path):
+    """xval uxqv P3: no self call from a usage line; no read in node_modules or venv; no file above the size limit."""
+    from apex_router import playbook_graph as pg
+    _typed_script(pb, tmp_path, "selfuse", ["pr"], ["pr-status"], "# Use: apex-router playbook run selfuse\n")
+    skill = tmp_path / "skills" / "big"
+    (skill / "node_modules" / "x").mkdir(parents=True)
+    (skill / "venv").mkdir()
+    (skill / "SKILL.md").write_text("Use run.sh\n")
+    (skill / "run.sh").write_text("true\n")
+    (skill / "node_modules" / "x" / "index.js").write_text("x\n")
+    (skill / "venv" / "a.py").write_text("x\n")
+    (skill / "huge.py").write_text("#" * (pg.MAX_SOURCE_BYTES + 1))
+    graph = pg.build_graph()
+    ids = {n["id"] for n in graph["nodes"]}
+    assert "script:skill:big:run.sh" in ids
+    assert not any("node_modules" in i or "venv" in i or "huge.py" in i for i in ids)
+    edges = {(e["source"], e["kind"], e["target"]) for e in graph["edges"]}
+    assert ("script:selfuse:default", "calls", "script:selfuse:default") not in edges

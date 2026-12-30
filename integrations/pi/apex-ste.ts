@@ -7,12 +7,19 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 import { briefText, rulesText, steEnabled, withSte } from "./lib/ste.ts";
+import { postingGuard, withCNarrow } from "./lib/c-narrow.ts";
 
 export default function (pi: ExtensionAPI) {
-	pi.on("before_agent_start", async event => {
-		if (!steEnabled()) return;
-		const next = withSte(event.systemPrompt);
+	pi.on("before_agent_start", async (event, ctx) => {
+		if (ctx?.sessionManager) process.env.PI_SESSION_ID = ctx.sessionManager.getSessionId();
+		const next = withCNarrow(steEnabled() ? withSte(event.systemPrompt) : event.systemPrompt);
 		return next === event.systemPrompt ? undefined : { systemPrompt: next };
+	});
+
+	pi.on("tool_call", async (event, ctx) => {
+		if (event.toolName !== "bash" || typeof event.input.command !== "string") return;
+		if (ctx?.sessionManager) process.env.PI_SESSION_ID = ctx.sessionManager.getSessionId();
+		return postingGuard(event.input.command);
 	});
 
 	pi.registerCommand("ste", {

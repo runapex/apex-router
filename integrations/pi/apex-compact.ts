@@ -15,7 +15,17 @@
  * Env (defaults): APEX_COMPACT=0 off · APEX_COMPACT_SUMMARY_TOKENS 6000 · APEX_COMPACT_LEDGER_TOKENS 3000 ·
  * APEX_COMPACT_CACHE unset (P3 on) · APEX_COMPACT_CACHE_MAX_AGE_S 3000 · APEX_COMPACT_CACHE_TIMEOUT_S 180 ·
  * APEX_COMPACT_MODEL unset (P5 off) ·
- * APEX_COMPACT_KEEP_TOKENS unset (P6 off) · APEX_GUARD=0 off · APEX_GUARDRULES_FILE ~/.apex-router/pi-guardrules.json.
+ * APEX_COMPACT_KEEP_TOKENS unset (P6 off) · APEX_GUARD=0 off · APEX_GUARDRULES_FILE ~/.apex-router/pi-guardrules.json ·
+ * APEX_COMPACT_LEDGER_ID_TOKENS 1200 · APEX_COMPACT_LEDGER_CLOSED_TOKENS 400 · APEX_COMPACT_FACTS=0 off ·
+ * APEX_COMPACT_FACTS_DIR ~/.apex-router/pi-compact-facts · APEX_COMPACT_COLD=1 on (default off) ·
+ * APEX_COMPACT_COLD_GAP_S 3600 · APEX_COMPACT_COLD_MIN_TOKENS 100000 · APEX_COMPACT_PROTECTED_TOKENS 12000.
+ *
+ * input (C2, opt-in APEX_COMPACT_COLD=1): at the first user message after a gap above APEX_COMPACT_COLD_GAP_S,
+ *   with pi idle and the context above APEX_COMPACT_COLD_MIN_TOKENS, the handler starts ctx.compact() and waits
+ *   for its end. Then the run starts. The input event comes before before_agent_start, so this compaction
+ *   comes before apex-coldmask and before the first request writes the cache. A failed compaction does not
+ *   stop the message. Telemetry row reason: "cold". A module lock (coldStart) is taken before the idle check:
+ *   a second input in the same chunk waits for the running compaction and starts none.
  */
 import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
@@ -25,14 +35,18 @@ import {
 	type ExtensionAPI, type ExtensionContext, type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 
-import type { EntryLike, PrepLike } from "./lib/compact.ts";
-import { runCompaction, type Captured, type ModelRef, type Reply } from "./lib/compactrun.ts";
+import { coldConfig, lastAssistantTs, type EntryLike, type PrepLike } from "./lib/compact.ts";
+import { appendFacts, factsPath, pruneFacts } from "./lib/compactfacts.ts";
+import { coldActive, coldStart, runCompaction, type Captured, type ModelRef, type Reply } from "./lib/compactrun.ts";
 import { applyGuardCmd, check, compileRules, formatRules, GUARD_HELP, liveRules, parseGuardCmd, selfProtect, type Compiled, type GuardRule } from "./lib/guardrules.ts";
 import { appendLog, pruneLogs } from "./lib/hangguard.ts";
+import { registerHandoff } from "./lib/handoff.ts";
+import { restoreStopState } from "./lib/stop.ts";
 
 const COMPACT_LOG = join(homedir(), ".apex-router", "pi-compact");
 const GUARD_LOG = join(homedir(), ".apex-router", "pi-guard");
 const GUARD_ENTRY = "apex-guard";
+const factsDir = () => process.env.APEX_COMPACT_FACTS_DIR || join(homedir(), ".apex-router", "pi-compact-facts");
 const rulesFile = () => process.env.APEX_GUARDRULES_FILE || join(homedir(), ".apex-router", "pi-guardrules.json");
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -87,6 +101,9 @@ export default function (pi: ExtensionAPI) {
 		}
 	};
 
+	// C3: command and daily nudge stay off unless APEX_HANDOFF=1.
+	registerHandoff(pi, { factsDir, activeGuardRules: ctx => process.env.APEX_GUARD === "0" ? "(guard disabled)" : formatRules(activeRules(ctx)) });
+
 	pi.on("session_start", async (_e, ctx) => {
 		captured = undefined;
 		p3Off = false;
@@ -95,7 +112,35 @@ export default function (pi: ExtensionAPI) {
 			pruned = true;
 			pruneLogs(COMPACT_LOG, Date.now());
 			pruneLogs(GUARD_LOG, Date.now());
+			pruneFacts(factsDir(), Date.now());
 		}
+	});
+
+	// ---- C2 compaction at a cold start (opt-in) --------------------------------------------------------------
+	pi.on("input", async (event, ctx) => {
+		try {
+			const cfg = coldConfig(process.env);
+			if (!cfg.on) return;
+			// coldStart takes the module lock before the idle check (xval mgmj P1). ctx.compact() first aborts the
+			// active run: only an idle pi with no queued message may start it.
+			await coldStart({
+				cfg,
+				now: Date.now(),
+				streaming: !!event.streamingBehavior,
+				idle: () => ctx.isIdle() && !ctx.hasPendingMessages(),
+				lastAssistantAt: () => lastAssistantTs(ctx.sessionManager.buildSessionProjection().messages),
+				tokens: () => ctx.getContextUsage()?.tokens,
+				notify: () => {
+					if (ctx.hasUI) ctx.ui.notify("apex-compact: long gap, compaction before the first request", "info");
+				},
+				compact: () => new Promise<void>(resolve => {
+					ctx.compact({ onComplete: () => resolve(), onError: () => resolve() });
+				}),
+			});
+		} catch {
+			/* the message goes on without a compaction */
+		}
+		return { action: "continue" as const };
 	});
 	pi.on("session_tree", async (_e, ctx) => {
 		captured = undefined; // the capture holds the old branch
@@ -180,11 +225,12 @@ export default function (pi: ExtensionAPI) {
 		let out;
 		try {
 			out = await runCompaction(
-				{ preparation: event.preparation as unknown as PrepLike, branchEntries: event.branchEntries as unknown as EntryLike[], customInstructions: event.customInstructions, reason: event.reason, signal: event.signal },
+				{ preparation: event.preparation as unknown as PrepLike, branchEntries: event.branchEntries as unknown as EntryLike[], customInstructions: event.customInstructions, reason: coldActive() ? "cold" : event.reason, signal: event.signal },
 				{
 					model: ref(sessionModel),
 					env: process.env,
 					now: Date.now,
+					stopActive: () => restoreStopState(ctx.sessionManager.getSessionId(), ctx.sessionManager.getEntries()).stopped,
 					defaultSummary: (m, prep, instr, signal) => summarize(real(m), prep, instr, signal),
 					findModel: spec => {
 						const k = spec.indexOf("/");
@@ -199,6 +245,10 @@ export default function (pi: ExtensionAPI) {
 						} as AnyModel)) as unknown as Reply,
 					toMessage: e => sessionEntryToContextMessages(e as unknown as SessionEntry)[0],
 					tokens: m => estimateTokens(m as AnyModel),
+					saveFacts: lines => {
+						const path = factsPath(factsDir(), ctx.sessionManager.getSessionId());
+						return { path, added: appendFacts(path, lines) };
+					},
 				},
 			);
 		} catch {

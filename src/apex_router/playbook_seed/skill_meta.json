@@ -1,0 +1,28 @@
+{
+  "_doc": "Typed metadata for skill scripts that the seed procedures reuse. Key: <skill>/<file below the skill folder>; a key with * matches by fnmatch (exact keys first). playbook graph reads this file; skill files stay unchanged.",
+  "scripts": {
+    "pr-merge-gate/scripts/*_api.sh": {
+      "systems": ["stash", "jenkins"], "auth": ["stash-token", "jenkins-token"], "effects": ["read"], "xclass": "X0"
+    },
+    "pr-merge-gate/scripts/pr_mergeable.sh": {
+      "inputs": ["pr-id"], "outputs": ["pr-status"],
+      "systems": ["stash"], "auth": ["stash-token"], "effects": ["read"], "xclass": "X0"
+    },
+    "jira-tracker/scripts/jira_track.py": {
+      "inputs": ["text"], "outputs": ["jira-ticket"],
+      "systems": ["jira"], "auth": ["jira-token"], "effects": ["read", "write-local"], "xclass": "X0"
+    },
+    "ultron-regression-repro/scripts/run_ultron_suites.sh": {
+      "inputs": ["deployment"], "outputs": ["test-result"],
+      "systems": ["dev-box", "pce"], "auth": ["ssh"], "effects": ["read", "write-local", "write-remote"], "xclass": "X1"
+    },
+    "ultron-regression-repro/scripts/classify_results.py": {
+      "inputs": ["test-result"], "outputs": ["report"],
+      "systems": ["local"], "auth": ["none"], "effects": ["read"], "xclass": "X0"
+    },
+    "avenger-ssh-troubleshooting/scripts/pce_ssh.sh": {
+      "inputs": ["script"], "outputs": ["text"],
+      "systems": ["dev-box", "pce"], "auth": ["ssh"], "effects": ["read", "write-remote"], "xclass": "X1"
+    }
+  }
+}

@@ -13,11 +13,19 @@
  *   pi default  — return undefined: pi compacts as before (no ledger in this compaction; the next one finds the
  *                 ledger of the compaction before it).
  * The ledger (P1) and the gate (P2) are added to each summary that this runner makes.
+ * C1: the typed cap (capLedgerItems) keeps active rules and open NO-GO findings. Dropped items go to the
+ * session facts file (deps.saveFacts); its path is carried in details.apexFacts and shown in each pinned block.
+ * When saveFacts throws (row facts_error), the dropped items go back to the ledger under the whole-ledger cap
+ * only (the cap rule before C1; row ledger_restored). The protected items over APEX_COMPACT_PROTECTED_TOKENS
+ * also go to the facts file; with no facts file the block shows the newest only (row protected_unsaved).
+ * C2: coldStart() takes a process lock before the idle check; a second input waits for the running compaction.
  */
 import {
-	budgetInstruction, buildReplayPayload, capLedger, DEFAULT_LEDGER_TOKENS, DEFAULT_SUMMARY_TOKENS, envInt, fileLists,
-	gate, ledgerTokens, mergeFileOps, moveCutEarlier, readLedger, replayInstruction, replyText, reserveForBudget,
-	stripPinned, updateLedger, type EntryLike, type Kind, type Ledger, type PrepLike,
+	budgetInstruction, buildReplayPayload, capLedgerItems, coldCompactDue, DEFAULT_CLOSED_TOKENS, DEFAULT_ID_TOKENS,
+	DEFAULT_LEDGER_TOKENS, DEFAULT_PROTECTED_TOKENS, DEFAULT_SUMMARY_TOKENS, envInt, factLine, fileLists, gate, handoffSeed, isProtected,
+	itemTokens, ledgerTokens, mergeFileOps, moveCutEarlier, protectedOverflow, readLedger, replayInstruction, replyText,
+	reserveForBudget, stripPinned, updateLedger,
+	type ColdConfig, type EntryLike, type Item, type Kind, type Ledger, type PrepLike,
 } from "./compact.ts";
 
 export type Usage = { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; cost?: { total?: number } };
@@ -40,6 +48,8 @@ export type Deps = {
 	model?: ModelRef;
 	env: Record<string, string | undefined>;
 	now: () => number;
+	/** Read live owner STOP state after the summary call. A STOP can arrive during compaction. */
+	stopActive?: () => boolean;
 	/** pi compact() for `model` with `prep` (it appends file lists). Throws on any failure. */
 	defaultSummary: (model: ModelRef, prep: PrepLike, instructions: string | undefined, signal?: AbortSignal) => Promise<Summary>;
 	/** P5: resolve "provider/model" (undefined = not found). */
@@ -53,11 +63,26 @@ export type Deps = {
 	/** P6: entry -> context message, and its token estimate. */
 	toMessage?: (e: EntryLike) => unknown | undefined;
 	tokens?: (m: unknown) => number;
+	/** C1: append fact lines to the session facts file; returns its path and the count of new lines. Throws on
+	 *  an I/O error. Absent = no facts file. */
+	saveFacts?: (lines: string[]) => { path: string; added: number };
+};
+
+export type FactsRef = { path: string; items: number };
+const readFacts = (details: unknown): FactsRef | undefined => {
+	const f = (details as { apexFacts?: FactsRef } | undefined)?.apexFacts;
+	return f && typeof f.path === "string" && f.path ? { path: f.path, items: Number.isFinite(f.items) ? f.items : 0 } : undefined;
 };
 
 export type CompactOut = {
 	compaction?: { summary: string; firstKeptEntryId: string; tokensBefore: number; usage?: Usage; details: Record<string, unknown> };
 	row: Record<string, unknown>;
+};
+
+const countBy = (xs: Item[]): Record<Kind, number> => {
+	const o: Record<Kind, number> = { rule: 0, id: 0, nogo: 0, error: 0 };
+	for (const i of xs) o[i.kind]++;
+	return o;
 };
 
 const n = (x: unknown): number | null => (typeof x === "number" && Number.isFinite(x) ? x : null);
@@ -80,15 +105,19 @@ export function errorClass(message: string): string {
 	return "other";
 }
 
-/** The newest compaction on the branch that carries a ledger, and the newest compaction at all. */
-export function previousCompactions(entries: EntryLike[]): { last?: EntryLike; ledger: Ledger | null } {
+/** The newest compaction or C3 handoff seed with a ledger, and the newest compaction at all. */
+export function previousCompactions(entries: EntryLike[]): { last?: EntryLike; ledger: Ledger | null; facts?: FactsRef } {
 	let last: EntryLike | undefined;
 	for (let k = entries.length - 1; k >= 0; k--) {
 		const e = entries[k]!;
-		if (e.type !== "compaction") continue;
-		last ??= e;
-		const l = readLedger(e.details);
-		if (l) return { last, ledger: l };
+		const imported = handoffSeed(e);
+		if (imported) return { last, ledger: imported.apexLedger };
+		const seed = e as EntryLike & { customType?: string; data?: unknown };
+		if (e.type !== "compaction" && !(e.type === "custom" && seed.customType === "apex-handoff")) continue;
+		if (e.type === "compaction") last ??= e;
+		const details = e.type === "compaction" ? e.details : seed.data;
+		const l = readLedger(details);
+		if (l) return { last, ledger: l, facts: readFacts(details) };
 	}
 	return { last, ledger: null };
 }
@@ -103,9 +132,17 @@ export async function runCompaction(ev: CompactEventLike, deps: Deps): Promise<C
 	// P1 ledger: carried from the newest compaction with a ledger, then the new entries
 	const prev = previousCompactions(ev.branchEntries);
 	const ledger = updateLedger(prev.ledger, ev.branchEntries);
-	const capTokens = envInt(env, "APEX_COMPACT_LEDGER_TOKENS", DEFAULT_LEDGER_TOKENS, 200)!;
-	row.ledger_dropped = capLedger(ledger, capTokens);
+	const full = ledger.items.slice();   // before the cap: the items go back when the facts write fails
+	const total = envInt(env, "APEX_COMPACT_LEDGER_TOKENS", DEFAULT_LEDGER_TOKENS, 200)!;
+	const dropped = capLedgerItems(ledger, {
+		total,
+		id: envInt(env, "APEX_COMPACT_LEDGER_ID_TOKENS", DEFAULT_ID_TOKENS, 0)!,
+		closed: envInt(env, "APEX_COMPACT_LEDGER_CLOSED_TOKENS", DEFAULT_CLOSED_TOKENS, 0)!,
+	});
+	row.ledger_dropped = dropped.length;
+	row.ledger_dropped_by = countBy(dropped);
 	row.ledger_tokens = ledgerTokens(ledger);
+	row.ledger_protected_tokens = ledger.items.filter(isProtected).reduce((s, i) => s + itemTokens(i), 0);
 	row.carried = !!prev.ledger;
 
 	// P6: keep more recent tokens (opt-in)
@@ -255,8 +292,39 @@ export async function runCompaction(ev: CompactEventLike, deps: Deps): Promise<C
 	row.fails = fails;
 	if (!out) return { row: { ...row, ms: deps.now() - t0 } };
 
+	// C1 facts file: the dropped items and the protected overflow, then the path in the pinned block (also when
+	// this round dropped none)
+	const ceiling = envInt(env, "APEX_COMPACT_PROTECTED_TOKENS", DEFAULT_PROTECTED_TOKENS, 1000)!;
+	const over = protectedOverflow(ledger, ceiling);
+	row.protected_ceiling = ceiling;
+	row.protected_over = over.length;
+	let facts = prev.facts;
+	let saved = false;
+	const toFile = [...dropped, ...over];
+	if (toFile.length && deps.saveFacts && env.APEX_COMPACT_FACTS !== "0") {
+		try {
+			const r = deps.saveFacts(toFile.map(factLine));
+			facts = { path: r.path, items: (facts?.path === r.path ? facts.items : 0) + r.added };
+			row.facts_added = r.added;
+			saved = true;
+		} catch {
+			row.facts_error = true;
+		}
+	}
+	if (row.facts_error && dropped.length) {
+		// xval mgmj P1: the dropped items have no copy. Put them back; only the whole-ledger cap applies (pre-C1 rule).
+		ledger.items = full;
+		const lost = capLedgerItems(ledger, { total, id: Number.POSITIVE_INFINITY, closed: Number.POSITIVE_INFINITY });
+		row.ledger_restored = dropped.length - lost.length;
+		row.ledger_dropped = lost.length;
+		row.ledger_dropped_by = countBy(lost);
+		row.ledger_tokens = ledgerTokens(ledger);
+	}
+	if (over.length && !saved) row.protected_unsaved = over.length;
+
 	// P2 gate + P1 render
-	const g = gate(out.text, ledger);
+	if (deps.stopActive) ledger.ownerStop = deps.stopActive();
+	const g = gate(out.text, ledger, facts, { ceiling, overflowSaved: saved });
 	const k = (o: Record<Kind, number>) => ({ rule: o.rule, id: o.id, nogo: o.nogo, error: o.error });
 	Object.assign(row, {
 		items: k(g.counts), missed: k(g.missed), appended: k(g.appended),
@@ -270,8 +338,53 @@ export async function runCompaction(ev: CompactEventLike, deps: Deps): Promise<C
 			firstKeptEntryId,
 			tokensBefore: prep0.tokensBefore,
 			usage: out.usage,
-			details: { readFiles: out.details?.readFiles ?? [], modifiedFiles: out.details?.modifiedFiles ?? [], apexLedger: ledger, apexPath: path },
+			details: { readFiles: out.details?.readFiles ?? [], modifiedFiles: out.details?.modifiedFiles ?? [], apexLedger: ledger, apexPath: path, ...(facts ? { apexFacts: facts } : {}) },
 		},
 		row,
 	};
+}
+
+// ---- C2 cold start lock (xval mgmj P1) --------------------------------------------------------------------------
+/** The running cold-start compaction of this process, or null. One lock for the module: all sessions of the process. */
+let coldHeld: Promise<void> | null = null;
+/** True while a cold-start compaction runs (telemetry reason "cold"). */
+export const coldActive = (): boolean => coldHeld !== null;
+
+export type ColdInput = {
+	cfg: ColdConfig;
+	now: number;
+	streaming: boolean;
+	idle: () => boolean;
+	lastAssistantAt: () => number | undefined;
+	tokens: () => number | null | undefined;
+	/** ctx.compact(); resolves at the end (success or error). */
+	compact: () => Promise<void>;
+	notify?: () => void;
+};
+
+/**
+ * C2 at the input event. The lock is taken before the idle check, in the same synchronous step: two inputs in one
+ * chunk both see an idle pi, but only the first starts a compaction. The second waits for its end and then goes
+ * on with no compaction ("waited"). Never throws.
+ */
+export async function coldStart(c: ColdInput): Promise<"off" | "waited" | "not-due" | "ran" | "error"> {
+	if (!c.cfg.on) return "off";
+	if (coldHeld) {
+		await coldHeld;
+		return "waited";
+	}
+	let release!: () => void;
+	coldHeld = new Promise<void>(r => (release = r));
+	try {
+		const due = coldCompactDue(c.cfg, { idle: c.idle(), streaming: c.streaming, lastAssistantAt: c.lastAssistantAt(), tokens: c.tokens(), now: c.now });
+		if (!due) return "not-due";
+		c.notify?.();
+		await c.compact();
+		return "ran";
+	} catch {
+		return "error";
+	} finally {
+		coldHeld = null;
+		release();
+	}
 }

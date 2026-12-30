@@ -170,7 +170,7 @@ test("manager: notes_arm and notes_n go to meta.json; the note text goes only to
 	const { m, root } = mgr();
 	const sp = `worker prompt\n\n${notesPrompt("pi", "worker", "notes-on", ["SECRETFACT one"])}`;
 	const specs: Spec[] = [
-		{ task: "mode:normal", agent: "worker", repo: REPO, notes_arm: "notes-on", notes_n: 1, systemPrompt: sp },
+		{ task: "mode:normal", agent: "worker", repo: REPO, notes_arm: "notes-on", notes_n: 1, notes_stale: 2, systemPrompt: sp },
 		{ task: "mode:normal", agent: "worker", repo: REPO, notes_arm: "notes-off", notes_n: 0 },
 		{ task: "mode:normal", agent: "worker", notes_arm: "none", notes_n: 0 },
 		{ task: "mode:normal", agent: "worker" },
@@ -181,6 +181,7 @@ test("manager: notes_arm and notes_n go to meta.json; the note text goes only to
 	const metas = ids.map(id => JSON.parse(readFileSync(join(root, id, "meta.json"), "utf8")) as Meta);
 	assert.deepEqual(metas.map(x => x.notes_arm), ["notes-on", "notes-off", "none", undefined]);
 	assert.deepEqual(metas.map(x => x.notes_n), [1, 0, 0, undefined]);
+	assert.deepEqual(metas.map(x => x.notes_stale), [2, undefined, undefined, undefined]);
 	assert.equal(metas[0]!.repo, REPO);
 	assert.ok(!readFileSync(join(root, ids[0]!, "meta.json"), "utf8").includes("SECRETFACT"));
 	assert.ok(readFileSync(join(root, ids[0]!, "system.md"), "utf8").includes("- SECRETFACT one"));

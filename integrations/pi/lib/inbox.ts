@@ -54,7 +54,11 @@ function cleanLine(s: string, max: number): string {
 
 // ---- 4. JSON -------------------------------------------------------------------------------------------------
 
-export type Group = "needs" | "running" | "done";
+/** Groups of `agents --json` (rule in src/apex_router/agent_inbox.py). "needs": a BLOCKED line in any item, or a bad
+ *  state, NO-GO or BLOCKED on an item that no parent session got. "handled": a parent session got the result, or a
+ *  later GO in the same cwd and branch replaced a NO-GO; its OPEN lines are information only. The widget counts only
+ *  "needs"; "handled" items show only in the full list (the All filter). */
+export type Group = "needs" | "running" | "handled" | "done";
 export interface Blocker { key: string; pri: string | null; text: string; resolved: boolean }
 export interface Item {
 	id: string; kind: string; role: string; group: Group; state: string; verdict: string | null;
@@ -62,7 +66,7 @@ export interface Item {
 	start: number | null; end: number | null; cost: number | null;
 	open: Blocker[]; now: { tool: string; short: string } | null; resume: string | null;
 }
-export interface Inbox { now: number; complete: boolean; counts: { running: number; needs: number; done: number }; items: Item[] }
+export interface Inbox { now: number; complete: boolean; counts: { running: number; needs: number; handled: number; done: number }; items: Item[] }
 export type Parsed = { ok: true; inbox: Inbox } | { ok: false; reason: string };
 
 const num = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
@@ -70,7 +74,7 @@ const cnt = (v: unknown): number => {
 	const n = num(v);
 	return n === null || n < 0 ? 0 : Math.min(Math.floor(n), 1e9);
 };
-const GROUPS = new Set<Group>(["needs", "running", "done"]);
+const GROUPS = new Set<Group>(["needs", "running", "handled", "done"]);
 const PRI = new Set(["P1", "P2", "P3"]);
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
@@ -108,7 +112,7 @@ export function parseInbox(stdout: string): Parsed {
 		inbox: {
 			now: num(j.now) ?? Date.now() / 1000,
 			complete: j.complete !== false,
-			counts: { running: cnt(c.running), needs: cnt(c.needs), done: cnt(c.done) },
+			counts: { running: cnt(c.running), needs: cnt(c.needs), handled: cnt(c.handled), done: cnt(c.done) },
 			items,
 		},
 	};
@@ -251,7 +255,7 @@ export class InboxStore {
 
 export type WidgetText = { text: string; tone: "normal" | "muted" } | undefined;
 
-/** The widget content: one line while an item runs or needs you; else nothing. */
+/** The widget content: one line while an item runs or needs you; else nothing. "handled" never shows here. */
 export function widgetText(s: InboxStore): WidgetText {
 	if (s.error) return s.shownBefore ? { text: `Inbox not loaded: ${s.error}`, tone: "muted" } : undefined;
 	if (!s.data) return undefined;
@@ -595,6 +599,7 @@ export class InboxOverlay {
 	}
 
 	private tone(it: Item): { glyph: string; color: string } {
+		if (it.group === "handled") return { glyph: "○", color: "muted" };
 		if (FAILED.has(it.state)) return { glyph: "✗", color: "error" };
 		if (it.group === "running") return { glyph: "●", color: "accent" };
 		if (it.group === "needs") return { glyph: "⚠", color: "warning" };
@@ -651,7 +656,7 @@ export class InboxOverlay {
 		const { theme: t, store } = this.o;
 		const out: string[] = [];
 		const c = store.data?.counts;
-		const all = store.data ? c!.needs + c!.running + c!.done : 0;
+		const all = store.data ? c!.needs + c!.running + c!.handled + c!.done : 0;
 		const tabs = FILTERS.map((f, i) => {
 			const n = f === "all" ? all : (c?.[f] ?? 0);
 			const label = `${FILTER_NAME[f]} ${n}`;

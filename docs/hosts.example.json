@@ -1,0 +1,9 @@
+{
+  "_doc": "Copy to ~/.apex-router/hosts.json and set the real values. git does not track that file. Env APEX_STASH_URL, APEX_JIRA_URL, APEX_CONFLUENCE_URL, APEX_JENKINS_URL, APEX_JENKINS_SUFFIX, APEX_JENKINS_USER win.",
+  "stash": "stash.example.invalid",
+  "jira": "jira.example.invalid",
+  "confluence": "confluence.example.invalid",
+  "jenkins": "jenkins.example.invalid",
+  "jenkins_suffix": ".example.invalid",
+  "jenkins_user": "user@example.invalid"
+}

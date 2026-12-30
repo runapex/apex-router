@@ -20,4 +20,7 @@ export UV_CACHE_DIR="${UV_CACHE_DIR:-$REAL_HOME/.cache/uv}"
 export UV_PYTHON_INSTALL_DIR="${UV_PYTHON_INSTALL_DIR:-$REAL_HOME/.local/share/uv/python}"
 export GIT_CONFIG_GLOBAL="${GIT_CONFIG_GLOBAL:-$REAL_HOME/.gitconfig}"
 cd "$ROOT"
-HOME="$FAKE" _APEX_REAL_HOME="$FAKE" "$ROOT/.venv/bin/python" -m pytest "$@"
+# A git worktree has no .venv: set APEX_TEST_PYTHON to the main interpreter and PYTHONPATH=src. Never symlink
+# .venv into a worktree: `uv run` there re-points the main editable install to the worktree (incident 2026-12-29).
+PY="${APEX_TEST_PYTHON:-$ROOT/.venv/bin/python}"
+HOME="$FAKE" _APEX_REAL_HOME="$FAKE" APEX_HOME="$FAKE/.apex" "$PY" -m pytest "$@"

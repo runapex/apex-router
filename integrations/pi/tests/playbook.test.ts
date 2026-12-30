@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { playbookLines, playbookSection } from "../lib/playbook.ts";
+import { PLAYBOOK_MAX_LINES, playbookLines, playbookSection } from "../lib/playbook.ts";
 
 const store = (entries: Record<string, unknown>) => {
 	const root = mkdtempSync(join(tmpdir(), "pb-"));
@@ -57,4 +57,40 @@ test("playbookLines: a symlinked entry.json or entry folder is skipped (it can p
 	writeFileSync(join(out, "folder", "entry.json"), JSON.stringify(entry("folder", "Folder link")));
 	symlinkSync(join(out, "folder"), join(root, "folder"));
 	assert.deepEqual(playbookLines(root), ["ok: Good [default]", "real: Real [default]"]);
+});
+
+test("playbookLines: show declared systems and effects in stable order; keep legacy text", () => {
+	const root = store({
+		legacy: entry("legacy", "Old"),
+		typed: { ...entry("typed", "Fetch status"), inputs: ["pr"], outputs: ["pr-status"],
+			systems: ["stash", "git"], auth: ["stash-token"], effects: ["write-local", "read"], xclass: "X2" },
+		empty: { ...entry("empty", "No systems"), systems: [], effects: [] },
+	});
+	assert.deepEqual(playbookLines(root), [
+		"empty: No systems [default] systems=- effects=-",
+		"legacy: Old [default]",
+		"typed: Fetch status [default] systems=git,stash effects=read,write-local",
+	]);
+	assert.ok(playbookSection({ APEX_PLAYBOOK_DIR: root }).endsWith(
+		"- typed: Fetch status [default] systems=git,stash effects=read,write-local"));
+});
+
+test("playbookLines: reject malformed typed fields and unknown values", () => {
+	for (const field of ["inputs", "outputs", "systems", "auth", "effects", "xclass"]) {
+		for (const bad of [null, 7, {}, "unknown", ["unknown"], [7], ["read", "read"], ["<system>"], ["read\nwrite-remote"]]) {
+			const root = store({ bad: { ...entry("bad", "Bad"), [field]: bad }, ok: entry("ok", "Good") });
+			assert.deepEqual(playbookLines(root), ["ok: Good [default]"], `${field}=${JSON.stringify(bad)}`);
+		}
+	}
+});
+
+test("playbookLines: typed metadata does not change the 30-entry limit", () => {
+	const entries = Object.fromEntries(Array.from({ length: 35 }, (_, i) => {
+		const name = `entry-${String(i).padStart(2, "0")}`;
+		return [name, { ...entry(name, "Read"), systems: ["git"], effects: ["read"] }];
+	}));
+	assert.equal(PLAYBOOK_MAX_LINES, 30);
+	const lines = playbookLines(store(entries));
+	assert.equal(lines.length, 30);
+	assert.equal(lines.at(-1), "entry-29: Read [default] systems=git effects=read");
 });

@@ -116,6 +116,9 @@ def _skill_bench(args) -> int:
 
 def main(argv=None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
+    if raw[:1] == ["post-comment"]:
+        from .post_comment import main as _post_comment
+        return _post_comment(raw[1:])
     if raw[:1] == ["xval"]:
         # Adaptive `codex exec` wrapper for cross-validation. Dispatched BEFORE argparse: its args are
         # codex's (-m/-s/-c/review …), which this parser must not try to interpret.
@@ -146,6 +149,13 @@ def main(argv=None) -> int:
         # One record for each pi sub-agent job (spawn decision, run, outcome label, git outcome; no text).
         from .job_record import main as _job_record
         return _job_record(raw[1:])
+    if raw[:1] == ["w11"]:
+        from .w11 import main as _w11
+        return _w11(raw[1:])
+    if raw[:1] == ["pr-outcomes"]:
+        # outcome:pr: merge-ready value of the Stash PRs of pi jobs (GET requests only; no text in a row).
+        from .pr_outcomes import main as _pr_outcomes
+        return _pr_outcomes(raw[1:])
     if raw[:1] == ["route-bandit"]:
         # Proposed route arm probabilities from the job record (Thompson sampling). Report only, no file.
         from .route_bandit import main as _route_bandit
@@ -166,10 +176,18 @@ def main(argv=None) -> int:
         # Notes store: facts about a repo for the next worker jobs (NOTE lines of the reports, coordinator accepts).
         from .notes import main as _notes
         return _notes(raw[1:])
+    if raw[:1] == ["wave2-score"]:
+        # Each deployed Wave 2 item before and after the deploy. Read only: opens each source for reading.
+        from .wave2_score import main as _wave2_score
+        return _wave2_score(raw[1:])
     if raw[:1] == ["preflight"]:
         # Pre-analysis before a build: earlier fault types, jobs and review rounds for the files. Read only.
         from .preflight import main as _preflight
         return _preflight(raw[1:])
+    if raw[:1] == ["login-check"]:
+        # Read-only login check at task start: az, tsh, stash, jenkins, jira, confluence.
+        from .login_check import main as _login_check
+        return _login_check(raw[1:])
     if raw[:1] == ["review-gate"]:
         # Advisory review acceptance gate + review-loop records (no text). Own subcommands.
         from .review_gate import main as _review_gate
@@ -200,6 +218,10 @@ def main(argv=None) -> int:
         # Discovery harness (docs/research/2026-10-27-p99-discovery-harness.md). Own subcommands.
         from .explore.cli import main as _explore
         return _explore(raw[1:])
+    if raw[:1] == ["arena"]:
+        # Read-only live map of one pi main session and its agents (docs/DESIGN-arena.md). Own options.
+        from .arena.cli import main as _arena
+        return _arena(raw[1:])
     if raw[:1] == ["worldmodel"]:
         # P6 world model (docs/DESIGN-worldmodel-P6.md): one dispatcher; numpy/mlx load lazily inside commands.
         from .worldmodel.cli import main as _worldmodel
@@ -378,11 +400,18 @@ def main(argv=None) -> int:
     sub.add_parser("agents", help="agent inbox: pi jobs, Claude Code sub-agents and background agents; "
                                   "`agents [--json|--line|--new-blockers]`, `agents show <id>`, "
                                   "`agents resolve <id> [<key>|--all|--undo]`", add_help=False)
+    sub.add_parser("wave2-score", help="each deployed Wave 2 item before and after the deploy (read only); "
+                                       "`wave2-score [--json] [--days N] [--now ISO]`", add_help=False)
     sub.add_parser("preflight", help="pre-analysis before a build: earlier fault types, jobs, review rounds "
                                      "and tests to write first for the given files (read only)", add_help=False)
+    sub.add_parser("login-check", help="read-only login check of az, tsh, stash, jenkins, jira, confluence; "
+                                       "`login-check [--json] [--only SYSTEMS]`", add_help=False)
     sub.add_parser("job-record", help="one record for each pi sub-agent job (spawn arm, run, outcome label, git outcome), "
                                       "no text; `job-record build|report [--by FIELD] [--since DAYS] [--json]`, "
                                       "`job-record units [--since DAYS] [--min-n N] [--all] [--json]`", add_help=False)
+    sub.add_parser("w11", help="per-request solo/spawn PR review join; `w11 --sessions DIR [--json]`", add_help=False)
+    sub.add_parser("pr-outcomes", help="outcome:pr: merge-ready value of the Stash PRs of pi jobs (read-only GET requests), "
+                                       "no text; `pr-outcomes collect [--max-jobs N] [--json]`", add_help=False)
     sub.add_parser("route-bandit", help="proposed route arm probabilities from the job record (Thompson sampling), "
                                         "report only; `route-bandit [--since DAYS] [--min-n N] [--margin M] [--floor F] [--json]`",
                    add_help=False)
@@ -399,6 +428,8 @@ def main(argv=None) -> int:
     sub.add_parser("telemetry-reservoir", help="stratified sample of proxy telemetry kept before "
                                                "rotation deletes it; `telemetry-reservoir fold "
                                                "[--backfill]|report [--json]`", add_help=False)
+    sub.add_parser("arena", help="read-only live map of one pi main session and its agents: "
+                                 "`arena <id | 4+ char prefix | latest> [--once] [--replay SPEED]`", add_help=False)
     sub.add_parser("retry-ab", help="retry-action A/B readout: per-arm P(transport retry recovers) "
                                     "with Wilson CIs; `retry-ab report [--json]`", add_help=False)
     sub.add_parser("mail", help="mail bus between a fan-out's agents and the owner: `mail post|read` "

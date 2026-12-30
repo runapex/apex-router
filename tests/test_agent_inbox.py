@@ -244,15 +244,16 @@ def test_contract_shape_for_each_kind(homes):
     mk_job(rh, job_name(1), result="## OPEN\n- [P1] fix it\nVERDICT: NO-GO\n", agent="xval")
     mk_sub(home, "11111111-2222-3333-4444-555555555555", "a1b2c3d4e5f6a7b8c",
            text="Done.\n## OPEN\n- [P2] a test is missing\n")
+    mk_claude_parent(home, "11111111-2222-3333-4444-555555555555", ["a1b2c3d4e5f6a7b8c"])
     mk_bg(home, "7da8ec27")
     doc = collect(home, rh)
     assert set(doc) >= {"now", "complete", "counts", "items"} and doc["complete"] is True
-    assert set(doc["counts"]) == {"running", "needs", "done"}
+    assert set(doc["counts"]) == {"running", "needs", "handled", "done"}
     kinds = {i["kind"] for i in doc["items"]}
     assert kinds == {"pi-job", "claude-sub", "claude-bg"}
     for it in doc["items"]:
         assert ITEM_KEYS <= set(it), it
-        assert it["group"] in ("needs", "running", "done")
+        assert it["group"] in ("needs", "running", "handled", "done")
         assert it["role"] in ("xval", "worker", "reviewer", "scout", "claude", "other")
         assert it["state"] in ("running", "done", "failed", "capped", "blocked", "cancelled", "timed_out")
         assert it["verdict"] in ("GO", "NO-GO", "BLOCKED", "DONE", None)
@@ -265,7 +266,7 @@ def test_contract_shape_for_each_kind(homes):
     assert job["label"].startswith("Do the thing") and job["cost"] == 0.5
     assert job["resume"].startswith("cd ") and "pi --session-id" in job["resume"]
     sub = item(doc, "a1b2c3d4e5f6a7b8c")
-    assert sub["role"] == "claude" and sub["state"] == "done" and sub["group"] == "needs"
+    assert sub["role"] == "claude" and sub["state"] == "done" and sub["group"] == "handled"   # parent got it
     assert sub["label"].startswith("Review the diff") and sub["open"][0]["pri"] == "P2"
     bg = item(doc, "7da8ec27")
     assert bg["state"] == "blocked" and bg["group"] == "needs"
@@ -346,8 +347,8 @@ def test_group_rules(homes):
     mk_job(rh, job_name(5, "none"), result="## OPEN\n- none\nVERDICT: DONE\n")
     doc = collect(home, rh)
     g = {i["id"].split("-")[1]: i["group"] for i in doc["items"]}
-    assert g == {"go": "done", "nogo": "needs", "blk": "needs", "open": "needs", "none": "done"}
-    assert doc["counts"] == {"running": 0, "needs": 3, "done": 2}
+    assert g == {"go": "done", "nogo": "needs", "blk": "needs", "open": "done", "none": "done"}   # OPEN: info
+    assert doc["counts"] == {"running": 0, "needs": 2, "handled": 0, "done": 3}
 
 
 def test_order_needs_running_done(homes):
@@ -381,7 +382,7 @@ def test_running_items_stay_when_needs_fill_the_200(homes):
         mk_job(rh, job_name(i, f"f{i}"), state="failed", result="x\n")
     mk_job(rh, job_name(300, "run"), state="running", pid=os.getpid())
     doc = collect(home, rh)
-    assert len(doc["items"]) == 200 and doc["counts"] == {"running": 1, "needs": 250, "done": 0}
+    assert len(doc["items"]) == 200 and doc["counts"] == {"running": 1, "needs": 250, "handled": 0, "done": 0}
     assert [i["group"] for i in doc["items"]][-1] == "running"
     assert doc["items"][-1]["id"] == job_name(300, "run")
 
@@ -477,8 +478,8 @@ def test_resolve_key_then_all_then_new_key_shows_again(homes):
     e = acks(rh)[name]
     assert e["all"] is True and k1 in e["keys"] and isinstance(e["at"], (int, float))
     (rh / "pi-jobs" / name / "result.md").write_text("## OPEN\n- [P1] a\n- [P2] b\n- [P1] c new\nVERDICT: NO-GO\n")
-    it = item(collect(home, rh), name)
-    assert it["group"] == "needs" and [o["resolved"] for o in it["open"]] == [True, True, False]
+    it = item(collect(home, rh), name)          # the verdict is resolved; a new OPEN line is information only
+    assert it["group"] == "done" and [o["resolved"] for o in it["open"]] == [True, True, False]
 
 
 def test_new_verdict_after_resolve_shows_again(homes):
@@ -623,11 +624,11 @@ def test_line_empty_when_nothing(homes):
 def test_new_blockers_state_file_and_max_5(homes):
     home, rh = homes
     for i in range(8):
-        mk_job(rh, job_name(i, f"b{i}"), result=f"## OPEN\n- [P1] item {i}\n")
+        mk_job(rh, job_name(i, f"b{i}"), result=f"BLOCKED:\n- [P1] item {i}\n")
     lines = ai.new_blockers(home=home, router_home=rh, now=NOW)
     assert len(lines) == 5 and "4 more agents" in lines[-1] and (rh / "agent-inbox-seen.json").exists()
     assert ai.new_blockers(home=home, router_home=rh, now=NOW + 1) == []
-    (rh / "pi-jobs" / job_name(3, "b3") / "result.md").write_text("## OPEN\n- [P1] item 3\n- [P2] brand new\n")
+    (rh / "pi-jobs" / job_name(3, "b3") / "result.md").write_text("BLOCKED:\n- [P1] item 3\n- [P2] brand new\n")
     lines = ai.new_blockers(home=home, router_home=rh, now=NOW + 2)
     assert len(lines) == 1 and "brand new" in lines[0]
 
@@ -642,7 +643,9 @@ def test_new_blockers_one_line_per_item(homes):
 def test_new_blockers_skips_resolved(homes):
     home, rh = homes
     name = job_name(1)
-    mk_job(rh, name, result="## OPEN\n- [P1] a\n")
+    mk_job(rh, name, result="BLOCKED:\n- [P1] a\n")
+    assert len(ai.new_blockers(home=home, router_home=rh, now=NOW - 1)) == 1
+    (rh / "agent-inbox-seen.json").unlink()
     run_cli(["resolve", name, "--all"], home, rh)
     assert ai.new_blockers(home=home, router_home=rh, now=NOW) == []
 
@@ -885,7 +888,7 @@ def test_resolve_needs_lists_by_default_and_writes_with_yes(homes):
     home, rh = homes
     old = mk_job(rh, job_name(1), agent="xval", result="VERDICT: NO-GO\n", started=NOW - 9 * 3600, ended=NOW - 8 * 3600)
     new = mk_job(rh, job_name(2), agent="xval", result="VERDICT: NO-GO\n", started=NOW - 600, ended=NOW - 300)
-    wrk = mk_job(rh, job_name(3), agent="worker", result="## OPEN\n- [P1] x\n", ended=NOW - 9 * 3600)
+    wrk = mk_job(rh, job_name(3), agent="worker", state="failed", result="## OPEN\n- [P1] x\n", ended=NOW - 9 * 3600)
     run = mk_job(rh, job_name(4), agent="xval", state="running", pid=os.getpid())
     rc, out = run_cli(["resolve-needs", "--role", "xval", "--older-than", "6h"], home, rh)
     assert rc == 0 and old.name in out and new.name not in out and wrk.name not in out and "1 item(s) match" in out
@@ -957,3 +960,237 @@ def test_show_stops_only_on_a_real_interrupt(homes, monkeypatch):            # x
     monkeypatch.setattr(safe_proc, "run_capped", raise_(KeyboardInterrupt()))
     with pytest.raises(KeyboardInterrupt):
         run_cli(["show", d.name, "--json"], home, rh)
+
+
+# ---- needs rule (owner report 2026-12-30: "45 need you" grew forever) -----------------------------------------
+
+@pytest.mark.parametrize("text,want", [
+    ("BLOCKED:\n- no key for the box\n", True),
+    ("## Blocked\n- the box is gone\n", True),
+    ("**BLOCKERS:** the gate fails\n", True),
+    ("BLOCKED: none\n", False),
+    ("## BLOCKERS\n- none\n", False),
+    ("body\nBLOCKED\n", False),                          # a verdict line, not a section
+    ("## OPEN\n- [P2] a test is missing\n", False),
+    (None, False),
+])
+def test_has_blocked(text, want):
+    assert ai.has_blocked(text) is want
+
+
+def test_delivered_items_are_handled_not_needs(homes):
+    home, rh = homes
+    dl = {"notified": True, "delivered_at": int(NOW * 1000)}
+    mk_job(rh, job_name(1, "nogo"), agent="xval", result="VERDICT: NO-GO\n", **dl)
+    mk_job(rh, job_name(2, "fail"), state="failed", result="x\n", **dl)
+    mk_job(rh, job_name(3, "open"), result="## OPEN\n- [P2] a\nVERDICT: GO\n", **dl)
+    mk_job(rh, job_name(4, "nfail"), agent="xval", result="VERDICT: NO-GO\n", notified=True, notify_failed=True)
+    mk_job(rh, job_name(5, "gone"), state="failed", result="x\n")             # parent gone: never notified
+    mk_job(rh, job_name(6, "blkv"), result="x\nBLOCKED\n", **dl)              # BLOCKED: needs in any item
+    mk_job(rh, job_name(7, "blks"), result="BLOCKED:\n- no key\nVERDICT: GO\n", **dl)
+    mk_job(rh, job_name(8, "ok"), result="VERDICT: GO\n", **dl)
+    doc = collect(home, rh)
+    g = {i["id"].split("-")[1]: i["group"] for i in doc["items"]}
+    assert g == {"nogo": "handled", "fail": "handled", "open": "handled", "nfail": "needs", "gone": "needs",
+                 "blkv": "needs", "blks": "needs", "ok": "done"}
+    assert doc["counts"] == {"running": 0, "needs": 4, "handled": 3, "done": 1}
+    assert ai.status_line(home=home, router_home=rh, now=NOW) == "● 0 ⚠ 4"
+    assert [i["group"] for i in doc["items"]] == ["needs"] * 4 + ["handled"] * 3 + ["done"]
+    assert item(doc, job_name(3, "open"))["open"][0]["text"] == "a"            # OPEN lines stay as info
+    out = run_cli([], home, rh)[1]
+    assert "○ 3 handled" in out and "\nHANDLED\n" in out
+
+
+def test_a_later_go_in_the_same_cwd_and_branch_replaces_a_no_go(homes):
+    home, rh = homes
+    wt, other = "/srv/x/wt-a", "/srv/x/wt-b"
+    nogo, go = "VERDICT: NO-GO\n", "VERDICT: GO\n"
+    mk_job(rh, job_name(1, "nogo1"), agent="xval", result=nogo, cwd=wt, git_branch="feat", ended=NOW - 900)
+    mk_job(rh, job_name(2, "go1"), agent="xval", result=go, cwd=wt, git_branch="feat", ended=NOW - 300)
+    mk_job(rh, job_name(3, "nogo2"), agent="xval", result=nogo, cwd=wt, git_branch="other", ended=NOW - 900)
+    mk_job(rh, job_name(4, "nogo3"), agent="xval", result=nogo, cwd=other, git_branch="feat", ended=NOW - 900)
+    mk_job(rh, job_name(5, "nogo4"), agent="xval", result=nogo, cwd=wt, git_branch="feat", ended=NOW - 100)
+    mk_job(rh, job_name(6, "nogo5"), agent="xval", result=nogo, cwd=wt, git_branch="feat", ended=NOW - 300)
+    doc = collect(home, rh)
+    g = {i["id"].split("-")[1]: i["group"] for i in doc["items"]}
+    # nogo4 is after the GO; nogo5 has the same time as the GO (later means after, not equal)
+    assert g == {"nogo1": "handled", "go1": "done", "nogo2": "needs", "nogo3": "needs", "nogo4": "needs",
+                 "nogo5": "needs"}
+
+
+def test_a_claude_background_agent_is_never_delivered(homes):
+    home, rh = homes
+    mk_bg(home, "aaaa0009", state="failed", needs=None, detail="crashed")
+    mk_sub(home, "11111111-2222-3333-4444-555555555555", "cccc0001", text="Done.\nVERDICT: NO-GO\n")
+    mk_sub(home, "11111111-2222-3333-4444-555555555555", "cccc0002", text="Done.\nBLOCKED:\n- no key\n")
+    mk_claude_parent(home, "11111111-2222-3333-4444-555555555555", ["cccc0001", "cccc0002"])
+    doc = collect(home, rh)
+    assert item(doc, "aaaa0009")["group"] == "needs"
+    assert item(doc, "cccc0001")["group"] == "handled" and item(doc, "cccc0002")["group"] == "needs"
+
+
+@pytest.mark.parametrize("failed,want_needs", [(0, 0), (1, 1)])
+def test_live_counts_of_2026_12_30(homes, failed, want_needs):
+    """Live data of the owner report: 30 done items with OPEN lines, 12 NO-GO (6 with a later GO), 4 bad states,
+    all delivered to the main session. Old rule: 46 need you. New rule: 0 (``failed`` deliveries become needs)."""
+    home, rh = homes
+    n = 0
+
+    def job(**kw):
+        nonlocal n
+        n += 1
+        kw.setdefault("notified", True)
+        if "notify_failed" not in kw:
+            kw.setdefault("delivered_at", int(NOW * 1000))
+        return mk_job(rh, job_name(n, f"l{n}"), ended=NOW - 3600 + n, **kw)
+    for _ in range(30):
+        job(result="## OPEN\n- [P2] a doc line is missing\nVERDICT: DONE\n")
+    for k in range(6):
+        job(agent="xval", result="VERDICT: NO-GO\n", cwd=f"/srv/x/wt{k}", git_branch=f"b{k}")
+        job(agent="xval", result="VERDICT: GO\n", cwd=f"/srv/x/wt{k}", git_branch=f"b{k}")
+    for k in range(6):
+        job(agent="xval", result="VERDICT: NO-GO\n", cwd=f"/srv/x/nx{k}",
+            **({"notify_failed": True} if k < failed else {}))
+    for st in ("failed", "killed(cost)", "timed_out(idle)", "killed"):
+        job(state=st, result="x\n")
+    doc = collect(home, rh)
+    assert doc["counts"] == {"running": 0, "needs": want_needs, "handled": 46 - want_needs, "done": 6}
+    old = sum(1 for i in doc["items"] if i["verdict"] in ai.BAD_VERDICTS or i["state"] in ai.NEEDS_STATES
+              or i["open"])
+    assert old == 46                                      # the old rule on the same data
+
+
+# ---- xval 9rgd: "delivered" must be proven (done notice or result in the parent session), never assumed ------
+
+PARENT_SID = "0abc0000-0000-7000-8000-000000000001"
+
+
+def pi_session(home: Path, rows: list, sid: str = PARENT_SID, slug: str = "--srv-x-repo--") -> Path:
+    p = home / ".pi" / "agent" / "sessions" / slug / f"2026-12-28T04-08-58-022Z_{sid}.jsonl"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows))
+    return p
+
+
+def done_notice(*ids, details=True) -> dict:
+    r = {"type": "custom_message", "customType": "apex-agent-done", "display": True,
+         "content": "\n\n".join(f"Sub-agent job {i} xval done · 9s" for i in ids)}
+    if details:
+        r["details"] = {"id": ids[0], "state": "done", "ids": list(ids)}
+    return r
+
+
+def tool_result(name: str, text: str = "x", details=None) -> dict:
+    return {"type": "message", "message": {"role": "toolResult", "toolName": name, "toolCallId": "c",
+                                           "content": [{"type": "text", "text": text}], "details": details or {}}}
+
+
+def mk_claude_parent(home: Path, sid: str, aids, *, how="attachment", slug="-Users-x-dev-apex-router") -> Path:
+    p = home / ".claude" / "projects" / slug / f"{sid}.jsonl"
+    rows = []
+    for a in aids:
+        note = f"<task-notification>\n<task-id>{a}</task-id>\n<status>completed</status>\n</task-notification>"
+        if how == "attachment":
+            rows.append({"type": "attachment", "attachment": {"type": "queued_command", "prompt": note}})
+        elif how == "queued":                     # only queued: the parent never read it
+            rows.append({"type": "queue-operation", "operation": "enqueue", "content": note})
+        elif how == "sync":
+            rows.append({"type": "user", "toolUseResult": {"agentId": a, "status": "completed"}})
+        elif how == "async":
+            rows.append({"type": "user", "toolUseResult": {"agentId": a, "status": "async_launched"}})
+    p.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    return p
+
+
+def test_p1_1_notified_without_a_notice_in_the_parent_session_is_needs(homes):
+    """xval 9rgd P1-1: notified=true is also set when NoticeGate only holds the notice."""
+    home, rh = homes
+    ps = pi_session(home, [tool_result("agent_spawn", details={"id": job_name(1, "held")})])
+    mk_job(rh, job_name(1, "held"), agent="xval", result="VERDICT: NO-GO\n", notified=True,
+           parentSession=str(ps), parent_session_id=PARENT_SID)
+    doc = collect(home, rh)
+    assert item(doc, job_name(1, "held"))["group"] == "needs"
+
+
+def test_p1_1_a_done_notice_or_a_tool_result_in_the_parent_session_is_delivered(homes):
+    home, rh = homes
+    a, b, c, d, e, f = (job_name(i, f"j{i}") for i in range(1, 7))
+    ps = pi_session(home, [tool_result("agent_spawn", details={"id": x}) for x in (a, b, c, d, e)] + [
+        done_notice(a, b),                                                       # details.ids holds both
+        done_notice(c, details=False),                                           # content only
+        tool_result("agent_wait", f"# job {d} — done\nagent xval · 9 s\n\nVERDICT: NO-GO\n"),
+        tool_result("agent_wait", f"{e} xval running · 9s · 1 turns · $0.010"),  # still running: no result
+        tool_result("agent_spawn", f"# job {f} — done\nagent xval · 51 s\nVERDICT: NO-GO\n",  # a spawn that waited
+                    details={"id": f, "state": "done"}),
+    ])
+    for x in (a, b, c, d, e, f):
+        mk_job(rh, x, agent="xval", result="VERDICT: NO-GO\n", notified=True, parentSession=str(ps))
+    doc = collect(home, rh)
+    g = {i["id"]: i["group"] for i in doc["items"]}
+    assert g == {a: "handled", b: "handled", c: "handled", d: "handled", e: "needs", f: "handled"}
+
+
+def test_p1_1_parent_found_by_parent_session_id_or_by_the_spawn_result(homes):
+    home, rh = homes
+    a, b, c = job_name(1, "bysid"), job_name(2, "byspn"), job_name(3, "nopar")
+    pi_session(home, [done_notice(a)])
+    pi_session(home, [tool_result("agent_spawn", details={"id": b}), done_notice(b)],
+               sid="apexjob-" + job_name(0, "papa"), slug="--srv-x-wt--")
+    pi_session(home, [done_notice(c)], sid="0000aaaa-0000-7000-8000-000000000009")   # no spawn of c in it
+    mk_job(rh, a, state="failed", result="x\n", notified=True, parent_session_id=PARENT_SID)
+    mk_job(rh, b, state="failed", result="x\n", notified=True)
+    mk_job(rh, c, state="failed", result="x\n", notified=True)
+    doc = collect(home, rh)
+    g = {i["id"]: i["group"] for i in doc["items"]}
+    assert g == {a: "handled", b: "handled", c: "needs"}
+
+
+def test_p1_1_a_parent_session_that_cannot_be_read_is_not_delivered(homes):
+    home, rh = homes
+    a, b = job_name(1, "miss"), job_name(2, "fifo")
+    mk_job(rh, a, state="failed", result="x\n", notified=True, parentSession=str(home / "gone.jsonl"))
+    fifo = home / ".pi" / "agent" / "sessions" / "--srv-x--" / f"2026-12-28T04-08-58-022Z_{PARENT_SID}.jsonl"
+    fifo.parent.mkdir(parents=True)
+    os.mkfifo(fifo)
+    mk_job(rh, b, state="failed", result="x\n", notified=True, parentSession=str(fifo))
+    doc = collect(home, rh)
+    assert item(doc, a)["group"] == "needs" and item(doc, b)["group"] == "needs"
+
+
+def test_p1_1_meta_delivered_at_is_preferred(homes):
+    home, rh = homes
+    a = job_name(1, "dat")
+    mk_job(rh, a, state="failed", result="x\n", delivered_at=int((NOW - 50) * 1000),
+           parentSession=str(home / "gone.jsonl"))
+    assert item(collect(home, rh), a)["group"] == "handled"
+    assert ai.delivered({"id": a, "kind": "pi-job", "state": "failed", "_delivered_at": NOW - 50}) is True
+    assert ai.delivered({"id": a, "kind": "pi-job", "state": "failed", "_delivered_at": None,
+                         "_parents": [str(home / "gone.jsonl")]}) is False
+
+
+@pytest.mark.parametrize("how,want", [(None, "needs"), ("queued", "needs"), ("async", "needs"),
+                                      ("attachment", "handled"), ("sync", "handled")])
+def test_p1_2_a_claude_sub_agent_is_delivered_only_with_proof_in_the_parent_transcript(homes, how, want):
+    """xval 9rgd P1-2: a stopped sub-agent of a closed parent terminal was assumed delivered."""
+    home, rh = homes
+    sid = "11111111-2222-3333-4444-555555555555"
+    mk_sub(home, sid, "cccc0001", text="Done.\nVERDICT: NO-GO\n")
+    if how:
+        mk_claude_parent(home, sid, ["cccc0001"], how=how)
+    assert item(collect(home, rh), "cccc0001")["group"] == want
+
+
+def test_a_soft_capped_job_with_no_proof_is_needs(homes):
+    home, rh = homes
+    a = job_name(1, "soft")
+    mk_job(rh, a, state="done", result="VERDICT: DONE\n", notified=True, soft_cap_at=int(NOW * 1000))
+    assert item(collect(home, rh), a)["state"] == "capped"
+    assert item(collect(home, rh), a)["group"] == "needs"
+
+
+def test_collect_with_save_cache_false_writes_nothing(homes):
+    home, rh = homes
+    mk_job(rh, job_name(1), state="failed", result="x\n")
+    before = sorted(p.name for p in rh.iterdir())
+    collect(home, rh, save_cache=False)
+    assert sorted(p.name for p in rh.iterdir()) == before

@@ -186,6 +186,13 @@ def _count(v):
         return None
 
 
+def _d19_cost(meta: dict):
+    """usage.cost at the D19 price for an old GPT job (read time; meta.json is not changed)."""
+    from .gpt_cost import corrected_cost
+    c = corrected_cost(meta)[0]
+    return c if isinstance(c, (int, float)) and not isinstance(c, bool) else None
+
+
 def run_row(job_dir: Path, xruns: list[dict]) -> dict | None:
     try:
         meta = json.loads((job_dir / "meta.json").read_text())
@@ -221,7 +228,7 @@ def run_row(job_dir: Path, xruns: list[dict]) -> dict | None:
         "tool_calls": tools,
         "input": usage.get("input"),
         "output": usage.get("output"),
-        "cost_usd": round(usage["cost"], 6) if isinstance(usage.get("cost"), (int, float)) and usage.get("cost") else None,
+        "cost_usd": round(_d19_cost(meta), 6) if _d19_cost(meta) else None,
         "max_cost": meta.get("max_cost"),
         "wall_s": round((ended - started) / 1000, 1) if isinstance(started, (int, float)) and isinstance(ended, (int, float)) else None,
         "retries": meta.get("retries"),
@@ -488,6 +495,9 @@ def report(since_days: float | None = None) -> dict:
             r = {**r, "cost_usd": usd}                         # report-time only; the stored row is not changed
             c["regimes"].add(regime)
             c["cost_unknown"] += usd is None
+        if r.get("kind") != "xval":
+            from .gpt_cost import row_cost
+            r = {**r, "cost_usd": row_cost(r, HOME)[0]}        # D19: old GPT rows at the new estimate price
         c["done"] += r.get("state") == "done"
         c["capped"] += r.get("state") == "killed(cost)"
         c["soft_capped"] += r.get("state") == "done" and r.get("capped") is True
@@ -531,6 +541,42 @@ def _print_report(rep: dict) -> None:
     print(rep["note"])
 
 
+EDITABLE_PTH_GLOB = "_editable_impl_apex_router*.pth"
+
+
+def editable_install_alert(prefix=None, module_file=None, site_dirs=None) -> str | None:
+    """G2 (2026-12-29): a worktree ``uv run`` re-pointed the editable install of the main venv to the worktree.
+    The .pth target must be the src dir of the running module, and, when the venv sits in an apex-router
+    repo (``<repo>/.venv``), that repo's src dir. Return one alert line with the fix command, or None.
+    No .pth (not an editable install) gives None. Never raises."""
+    try:
+        mod_src = Path(module_file or __file__).resolve().parent.parent
+        if site_dirs is None:
+            import sysconfig
+            site_dirs = [sysconfig.get_paths()["purelib"]]
+        pths = sorted(p for d in site_dirs for p in Path(d).glob(EDITABLE_PTH_GLOB))
+        if not pths:
+            return None
+        pth = pths[0]
+        lines = [ln.strip() for ln in pth.read_text(errors="replace").splitlines()]
+        targets = [ln for ln in lines if ln and not ln.startswith(("#", "import ", "import\t"))]
+        if not targets:
+            return None
+        target = Path(targets[0]).resolve()
+        venv_repo = Path(prefix or sys.prefix).resolve().parent
+        want = venv_repo / "src" if (venv_repo / "src" / "apex_router").is_dir() else mod_src
+        if target == want and mod_src == want:
+            return None
+        if target != want:
+            fix = f"printf '%s\\n' '{want}' > '{pth}'"
+        else:
+            fix = "unset PYTHONPATH and run the venv python again"
+        return (f"ALERT apex-router editable install: {pth.name} points to {target}, venv repo src {want}, "
+                f"running module src {mod_src}. Fix: {fix}")
+    except Exception:  # noqa: BLE001 - a check, never a crash of collect
+        return None
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="apex-router agent-runs", description="routing and band-alert data from this machine (no text)")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -543,6 +589,9 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--since", type=float, default=None, help="only the last N days")
     a = ap.parse_args(argv)
     if a.cmd == "collect":
+        alert = editable_install_alert()
+        if alert:
+            print(alert, file=sys.stderr)                  # launchd: one line in com.apex-router.collect.err
         res = {"runs_new": collect_runs(), "alerts_new": collect_alerts(), "runs_file": str(RUNS_OUT), "alerts_file": str(ALERTS_OUT)}
         res["archived"] = archive_jobs()                     # after collect_runs: a job moves only with its row written
         if a.refresh_verdicts:
