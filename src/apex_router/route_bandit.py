@@ -46,9 +46,20 @@ def _is_gpt_worker_rest(r: dict) -> bool:
             and jr._key(r.get("route_arm")) in ("gptmain-worker-opus", "gptmain-worker-inherit"))
 
 
+# The worker families of the experiment arms (think, turn, tool, notes), with the suffix of the point or lever name.
+# The spawn picks these arms with no look at the model: a GPT parent can start a Claude worker and the reverse. The
+# family is the family of the job model (job_record.worker_family), not of the parent. "" keeps the old (Claude) name.
+# A job with no known family is in no point and no lever.
+WORKER_FAMILIES = (("claude", ""), ("gpt", "_gpt"))
+
+
+def _think(value: str, fam: str):
+    return lambda r: jr._key(r.get("think_arm")) == value and jr.worker_family(r) == fam
+
+
 # Each point: (name, row field, [(arm name, row test)], cheapest arm first). The arm names are constants.
 # The *_gpt points are rule d2 (GPT main session, routearm.ts): other arm names, so the Claude rows stay out.
-# They come after "think": the draws of the older points stay the same.
+# They come after "think": the draws of the older points stay the same. think_gpt is the think arm of the GPT workers.
 POINTS = (
     ("scout", "route_arm", (
         ("scout-haiku", lambda r: jr._key(r.get("route_arm")) == "scout-haiku"),
@@ -64,8 +75,8 @@ POINTS = (
         ("inherit", lambda r: jr._key(r.get("route_arm")) in ("worker-inherit", "reviewer-inherit")),
     )),
     ("think", "think_arm", (
-        ("think-medium", lambda r: jr._key(r.get("think_arm")) == "think-medium"),
-        ("think-keep", lambda r: jr._key(r.get("think_arm")) == "think-keep"),
+        ("think-medium", _think("think-medium", "claude")),
+        ("think-keep", _think("think-keep", "claude")),
     )),
     ("scout_gpt", "route_arm", (
         ("gptmain-scout-haiku", lambda r: jr._key(r.get("route_arm")) == "gptmain-scout-haiku"),
@@ -80,12 +91,17 @@ POINTS = (
         ("gptmain-heavy-opus", lambda r: jr._key(r.get("route_arm")) in ("gptmain-worker-opus", "gptmain-reviewer-opus")),
         ("gptmain-heavy-inherit", lambda r: jr._key(r.get("route_arm")) in ("gptmain-worker-inherit", "gptmain-reviewer-inherit")),
     )),
+    ("think_gpt", "think_arm", (
+        ("think-medium", _think("think-medium", "gpt")),
+        ("think-keep", _think("think-keep", "gpt")),
+    )),
 )
 # The table key of each point that is not "scout". A point that shares a table key with a Claude point (scout_gpt,
-# worker_test_gpt) gives no proposal: one value cannot follow two populations.
+# worker_test_gpt, think_gpt) gives no proposal: one value cannot follow two populations. worker_think_medium sets the
+# think arm of each worker family; its proposal follows the Claude workers only.
 _FIELDS = {"worker_test": "worker_sonnet_test", "heavy": "heavy_opus", "think": "worker_think_medium",
            "heavy_gpt": "gpt_heavy_opus"}
-SHARED_KEY = ("scout_gpt", "worker_test_gpt")
+SHARED_KEY = ("scout_gpt", "worker_test_gpt", "think_gpt")
 
 
 def _reward(r: dict):

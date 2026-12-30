@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
-	DEFAULT_ROUTE_TABLE, GPT_PROVIDER, MODEL_FABLE, MODEL_HAIKU, MODEL_OPUS, MODEL_SONNET, P_GPT_OPUS, pickRouteArm, resolveRouteTable,
-	type RouteInput,
+	DEFAULT_ROUTE_TABLE, GPT_PROVIDER, MODEL_FABLE, MODEL_HAIKU, MODEL_OPUS, MODEL_SONNET, P_GPT_OPUS, pickRouteArm, pickThinkArm,
+	pickToolArm, pickTurnArm, resolveRouteTable, type RouteInput,
 } from "../lib/routearm.ts";
 
 const BELOW_ONE = 1 - Number.EPSILON / 2;
@@ -137,4 +137,22 @@ test("rest of a split stays below 1: a next share of 1 always wins (xval jf6n P1
 	}
 	// a share of 0 never wins
 	assert.equal(pickRouteArm(gin({ task: TEST_TASK, random: 0.3 }), { worker_sonnet_test: 0.3, gpt_heavy_opus: 0 }).arm, "gptmain-worker-inherit");
+});
+
+test("experiment arms under a GPT parent do not look at the worker family (roadmap 9.3 item 5: split at report time)", () => {
+	const opus = pickRouteArm(gin({ random: 0 }));
+	const inh = pickRouteArm(gin({ random: BELOW_ONE }));
+	assert.equal(opus.model, MODEL_OPUS);
+	assert.equal(inh.model, GPT);
+	for (const r2 of [0, 0.25, 0.49, 0.5, 0.75, BELOW_ONE]) {
+		// the pick inputs carry the route thinking only, no model: a Claude and a GPT worker get the same arm
+		const arms = [opus, inh].map((route) => [
+			pickThinkArm({ agent: "worker", kind: "pi", thinking: route.thinking, random: r2, env: {} }).arm,
+			pickTurnArm({ agent: "worker", kind: "pi", random: r2, env: {} }).arm,
+			pickToolArm({ agent: "worker", kind: "pi", random: r2, env: {} }).arm,
+		].join(","));
+		assert.equal(arms[0], arms[1], `r2 ${r2}`);
+	}
+	assert.equal(pickThinkArm({ agent: "worker", kind: "pi", thinking: "xhigh", random: 0.49, env: {} }).arm, "think-medium");
+	assert.equal(pickThinkArm({ agent: "worker", kind: "pi", thinking: "xhigh", random: 0.5, env: {} }).arm, "think-keep");
 });

@@ -83,6 +83,26 @@ REVERTS_RE = re.compile(r"This reverts commit ([0-9a-f]{7,40})")
 SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
 GIT_CLASSES = ("no_commit", "not_merged", "reverted", "fixed_later", "kept")
 BY = ("route_arm", "think_arm", "turn_arm", "tool_arm", "notes_arm", "model", "agent", "xclass", "end", "git", "pred_test_oracle", "pred_xclass")
+# The experiment arms. The spawn picks them with no look at the model, so one arm holds GPT and Claude workers.
+# A report by one of these fields has one group for each worker family (the family of the job model, at report time).
+FAMILY_BY = ("think_arm", "turn_arm", "tool_arm", "notes_arm")
+
+# The family of a model id: the word as its own token (no letter and no digit before or after it).
+_FAMILY_RES = (("claude", re.compile(r"(?<![a-z0-9])claude(?![a-z0-9])")), ("gpt", re.compile(r"(?<![a-z0-9])gpt(?![a-z0-9])")))
+
+
+def family(name) -> str | None:
+    """The model family that a model name carries as its own token (`claude`, `gpt`), or None. A name with
+    both, or with none, has no known family."""
+    if not isinstance(name, str):
+        return None
+    hit = [f for f, rx in _FAMILY_RES if rx.search(name.lower())]
+    return hit[0] if len(hit) == 1 else None
+
+
+def worker_family(row) -> str | None:
+    """The family of the model that the job really used (``model`` of the row), not of the parent. None if not known."""
+    return family(row.get("model")) if isinstance(row, dict) else None
 
 # The no-text rule is ENFORCED, not assumed (xval waf6): a string goes to a row only when it has the form of an
 # enum word or an id. A space, a path or a sentence gives None. A model id and a labeler id may have one "/".
@@ -840,10 +860,12 @@ def report(by: str = "route_arm", since_days: float | None = None, now: float | 
     if since_days is not None:
         rows = [r for r in rows if _ts_ms(r) / 1000 >= now - since_days * 86400]
     groups: dict[tuple, list[dict]] = {}
+    split = by in FAMILY_BY
     for r in rows:
-        groups.setdefault((str(r.get("agent")), str(r.get(by) if r.get(by) is not None else "-")), []).append(r)
+        fam = (worker_family(r) or "-") if split else ""
+        groups.setdefault((str(r.get("agent")), str(r.get(by) if r.get(by) is not None else "-"), fam), []).append(r)
     out = []
-    for (agent, key), rs in sorted(groups.items()):
+    for (agent, key, fam), rs in sorted(groups.items()):
         lab = [r for r in rs if r.get("outcome") in ("success", "partial", "fail")]
         git = [r for r in rs if r.get("git") in GIT_CLASSES and r.get("git") != "no_commit"]
         cost = [r["cost_usd"] for r in rs if isinstance(r.get("cost_usd"), (int, float))]
@@ -862,20 +884,26 @@ def report(by: str = "route_arm", since_days: float | None = None, now: float | 
             "git_kept": round(sum(1 for r in git if r["git"] == "kept") / len(git), 3) if git else None,
             "git_bad": sum(1 for r in git if r["git"] in ("reverted", "fixed_later")),
         })
+        if split:
+            out[-1]["family"] = fam
     return {"by": by, "since_days": since_days, "jobs": len(rows), "groups": out}
 
 
 def format_report(rep: dict) -> str:
     by = rep["by"]
     f = lambda v, spec="%.2f": "-" if v is None else spec % v   # noqa: E731
+    split = any("family" in g for g in rep["groups"]) or by in FAMILY_BY
+    fam = lambda g: f"{g.get('family', '-')[:7]:<8}" if split else ""   # noqa: E731
     lines = [f"job record: {rep['jobs']} jobs" + (f", last {rep['since_days']:g} days" if rep["since_days"] is not None else "") + f", by {by}",
-             f"{'agent':<12}{by:<30}{'n':>5}{'lab':>5}{'succ':>6}{'part':>6}{'fail':>6}{'$med':>8}{'$/succ':>8}{'turns':>6}{'git n':>6}{'kept':>6}{'bad':>4}{'search':>7}"]
+             f"{'agent':<12}" + (f"{'family':<8}" if split else "") + f"{by:<30}{'n':>5}{'lab':>5}{'succ':>6}{'part':>6}{'fail':>6}{'$med':>8}{'$/succ':>8}{'turns':>6}{'git n':>6}{'kept':>6}{'bad':>4}{'search':>7}"]
     for g in rep["groups"]:
-        lines.append(f"{g['agent'][:11]:<12}{str(g[by])[:29]:<30}{g['n']:>5}{g['labelled']:>5}{f(g['success']):>6}{f(g['partial']):>6}{f(g['fail']):>6}"
+        lines.append(f"{g['agent'][:11]:<12}{fam(g)}{str(g[by])[:29]:<30}{g['n']:>5}{g['labelled']:>5}{f(g['success']):>6}{f(g['partial']):>6}{f(g['fail']):>6}"
                      f"{f(g['cost_median']):>8}{f(g['cost_per_success']):>8}{f(g['turns_median'], '%.0f'):>6}{g['git_n']:>6}{f(g['git_kept']):>6}{g['git_bad']:>4}"
                      f"{f(g['search_median'], '%.0f'):>7}")
     lines.append("succ/part/fail: share of the labelled jobs (judge model). git: commits of the job in the main branch; "
                  "bad = reverted or fixed later (no model). search: median assistant turns before the first file change. A group below 30 jobs is not evidence.")
+    if split:
+        lines.append("family: the family of the worker model of the job (claude, gpt; '-' = not known). Compare arms only inside one family.")
     return "\n".join(lines)
 
 

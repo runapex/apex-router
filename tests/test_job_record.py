@@ -745,7 +745,8 @@ def test_replay_jobs_go_to_a_second_file_and_not_to_the_record(jr):
     assert set(live) == {"live1", "wt1"} and set(replay) == {"rp1", "rp2", "rp3"}
     assert replay["rp1"]["turn_arm"] == "turn-keep" and (jr.REPLAY_OUT.stat().st_mode & 0o777) == 0o600
     assert SECRET not in jr.REPLAY_OUT.read_text()
-    turn = next(lv for lv in rsi_core.status(list(live.values()))["levers"] if lv["lever"] == "turn")
+    claude = [dict(r, model="it-entra-claude-opus-5-5") for r in live.values()]   # the turn lever takes Claude workers only
+    turn = next(lv for lv in rsi_core.status(claude)["levers"] if lv["lever"] == "turn")
     assert sum(a["n"] for a in turn["arms"]) == 2                                    # no replay job in a lever arm
     assert jr.main(["build"]) == 0
     # a replay job that is gone: the file is written again with the rows that are left
@@ -995,3 +996,22 @@ def test_xval_ctx_arm_missing_or_bad_run_log_does_not_stop_build(jr, monkeypatch
     assert "xval_ctx_arm" not in _rows(jr)["w1"]
     assert jr.xval_ctx_field(["a", "b"], {"a": "ctx-full", "b": "ctx-full"}) == {"xval_ctx_arm": "ctx-full"}
     assert jr.xval_ctx_field(["a"], None) == {} and jr.xval_ctx_field(None, {"a": "ctx-lean"}) == {}
+
+
+def test_report_of_an_experiment_arm_splits_by_worker_family(jr):
+    """Roadmap 9.3 item 5: a report by think_arm, turn_arm, tool_arm or notes_arm has one group for each worker family
+    (the job model, not the parent). A report by another field has no family key (the old groups stay the same)."""
+    rows = [{"agent": "worker", "model": "it-entra-claude-opus-5-5", "parent_model": "it-entra-gpt-6.1-sol", "think_arm": "think-medium", "outcome": "success", "ts": 1e12},
+            {"agent": "worker", "model": "it-entra-gpt-6.1-sol", "parent_model": "it-entra-claude-fable-5-2", "think_arm": "think-medium", "outcome": "fail", "ts": 1e12},
+            {"agent": "worker", "model": "sonnet", "think_arm": "think-medium", "outcome": "fail", "ts": 1e12},
+            {"agent": "worker", "model": "it-entra-claude-opus-5-5", "think_arm": "think-keep", "outcome": "success", "ts": 1e12}]
+    assert [jr.worker_family(r) for r in rows] == ["claude", "gpt", None, "claude"]
+    for by in jr.FAMILY_BY:
+        rep = jr.report(by, rows=[{**r, by: r["think_arm"]} for r in rows])
+        g = [(x["family"], x[by], x["n"], x["success"]) for x in rep["groups"]]
+        assert sorted(g) == [("-", "think-medium", 1, 0.0), ("claude", "think-keep", 1, 1.0), ("claude", "think-medium", 1, 1.0),
+                             ("gpt", "think-medium", 1, 0.0)], by
+        text = jr.format_report(rep)
+        assert "family" in text.splitlines()[1] and "Compare arms only inside one family" in text
+    rep = jr.report("route_arm", rows=rows)
+    assert all("family" not in x for x in rep["groups"]) and "family" not in jr.format_report(rep)

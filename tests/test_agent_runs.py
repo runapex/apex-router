@@ -412,3 +412,89 @@ def test_archive_needs_a_real_end_time_older_than_the_cut(ar, tmp_path, ended):
     meta.write_text(json.dumps(m))
     assert ar.archive_jobs(now=NOW) == 0
     assert meta.is_file()
+
+
+# --- roadmap 9.3 item 4: the cost of a Claude review (backend pi-claude) gets into the run row ---
+
+def _claude_run(ts, run_id="0123456789ab", **over):
+    r = {"ts": ts, "run_id": run_id, "backend": "pi-claude", "model": "it-entra-claude-opus-5-5", "category": "code",
+         "rc": 0, "seconds": 40.0, "turns": 3, "tools": 5, "input": 1200, "output": 300, "cache_read": 800,
+         "cache_write": 100, "cost_usd": 0.4321, "model_errors": 0, "ok": True}
+    return {**r, **over}
+
+
+def _claude_job(home, jid, *, run_id=None, cost=0, turns=0, started=1_000_000, ended=1_100_000):
+    d = _job(home, jid, agent="xval", kind="xval", model="it-entra-claude-opus-5-5", turns=0, started=started, ended=ended)
+    meta = json.loads((d / "meta.json").read_text())
+    meta["usage"] = {"turns": turns, "input": 0, "output": 0, "cost": cost}
+    meta["review_backend"] = "pi-claude"
+    if run_id is not None:
+        meta["xval_run_id"] = run_id
+    (d / "meta.json").write_text(json.dumps(meta))
+    return d
+
+
+def test_claude_review_cost_and_tokens_come_from_its_run_row(ar, tmp_path):
+    _claude_job(tmp_path, "x1")
+    (tmp_path / "xval_runs.jsonl").write_text(json.dumps(_claude_run(1_095.0)) + "\n")
+    ar.collect_runs()
+    row = json.loads(ar.RUNS_OUT.read_text())
+    assert row["cost_usd"] == 0.4321 and row["turns"] == 3 and row["turns_source"] == "pi-claude turns"
+    assert row["input"] == 1200 and row["output"] == 300 and row["cached"] == 800 and row["cache_write"] == 100
+    assert "xval_calls" not in row and "xval_cost_units" not in row
+    rep = ar.report()["by_role_model"]
+    assert rep[0]["cost_sum"] == 0.43 and rep[0]["cost_unknown"] == 0
+
+
+def test_claude_review_zero_cost_is_known(ar, tmp_path):
+    _claude_job(tmp_path, "x1", run_id="aaaaaaaaaaaa")
+    (tmp_path / "xval_runs.jsonl").write_text(
+        json.dumps(_claude_run(1_050.0, "aaaaaaaaaaaa", cost_usd=0.0, turns=0)) + "\n")
+    ar.collect_runs()
+    row = json.loads(ar.RUNS_OUT.read_text())
+    assert row["cost_usd"] == 0.0
+    assert row["turns"] == 0 and row["turns_source"] == "pi-claude turns"
+    rep = ar.report()["by_role_model"]
+    assert rep[0]["cost_sum"] == 0.0 and rep[0]["cost_unknown"] == 0
+
+
+def test_claude_review_joins_by_run_id_when_reviews_overlap(ar, tmp_path):
+    _claude_job(tmp_path, "x1", run_id="aaaaaaaaaaaa", cost=0.4321, turns=3)
+    runs = [_claude_run(1_010.0, "bbbbbbbbbbbb", cost_usd=9.0, turns=9),
+            _claude_run(1_050.0, "aaaaaaaaaaaa"),
+            {"ts": 1_060.0, "run_id": "aaaaaaaaaaaa", "feedback": "ok"}]
+    (tmp_path / "xval_runs.jsonl").write_text("\n".join(json.dumps(r) for r in runs) + "\n")
+    ar.collect_runs()
+    row = json.loads(ar.RUNS_OUT.read_text())
+    assert row["cost_usd"] == 0.4321 and row["turns"] == 3 and row["input"] == 1200
+
+
+def test_claude_review_with_no_run_row_keeps_the_job_usage(ar, tmp_path):
+    _claude_job(tmp_path, "x1", run_id="cccccccccccc", cost=0.25, turns=2)
+    ar.collect_runs()
+    row = json.loads(ar.RUNS_OUT.read_text())
+    assert row["cost_usd"] == 0.25 and row["turns"] == 2 and row["turns_source"] == "pi usage"
+
+
+@pytest.mark.parametrize("bad", [10 ** 400, -1.0, True, "0.5", None], ids=["huge", "negative", "bool", "text", "none"])
+def test_claude_run_row_with_a_bad_number_is_not_used(ar, tmp_path, bad):
+    _claude_job(tmp_path, "x1", run_id="dddddddddddd", cost=0.25, turns=2)
+    (tmp_path / "xval_runs.jsonl").write_text(
+        json.dumps(_claude_run(1_050.0, "dddddddddddd", cost_usd=bad, turns=bad, input=bad)) + "\n")
+    ar.collect_runs()
+    row = json.loads(ar.RUNS_OUT.read_text())
+    assert row["cost_usd"] == 0.25 and row["turns"] == 2 and row["input"] is None
+
+
+def test_codex_row_unchanged_and_old_rows_not_rewritten(ar, tmp_path):
+    _job(tmp_path, "x1", agent="xval", kind="xval", model="it-entra-gpt-6-astra", turns=0, started=1_000_000, ended=1_100_000)
+    (tmp_path / "xval_runs.jsonl").write_text(json.dumps({"ts": 1_095.0, "calls": 6, "input": 100, "cached": 50, "output": 9, "cost": 77.0}) + "\n")
+    old = {"id": "old", "kind": "xval", "role": "judge", "model": "it-entra-claude-opus-5-5", "cost_usd": None, "state": "done", "ts": 1}
+    ar.RUNS_OUT.parent.mkdir(parents=True, exist_ok=True)
+    ar.RUNS_OUT.write_text(json.dumps(old, sort_keys=True) + "\n")
+    ar.collect_runs()
+    lines = ar.RUNS_OUT.read_text().splitlines()
+    assert json.loads(lines[0]) == old
+    row = json.loads(lines[1])
+    assert row["turns"] == 6 and row["turns_source"] == "codex calls" and row["xval_cost_units"] == 77.0
+    assert row["cost_usd"] == 0.5 and row["cached"] == 50 and "cache_write" not in row

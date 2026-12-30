@@ -114,6 +114,8 @@ export type Meta = {
 	events_offset?: number;
 	/** Bytes of stderr.log seen (kind != "pi": stderr growth is liveness, not result). */
 	stderr_offset?: number;
+	/** Run id of a Claude review (xval_pi.py summary line): the join key into xval_runs.jsonl. */
+	xval_run_id?: string;
 	notify_attempts?: number;
 	/** Error of the LAST assistant message; a later successful message clears it (pi retried and recovered). */
 	model_error?: string;
@@ -372,12 +374,23 @@ export function codeHash(paths: string[]): string {
 	}
 	return h.digest("hex");
 }
-/** M1: an xval job (codex) reports no USD usage, so the manager cannot enforce max_cost: the budget was ignored
- *  in silence (25 of 251 xval jobs set one). The budget is dropped and the caller gets this note. Pure. */
-export const XVAL_NO_COST_NOTE = "max_cost ignored: xval jobs report no USD cost, so no budget is enforced. Use timeout_s.";
+/** Xval jobs have no live USD usage, so the manager cannot enforce max_cost. Claude usage arrives at job end.
+ *  The budget is dropped and the caller gets this note. Pure. */
+export const XVAL_NO_COST_NOTE = "max_cost ignored: xval jobs have no live USD usage, so no budget is enforced. Use timeout_s.";
 export function effectiveMaxCost(kind: string | undefined, maxCost: number | undefined): { maxCost: number | undefined; note: string } {
 	if (kind === "xval" && maxCost !== undefined) return { maxCost: undefined, note: XVAL_NO_COST_NOTE };
 	return { maxCost, note: "" };
+}
+/** Roadmap 9.3 item 4: a Claude review (src/apex_router/xval_pi.py) ends stderr.log with one summary line that has
+ *  its run id, turns and USD. The last such line counts. No line, or a number that is not finite: null. Pure. */
+const XVAL_PI_SUMMARY = /^\[xval ([0-9a-f]{12})\] backend=pi-claude ok=(?:True|False) rc=-?\d+ stop=\S+ turns=(\d+) cost_usd=(\d+(?:\.\d+)?(?:e[-+]?\d+)?) /gm;
+export function xvalPiUsage(stderr: string): { run_id: string; turns: number; cost: number } | null {
+	const last = [...stderr.matchAll(XVAL_PI_SUMMARY)].pop();
+	if (!last) return null;
+	const turns = Number(last[2]);
+	const cost = Number(last[3]);
+	if (!Number.isSafeInteger(turns) || !Number.isFinite(cost) || cost < 0) return null;
+	return { run_id: last[1]!, turns, cost };
 }
 export const STALE_CODE_NOTE = "pi extension code changed since load; run /reload.";
 
@@ -924,6 +937,31 @@ export class JobManager {
 		return size !== (m.stderr_offset ?? 0) ? { ...m, last_event: this.o.now(), stderr_offset: size } : m;
 	}
 
+	/** Roadmap 9.3 item 4: at the end of an xval job, copy the turns and USD of a Claude review into usage. A codex
+	 *  review prints no such line: its usage stays 0. Reads the last 8 KB of stderr.log; a read error changes nothing. */
+	private ingestXvalUsage(m: Meta) {
+		let tail = "";
+		try {
+			const p = join(this.dir(m.id), "stderr.log");
+			const size = statSync(p).size;
+			const n = Math.min(size, 8192);
+			const buf = Buffer.alloc(n);
+			const fd = openSync(p, "r");
+			try {
+				readSync(fd, buf, 0, n, size - n);
+			} finally {
+				closeSync(fd);
+			}
+			tail = buf.toString("utf8");
+		} catch {
+			return;
+		}
+		const u = xvalPiUsage(tail);
+		if (!u) return;
+		m.usage = { ...m.usage, turns: u.turns, cost: u.cost };
+		m.xval_run_id = u.run_id;
+	}
+
 	/** F3: the child can write steer.json itself (C1a). Record soft_cap_at from it, so finish() sees the cap.
 	 *  The parent stays the only meta.json writer. */
 	private syncSteer(m0: Meta): Meta {
@@ -977,6 +1015,7 @@ export class JobManager {
 		const why = this.whyNoResume(m);
 		if (why === "") return this.queueResume(m);
 		if (why) m.no_resume = why;
+		if (m.kind === "xval") this.ingestXvalUsage(m);
 		if (!FINAL.has(m.state)) {
 			const clean = m.kind === "pi" ? !m.model_error && m.final_preview !== undefined && (m.exit_code ?? 0) === 0 : m.exit_code === 0;
 			m.state = clean ? "done" : "failed";

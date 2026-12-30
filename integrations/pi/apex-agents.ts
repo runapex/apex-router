@@ -30,13 +30,15 @@ import { notesPrompt, notesRepo, readActiveNotes } from "./lib/notes.ts";
 import { newestWorkerModel, pickReviewer, reviewerNote, type ReviewerResult } from "./lib/reviewer.ts";
 import { NoticeGate, noticeText } from "./lib/notice.ts";
 import { loadRouteTable } from "./lib/routetable.ts";
+import { loadHelperRoutes, pickHelperRoute, type HelperRouteSelection } from "./lib/helperpolicy.ts";
+import { helperPolicyDigest, makeHelperRouteRecord, writeHelperRouteRecord } from "./lib/helperrecord.ts";
 import { predictBrief, type Prediction } from "./lib/routeclassifier.ts";
 import { briefText, rulesText, steEnabled } from "./lib/ste.ts";
 
 const MAX_WAIT_S = 600;
 // C1b: pi loads an extension once per session. Hash the code at load; agent_spawn warns when the files changed.
 const HERE = dirname(fileURLToPath(import.meta.url));
-const CODE_FILES = [join(HERE, "apex-agents.ts"), join(HERE, "lib", "agents.ts"), join(HERE, "lib", "routearm.ts"), join(HERE, "lib", "briefsize.ts"), join(HERE, "lib", "routetable.ts"), join(HERE, "lib", "routeclassifier.ts"), join(HERE, "lib", "toollimit.ts"), join(HERE, "lib", "notes.ts"), join(HERE, "lib", "reviewer.ts")];
+const CODE_FILES = [join(HERE, "apex-agents.ts"), join(HERE, "lib", "agents.ts"), join(HERE, "lib", "routearm.ts"), join(HERE, "lib", "briefsize.ts"), join(HERE, "lib", "routetable.ts"), join(HERE, "lib", "routeclassifier.ts"), join(HERE, "lib", "toollimit.ts"), join(HERE, "lib", "notes.ts"), join(HERE, "lib", "reviewer.ts"), join(HERE, "lib", "helperpolicy.ts"), join(HERE, "lib", "helperrecord.ts")];
 const LOAD_HASH = codeHash(CODE_FILES);
 // A bad depth value (junk, NaN, negative, fraction) counts as "at the ceiling": it can never spawn.
 const depth = () => {
@@ -236,11 +238,15 @@ export default function (pi: ExtensionAPI) {
 				table = DEFAULT_ROUTE_TABLE;
 			}
 			let route: RouteResult;
+			let helperSelection: HelperRouteSelection | undefined;
 			let legacyModel: string | undefined;
 			try {
-				route = pickRouteArm(routeIn, table);
+				// Opt-in task tiers use the existing route draw. No valid available candidate keeps the existing route policy.
+				route = pickHelperRoute(routeIn, loadHelperRoutes(), (provider, model) => ctx.modelRegistry.find(provider, model), selection => { helperSelection = selection; })
+					?? pickRouteArm(routeIn, table);
 				legacyModel = legacyRoute(routeIn).model;
 			} catch {
+				helperSelection = undefined;
 				legacyModel = p.model ?? def.model ?? (kind === "xval" ? undefined : ctx.model?.id);
 				route = {
 					arm: "error", eligible: false, model: legacyModel,
@@ -349,6 +355,23 @@ export default function (pi: ExtensionAPI) {
 				tools: def.tools, systemPrompt: def.kind === "xval" ? undefined : systemPrompt(def, notesText),
 				timeout_s: p.timeout_s, idle_s: p.idle_s, max_cost: budget.maxCost,
 			});
+			try {
+				if (helperSelection) {
+					const record = makeHelperRouteRecord({
+						policy_sha256: helperPolicyDigest(helperSelection.policy),
+						code_sha256: LOAD_HASH,
+						tier: helperSelection.tier,
+						eligible_candidates: helperSelection.eligibleCandidates,
+						selected_probability: helperSelection.selectedProbability,
+						selected_index: helperSelection.selectedIndex,
+						policy_selected: helperSelection.selected,
+						selected: { model: argOf(m.argv, "--model"), provider: argOf(m.argv, "--provider"), thinking: argOf(m.argv, "--thinking") },
+					});
+					if (record) void writeHelperRouteRecord(manager().root, m.id, record);
+				}
+			} catch {
+				// Evidence failure must not hide the job that already started.
+			}
 			const advice0 = m.kind === "pi" ? costAdviceLine(m.max_cost, m.agent, argOf(m.argv, "--model"), argOf(m.argv, "--thinking")) : "";
 			const stale = codeHash(CODE_FILES) !== LOAD_HASH ? STALE_CODE_NOTE : ""; // C1b: warn only; no reload, no block
 			const routeLine = routeNote(route, legacyModel); // D7: only when the arm changed the model

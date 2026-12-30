@@ -7,7 +7,8 @@ Two streams, both append-only JSONL under ~/.apex-router/labels/ (idempotent: a 
    one rule for every pi job; xval jobs use codex model calls, marked in ``turns_source``), tool calls, tokens, cost, wall time, cost cap, and a judge verdict
    label when the answer states one: GO / NO-GO / GO-WITH-CHANGES (review gate) or AGREE / PARTIAL /
    DISAGREE (cross-validation). The two schemes are kept apart, never mapped onto each other. xval jobs also get the codex
-   token counts from ``xval_runs.jsonl`` (matched by time; no USD price is invented).
+   token counts from ``xval_runs.jsonl`` (matched by time; no USD price is invented). A Claude review (backend
+   ``pi-claude``) matches by ``xval_run_id`` when the job has it; its row gives pi turns, tokens and USD.
 2. ``band_alerts.jsonl`` — one row per context alert the datapce band shows (context >= 80 %),
    from the plugin's ``observe/*.jsonl`` measure rows, and whether context dropped below 50 %
    within 30 minutes (a /compact or a fresh session). That is a PROXY for "the user acted".
@@ -169,6 +170,22 @@ def _xval_match(meta: dict, xruns: list[dict]) -> dict | None:
     return hits[0] if len(hits) == 1 else None
 
 
+def _xval_by_id(run_id: str, xruns: list[dict]) -> dict | None:
+    """The run row (not a feedback row) of one xval run id. Two or more rows: none."""
+    hits = [r for r in xruns if r.get("run_id") == run_id and "feedback" not in r]
+    return hits[0] if len(hits) == 1 else None
+
+
+def _count(v):
+    """A finite number >= 0 (not a bool), else None. 10**400 and NaN give None."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    try:
+        return v if math.isfinite(v) and v >= 0 else None
+    except OverflowError:
+        return None
+
+
 def run_row(job_dir: Path, xruns: list[dict]) -> dict | None:
     try:
         meta = json.loads((job_dir / "meta.json").read_text())
@@ -212,8 +229,18 @@ def run_row(job_dir: Path, xruns: list[dict]) -> dict | None:
         "verdict": _verdict(answer) if _role(meta) in ("judge", "reviewer") else None,
     }
     if meta.get("kind") == "xval":
-        x = _xval_match(meta, xruns)
-        if x is not None:
+        rid = meta.get("xval_run_id")
+        x = _xval_by_id(rid, xruns) if isinstance(rid, str) and rid else _xval_match(meta, xruns)
+        if x is not None and x.get("backend", "codex") != "codex":
+            # roadmap 9.3 item 4: a Claude review (xval_pi.py) logs pi turns, tokens and USD, not codex calls
+            turns, usd = _count(x.get("turns")), _count(x.get("cost_usd"))
+            row.update({"input": _count(x.get("input")), "output": _count(x.get("output")), "cached": _count(x.get("cache_read")),
+                        "cache_write": _count(x.get("cache_write")), "model": row["model"] or x.get("model")})
+            if turns is not None:
+                row.update({"turns": turns, "turns_source": "pi-claude turns"})
+            if usd is not None:
+                row["cost_usd"] = round(usd, 6)
+        elif x is not None:
             row.update({"xval_calls": x.get("calls"), "turns": x.get("calls"), "turns_source": "codex calls", "input": x.get("input"), "cached": x.get("cached"),
                         "output": x.get("output"), "xval_cost_units": x.get("cost"), "model": row["model"] or x.get("model")})
     return row

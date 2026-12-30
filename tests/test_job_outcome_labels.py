@@ -784,18 +784,21 @@ def test_is_test_arm_agrees_with_the_lever_arms_of_the_rsi_core(mod):
     every = sorted(lever | copy) + ["explicit", "off", "none", "error", "inherit-other", None]
     routes = thinks = turns = every                   # each value in each field: a value in the wrong field is no arm
     n = 0
-    for agent, ra, el, th, tu in itertools.product(("worker", "reviewer", "scout"), routes, (True, False, None), thinks, turns):
-        m = {k: v for k, v in {"agent": agent, "route_arm": ra, "route_eligible": el, "think_arm": th, "turn_arm": tu}.items() if v is not None}
+    # The think, turn, tool and notes levers take a job of a known worker family only (rsi_core, roadmap 9.3 item 5).
+    # The script does not read the model: each row here has a model of a known family.
+    fams = ("it-entra-claude-opus-5-5", "it-entra-gpt-6.1-sol")
+    for agent, ra, el, th, tu, mo in itertools.product(("worker", "reviewer", "scout"), routes, (True, False, None), thinks, turns, fams):
+        m = {k: v for k, v in {"agent": agent, "route_arm": ra, "route_eligible": el, "think_arm": th, "turn_arm": tu, "model": mo}.items() if v is not None}
         in_lever = any(t(m) for lv in rc.LEVERS if lv["kind"] == "arm" for t in lv["_tests"])
         assert mod.is_test_arm(m) is in_lever, m
         n += 1
     assert n > 50000
-    for agent, to in itertools.product(("worker", "reviewer", "scout"), every):       # the tool arm field (lever `tool`)
-        m = {k: v for k, v in {"agent": agent, "tool_arm": to}.items() if v is not None}
+    for agent, to, mo in itertools.product(("worker", "reviewer", "scout"), every, fams):       # the tool arm field (lever `tool`)
+        m = {k: v for k, v in {"agent": agent, "tool_arm": to, "model": mo}.items() if v is not None}
         in_lever = any(t(m) for lv in rc.LEVERS if lv["kind"] == "arm" for t in lv["_tests"])
         assert mod.is_test_arm(m) is in_lever, m
     assert {"notes-on", "notes-off"} <= lever
-    for agent, no in itertools.product(("worker", "reviewer", "scout"), every):       # the notes arm field (lever `notes`)
-        m = {k: v for k, v in {"agent": agent, "notes_arm": no}.items() if v is not None}
+    for agent, no, mo in itertools.product(("worker", "reviewer", "scout"), every, fams):       # the notes arm field (lever `notes`)
+        m = {k: v for k, v in {"agent": agent, "notes_arm": no, "model": mo}.items() if v is not None}
         in_lever = any(t(m) for lv in rc.LEVERS if lv["kind"] == "arm" for t in lv["_tests"])
         assert mod.is_test_arm(m) is in_lever, m

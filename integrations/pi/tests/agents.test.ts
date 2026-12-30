@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { JobManager, killTargets, RESUME_DELAY_MS, RESUME_DELAYS, RESUME_OUTAGE_DELAY_MS, resumeArgv, resumeCause, RESUME_TASK, TRANSIENT_START, type Meta, type Proc, type Spec } from "../lib/agents.ts";
+import { JobManager, killTargets, xvalPiUsage, RESUME_DELAY_MS, RESUME_DELAYS, RESUME_OUTAGE_DELAY_MS, resumeArgv, resumeCause, RESUME_TASK, TRANSIENT_START, type Meta, type Proc, type Spec } from "../lib/agents.ts";
 
 const FAKE = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "fake-pi.mjs");
 
@@ -813,4 +813,46 @@ test("spawn(): meta.json records brief_steps, brief_chars and think_arm; absent 
 	assert.ok(!("think_arm" in disk2));
 	await m.wait([j.id, k.id], 10_000);
 	m.stop();
+});
+
+// roadmap 9.3 item 4: a Claude review (xval_pi.py) ends stderr.log with one summary line. Its turns and USD
+// go into the job usage; the run id goes into xval_run_id for an exact join with xval_runs.jsonl.
+const CLAUDE_XVAL = [
+	`process.stderr.write("[xval 0123456789ab] category=code backend=pi-claude model=it-entra-claude-opus-5-5\\n");`,
+	`process.stderr.write("[xval 0123456789ab] tool read turns=1 tools=1\\n");`,
+	`process.stdout.write("GO\\n");`,
+	`process.stderr.write("[xval 0123456789ab] backend=pi-claude ok=True rc=0 stop=stop turns=3 cost_usd=0.4321 pi_stderr_lines=0\\n");`,
+].join("");
+test("Claude xval job: usage turns and cost come from the summary line; the run id is kept (9.3 item 4)", async () => {
+	const { m } = mgr({ argv: () => [process.execPath, "-e", CLAUDE_XVAL] });
+	const j = m.spawn({ task: "review", kind: "xval", review_backend: "pi-claude" });
+	const [r] = await m.wait([j.id], 15_000);
+	m.stop();
+	assert.equal(r!.state, "done", r!.reason);
+	assert.equal(r!.usage.cost, 0.4321);
+	assert.equal(r!.usage.turns, 3);
+	assert.equal(r!.xval_run_id, "0123456789ab");
+	assert.match(m.result(j.id)!.text, /3 turns · \$0\.4321/);
+});
+
+test("codex xval job: no summary line, usage stays 0 and no run id (9.3 item 4)", async () => {
+	const { m } = mgr();
+	const j = m.spawn({ task: "mode:xval-stderr", kind: "xval" });
+	const [r] = await m.wait([j.id], 15_000);
+	m.stop();
+	assert.equal(r!.state, "done");
+	assert.deepEqual(r!.usage, { turns: 0, input: 0, output: 0, cost: 0 });
+	assert.equal(r!.xval_run_id, undefined);
+});
+
+test("xvalPiUsage: last summary line wins; bad numbers and codex lines give null (9.3 item 4)", () => {
+	const ok = "[xval aaaaaaaaaaaa] backend=pi-claude ok=False rc=1 stop=error turns=2 cost_usd=1e-06 pi_stderr_lines=4\n";
+	assert.deepEqual(xvalPiUsage(ok), { run_id: "aaaaaaaaaaaa", turns: 2, cost: 1e-6 });
+	assert.deepEqual(xvalPiUsage(ok + ok.replace("aaaaaaaaaaaa", "bbbbbbbbbbbb").replace("turns=2", "turns=5")), { run_id: "bbbbbbbbbbbb", turns: 5, cost: 1e-6 });
+	assert.equal(xvalPiUsage("[xval aaaaaaaaaaaa] ok=True ctx=lean calls=6 cost=77\n"), null);
+	assert.equal(xvalPiUsage(ok.replace("cost_usd=1e-06", `cost_usd=1${"0".repeat(400)}`)), null);
+	assert.equal(xvalPiUsage(ok.replace("cost_usd=1e-06", "cost_usd=nan")), null);
+	assert.equal(xvalPiUsage(ok.replace("turns=2", `turns=${"9".repeat(30)}`)), null);
+	assert.equal(xvalPiUsage("log: " + ok), null);
+	assert.equal(xvalPiUsage(""), null);
 });

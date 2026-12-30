@@ -13,6 +13,9 @@ Levels of an arm lever (S1 never applies a change):
   L2        each arm has MIN_LABELLED or more labelled jobs
   L3-ready  each arm also has MIN_OUTSIDE or more jobs with an outside label
 A shadow lever is L0. ``same_judge`` (route_bandit) is a flag only; the L3 gate counts outside labels only.
+Worker family (roadmap 2026-12-23, section 9.3 item 5): the think, turn, tool and notes levers count only the jobs
+of one family of the job model (``job_record.worker_family``): no suffix = Claude, ``_gpt`` = GPT. A job of no known
+family is in no such lever. The spawn and the shares do not change.
 
 Outside sources, in order (design section 4). A job is outside-labelled when it has 1 or more of them:
   outcome:git   ``git``: kept, reverted, fixed_later
@@ -54,11 +57,14 @@ OUTSIDE_SOURCE = ",".join(OUTSIDE_SOURCES)
 LEDGER_NAME = "rsi_ledger.jsonl"
 
 _POINT_SCOPE = {"scout": ("scout",), "worker_test": ("worker",), "heavy": ("worker", "reviewer"), "think": ("worker",),
-                "scout_gpt": ("scout",), "worker_test_gpt": ("worker",), "heavy_gpt": ("worker", "reviewer")}
+                "scout_gpt": ("scout",), "worker_test_gpt": ("worker",), "heavy_gpt": ("worker", "reviewer"),
+                "think_gpt": ("worker",)}
 
 
-def _arm_test(field: str, value: str):
-    return lambda r: jr._key(r.get(field)) == value
+def _arm_test(field: str, value: str, fam: str | None = None):
+    if fam is None:
+        return lambda r: jr._key(r.get(field)) == value
+    return lambda r: jr._key(r.get(field)) == value and jr.worker_family(r) == fam
 
 
 def _levers() -> tuple[dict, ...]:
@@ -66,15 +72,14 @@ def _levers() -> tuple[dict, ...]:
     for name, field, arms in rb.POINTS:          # the route points of the route bandit (arm tests reused)
         out.append({"name": name, "kind": "arm", "scope": _POINT_SCOPE.get(name, ("worker",)), "field": field,
                     "arms": tuple(a for a, _t in arms), "_tests": tuple(t for _a, t in arms), "point": name})
-    turn = ("turn-steer", "turn-keep")
-    out.append({"name": "turn", "kind": "arm", "scope": ("worker",), "field": "turn_arm", "arms": turn,
-                "_tests": tuple(_arm_test("turn_arm", a) for a in turn), "point": None})
-    tool = ("tool-limit", "tool-keep")
-    out.append({"name": "tool", "kind": "arm", "scope": ("worker",), "field": "tool_arm", "arms": tool,
-                "_tests": tuple(_arm_test("tool_arm", a) for a in tool), "point": None})
-    notes = ("notes-on", "notes-off")
-    out.append({"name": "notes", "kind": "arm", "scope": ("worker",), "field": "notes_arm", "arms": notes,
-                "_tests": tuple(_arm_test("notes_arm", a) for a in notes), "point": None})
+    # The turn, tool and notes arms: one lever for each worker family (EXPERIMENT_LEVERS). The lever with no suffix
+    # is the Claude lever: its name, ledger rows and old (Claude) rows stay the same. A job of no known family is in no lever.
+    exp = (("turn", "turn_arm", ("turn-steer", "turn-keep")), ("tool", "tool_arm", ("tool-limit", "tool-keep")),
+           ("notes", "notes_arm", ("notes-on", "notes-off")))
+    for fam, suffix in rb.WORKER_FAMILIES:
+        for name, field, arms in exp:
+            out.append({"name": name + suffix, "kind": "arm", "scope": ("worker",), "field": field, "arms": arms,
+                        "family": fam, "_tests": tuple(_arm_test(field, a, fam) for a in arms), "point": None})
     out.append({"name": "brief_xclass", "kind": "shadow", "scope": ("all",), "field": "pred_xclass", "label": "xclass",
                 "arms": (), "_tests": (), "point": None})
     return tuple(out)
@@ -84,21 +89,16 @@ def _levers() -> tuple[dict, ...]:
 LEVERS = _levers()
 
 
-# The family of a job model: the word as its own token (no letter and no digit before or after it).
-_FAMILY_RES = (("claude", re.compile(r"(?<![a-z0-9])claude(?![a-z0-9])")), ("gpt", re.compile(r"(?<![a-z0-9])gpt(?![a-z0-9])")))
+# The family of a job model: the word as its own token (no letter and no digit before or after it). The rule is
+# in job_record (family): the experiment levers and the job record report use it too.
+_FAMILY_RES = jr._FAMILY_RES
 # The outside judges, by exact model id, with their family. A judge that is not in this table never counts.
 # Why a table and not a pattern (xval n8sb, s8tx): two review rounds each found a string that a pattern let pass.
 OUTSIDE_JUDGES = {"it-entra-gpt-6.1-sol": "gpt"}
 _GUIDE_RE = re.compile(r"guide-v[0-9]{1,3}")
 
 
-def family(name) -> str | None:
-    """The model family that a job model name carries as its own token (`claude`, `gpt`), or None. A name with
-    both, or with none, has no known family."""
-    if not isinstance(name, str):
-        return None
-    hit = [f for f, rx in _FAMILY_RES if rx.search(name.lower())]
-    return hit[0] if len(hit) == 1 else None
+family = jr.family
 
 
 def outside_judge_ok(model, labeler) -> bool:
@@ -396,8 +396,8 @@ def status(rows, since_days: float | None = None, now: float | None = None) -> d
              "level": lvl, "next": nxt, **ev}
         if lv["kind"] == "arm":
             p = prop.get(lv["point"]) if lv["point"] else None
-            # a share from a point that is not "ok" (thin, same_judge) is not a proposal: show none
-            shares = {a["arm"]: a["share"] for a in p["arms"]} if p and p.get("state") == "ok" else {}
+            # A thin, same-judge or shared-key point gives no applicable proposal.
+            shares = {a["arm"]: a["share"] for a in p["arms"]} if p and p.get("state") == "ok" and lv["point"] not in rb.SHARED_KEY else {}
             e["bandit_state"] = p.get("state") if p else None
             for a in e["arms"]:
                 a["proposed_share"] = shares.get(a["arm"])

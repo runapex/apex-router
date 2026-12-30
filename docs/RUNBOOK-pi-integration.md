@@ -202,15 +202,92 @@ On a machine with no `openai-codex` login, point the GPT families at the gateway
 }
 ```
 
-**GPT as the main model (trial, owner order 2026-12-27).**
+**GPT as the default main model (owner order 2026-12-27).**
 
-1. Start the session: `pi --model foundry-gpt/it-entra-gpt-6.1-sol --thinking high`. In an open session, use `/model`.
-2. Sub-agents with no named model use route rule d2 (Claude models, arms `gptmain-*`; see "Route arms (A/B)").
-3. `agent=xval` with no named model selects the reviewer of the other family than the author (see "xval Claude reviewer").
-4. To make GPT the start model of each session, set `defaultProvider` to `foundry-gpt` and `defaultModel` to
-   `it-entra-gpt-6.1-sol` in `~/.pi/agent/settings.json`. To go back, delete the 2 keys.
-5. Compare with `apex-router playbook run session-stats --case split -- --days 7` and `apex-router rsi status`
-   (levers `scout_gpt`, `worker_test_gpt`, `heavy_gpt`).
+The Foundry setup uses GPT-6.1 Sol for new main sessions. Claude stays available for manual switching, helpers, and independent review.
+This changes the main-session default, not all router tiers or helper models.
+
+1. Merge these fields into `~/.pi/agent/settings.json`. Keep the other settings.
+
+   ```json
+   {
+     "defaultProvider": "foundry-gpt",
+     "defaultModel": "it-entra-gpt-6.1-sol",
+     "defaultThinkingLevel": "high"
+   }
+   ```
+
+2. Start a new session with `pi`. Resumed sessions keep their recorded model.
+3. If `pi-coord` exists, remove its fixed `--provider` and `--model` arguments. Let Pi use the saved default.
+4. Set the local `coordinator.md` agent to model `it-entra-gpt-6.1-sol`, provider `foundry-gpt`, and thinking `high`.
+5. Use the task-tier helper policy below. Omit helper model and provider overrides unless the task requires them.
+6. Use `agent=xval`. Check the actual author before you accept the automatic reviewer choice described below.
+
+| Action | Command |
+|---|---|
+| Use Claude Opus in the current session | `/apex-route opus` |
+| Return to GPT-6.1 Sol in the current session | `/apex-route gpt-sol` |
+| Start one Claude session without changing the default | `pi --model foundry/it-entra-claude-opus-5-5 --thinking high` |
+| Start one Claude coordinator session | `pi-coord --model foundry/it-entra-claude-opus-5-5 --thinking high` |
+| Change the saved default | Open `/model`, select the model, and press `Ctrl+S` |
+
+The `/apex-route` commands change the current session only. The `gpt-sol` command uses the registry mapping above.
+A persistent switch back to Claude uses `defaultProvider: foundry` and `defaultModel: it-entra-claude-opus-5-5`.
+For coordinator sub-agents, change their local definition too, or pass `model` and `provider` explicitly.
+
+**Task-sized helpers across families (opt-in).**
+
+The helper policy applies under both `foundry-gpt` and `foundry` main sessions.
+For routed helpers, it replaces the older `route_arms` model weights, including the local `heavy_opus: 0.8` setting.
+That setting remains unchanged and applies again when this helper policy does not select a candidate.
+The old model-routing levers do not receive these `helper-*` rows.
+Each task tier starts with one GPT candidate and one Claude candidate.
+Each candidate has weight `1`, which gives each family a 50% selection probability when both candidates are registered.
+This is random selection, not alternating turns or a guaranteed 50/50 count in a small sample.
+Equal weights collect comparison data; they do not prove equal efficiency.
+
+| Tier | GPT candidate | Claude candidate | Thinking |
+|---|---|---|---|
+| `scout` | GPT-6 Luna | Sonnet 5.5 | low |
+| `worker_test` | GPT-5.6 Terra | Sonnet 5.5 | medium |
+| `worker` | GPT-6.1 Sol | Opus 5.5 | medium |
+| `reviewer` | GPT-6.1 Sol | Opus 5.5 | high |
+
+1. Back up `~/.apex-router/models.json`.
+2. Merge `helper_routes` from `integrations/pi/registry-overlay.helpers.json` into that file. Keep all other keys.
+3. Make sure each candidate exists in `pi --list-models` and completes a real tool request.
+4. Remove blanket family choices from coordinator instructions. Keep deliberate caller and agent-definition overrides.
+5. Run `/reload` in existing Pi sessions to load changed extension code. New sessions load it automatically.
+
+The router uses `worker_test` when a worker brief names a recognized test command, such as `pytest` or `node --test`.
+The test-command detector indicates a testable task; it does not measure task difficulty.
+Use an explicit stronger model for difficult work even when the brief names a test command.
+Caller and agent-definition model/provider choices take priority. Caller thinking takes priority over the candidate thinking level.
+`agent=xval` keeps its existing reviewer selection and never enters the helper policy.
+The default selector uses the newest worker model in the target folder, or the main model when no worker exists.
+This is an authorship heuristic, not proof of who wrote the change.
+If a later test-only worker differs from the actual author, explicitly select the reviewer from the author's other family.
+For mixed-family changes, identify each part's author and review that part with the other family.
+Other providers and agent types keep the existing routing behavior.
+Missing or malformed configuration keeps the existing routing behavior.
+The router skips invalid or unregistered candidates and normalizes the remaining weights.
+Registry presence is not a live availability check. A gateway failure does not automatically retry a job on another model.
+`APEX_ROUTE_AB=0` disables this policy with the existing routing experiments.
+Removing only `helper_routes` restores the previous model-routing policy.
+
+New selections use `helper-*` route arms in job metadata, separate from the historical `gptmain-*` arms.
+The metadata keeps the selected model, thinking level, completion state, start/end times, and usage.
+`python3 scripts/route_ab_report.py --json` includes these arms in its summaries.
+Its historical pair comparisons do not establish a winner for the new candidates.
+Completion is not answer quality. Use independent outcomes and matched task tiers before changing weights.
+GPT cost entries remain placeholders, so current cost totals do not establish a cross-family price winner.
+The existing RSI levers do not adjust `helper_routes`; no automatic weight update is added.
+Configured worker candidates use `medium`, so their thinking arm normally returns `none`.
+This intentionally replaces the older high-versus-medium experiment for these jobs. The random draw positions remain unchanged.
+
+The GPT-6.3 probe tested seven standard deployment names through the configured gateway.
+Each returned `404 DeploymentNotFound`. This does not establish global GPT-6.3 availability.
+No GPT-6.3 entry is added, and GPT-6.1 Sol remains the working default.
 
 **Subscription setup (no Foundry).** On a machine where Claude runs on a Claude Pro/Max
 subscription (OAuth) and GPT on a ChatGPT/Codex subscription, pi cannot use the Claude

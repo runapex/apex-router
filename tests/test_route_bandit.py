@@ -20,7 +20,7 @@ def rb(tmp_path, monkeypatch):
     return importlib.reload(mod)
 
 
-def _rows(ok: int, bad: int, model: str = "m-x", labeler: str = JUDGE, ts: float = 1e12, **fields) -> list[dict]:
+def _rows(ok: int, bad: int, model: str = "it-entra-claude-m-x", labeler: str = JUDGE, ts: float = 1e12, **fields) -> list[dict]:
     out = [{"agent": "worker", "model": model, "labeler": labeler, "ts": ts, "outcome": "success", **fields} for _ in range(ok)]
     out += [{"agent": "worker", "model": model, "labeler": labeler, "ts": ts, "outcome": "fail", **fields} for _ in range(bad)]
     return out
@@ -90,14 +90,14 @@ def test_floor_keeps_traffic(rb):
 
 def test_thin_keeps_current(rb):
     rows = _rows(9, 0, think_arm="think-medium") + _rows(0, 30, think_arm="think-keep") + [
-        {"think_arm": "think-medium", "agent": "worker", "ts": 1e12}]                 # no label: in n, not in the posterior
+        {"think_arm": "think-medium", "agent": "worker", "ts": 1e12, "model": "it-entra-claude-m-x"}]   # no label: in n, not in the posterior
     p = _point(rb.propose(rows, TABLE, draws=2000), "think")
     assert p["state"] == "thin" and p["arms"][0]["n"] == 10 and p["arms"][0]["labelled"] == 9
     v = _val(p, "worker_think_medium")
     assert v["proposed"] == v["current"] == 0.5 and v["sampled"] > 0.5
     assert _point(rb.propose(rows, TABLE, min_n=9, draws=500), "think")["state"] == "ok"
     # thin wins over same_judge
-    rows2 = rows + _rows(1, 0, model="m-judge", think_arm="think-keep")
+    rows2 = rows + _rows(1, 0, model="it-entra-claude-judge", labeler="it-entra-claude-judge/guide-v1", think_arm="think-keep")
     assert _point(rb.propose(rows2, TABLE, draws=500), "think")["state"] == "thin"
 
 
@@ -116,10 +116,10 @@ def test_same_judge_keeps_current(rb):
 @pytest.mark.parametrize("field,value", [("labeler", "m-judge/guide-v1/think"), ("labeler", None), ("labeler", ["m-other"]),
                                          ("labeler", "a sentence with text/x"), ("labeler", "m-other/this is a sentence"),
                                          ("labeler", "m-other/guide-v1/"), ("labeler", "m-other/a/b/c/d"), ("labeler", ""),
-                                         ("model", None), ("model", ["m-x"])])
+                                         ("model", None), ("model", ["it-entra-claude-m-x"])])
 def test_same_judge_is_fail_closed(rb, field, value):
     """A labeler with two "/" (the think variant), or a row that does not prove another judge, gives same_judge."""
-    model = "m-judge" if field == "labeler" and isinstance(value, str) and value.startswith("m-judge") else "m-x"
+    model = "m-judge" if field == "labeler" and isinstance(value, str) and value.startswith("m-judge") else "it-entra-claude-m-x"
     hot = [dict(r, model=model) | {field: value} for r in _rows(20, 0, route_arm="scout-haiku", agent="scout")]
     rows = hot + _rows(10, 10, route_arm="scout-sonnet", agent="scout") + _rows(10, 10, route_arm="scout-inherit", agent="scout")
     rep = rb.propose(rows, TABLE, draws=500)
@@ -177,7 +177,7 @@ def test_bad_rows_give_no_text_and_no_throw(rb):
     assert rep["jobs"] == 5
     assert _point(rep, "scout")["arms"][0]["n"] == 1 and _point(rep, "scout")["state"] == "thin"
     think = _point(rep, "think")["arms"][0]
-    assert (think["n"], think["labelled"]) == (1, 0)
+    assert (think["n"], think["labelled"]) == (0, 0)                 # a model of no known family is in no think point
     assert _point(rep, "worker_test")["arms"][1]["n"] == 0        # "true" as a string is not eligible
 
 
@@ -200,7 +200,8 @@ def test_top_level_cli_dispatch(rb, capsys):
     from apex_router import cli
     assert cli.main(["route-bandit", "--json"]) == 0
     rep = json.loads(capsys.readouterr().out)
-    assert [p["point"] for p in rep["points"]] == ["scout", "worker_test", "heavy", "think", "scout_gpt", "worker_test_gpt", "heavy_gpt"]
+    assert [p["point"] for p in rep["points"]] == ["scout", "worker_test", "heavy", "think", "scout_gpt", "worker_test_gpt", "heavy_gpt",
+                                                   "think_gpt"]
 
 
 GPT_TABLE = {**TABLE, "gpt_heavy_opus": 0.5}
@@ -254,3 +255,28 @@ def test_gpt_points_propose_only_gpt_heavy_opus(rb):
     assert _val(_point(thin, "heavy_gpt"), "gpt_heavy_opus")["proposed"] == 0.5
     text = rb.format_proposal(rep)
     assert "scout_gpt: state ok" in text and "no proposal: the table key is shared" in text and "gpt_heavy_opus" in text
+
+
+GPTW, CLAUDEW = "it-entra-gpt-6.1-sol", "it-entra-claude-opus-5-5"
+
+
+def test_think_point_follows_the_worker_family_not_the_parent(rb):
+    """Roadmap 9.3 item 5: the think arm holds GPT and Claude workers. The point "think" takes Claude workers only,
+    "think_gpt" takes GPT workers only, a model of no known family is in no point. The parent model does not count."""
+    claude = (_rows(10, 0, model=CLAUDEW, think_arm="think-medium", parent_model=GPTW)       # GPT parent, Claude worker
+              + _rows(0, 10, model=CLAUDEW, think_arm="think-keep"))
+    gpt = (_rows(0, 10, model=GPTW, think_arm="think-medium", parent_model="it-entra-claude-fable-5-2")   # Claude parent, GPT worker
+           + _rows(10, 0, model=GPTW, think_arm="think-keep", parent_model=GPTW))
+    unknown = _rows(5, 5, model="sonnet", think_arm="think-medium") + _rows(5, 5, model="m-x", think_arm="think-keep")
+    rep = rb.propose(claude + gpt + unknown, TABLE, draws=4000)
+    th, tg = _point(rep, "think"), _point(rep, "think_gpt")
+    assert [a["n"] for a in th["arms"]] == [10, 10] and [a["success"] for a in th["arms"]] == [10, 0]
+    assert [a["n"] for a in tg["arms"]] == [10, 10] and [a["success"] for a in tg["arms"]] == [0, 10]
+    assert [a["arm"] for a in tg["arms"]] == ["think-medium", "think-keep"]
+    assert th["state"] == "ok" and _val(th, "worker_think_medium")["proposed"] > 0.8   # the Claude data only
+    assert tg["state"] == "ok" and tg["values"] == []          # one table key for both families: no GPT proposal
+    # old Claude rows: the Claude point is the same with and without the GPT and unknown rows (think_gpt comes last)
+    assert _point(rb.propose(claude, TABLE, draws=4000), "think") == th
+    for name in ("scout", "worker_test", "heavy", "scout_gpt", "worker_test_gpt", "heavy_gpt"):
+        assert _point(rb.propose(claude, TABLE, draws=4000), name) == _point(rep, name), name
+    assert "think_gpt: state ok" in rb.format_proposal(rep)

@@ -22,7 +22,7 @@ def rc(tmp_path, monkeypatch):
     return importlib.reload(mod)
 
 
-def _rows(n: int, outcome: str | None = "success", git: str | None = None, model: str = "m-x", ts: float = 1e12,
+def _rows(n: int, outcome: str | None = "success", git: str | None = None, model: str = "it-entra-claude-m-x", ts: float = 1e12,
           cost: float = 1.0, **fields) -> list[dict]:
     r = {"agent": "worker", "model": model, "labeler": JUDGE, "ts": ts, "cost_usd": cost, **fields}
     if outcome:
@@ -44,18 +44,19 @@ def _lever(rep, name):
 
 def test_registry(rc):
     names = [lv["name"] for lv in rc.LEVERS]
-    assert names == ["scout", "worker_test", "heavy", "think", "scout_gpt", "worker_test_gpt", "heavy_gpt",
-                     "turn", "tool", "notes", "brief_xclass"]
+    assert names == ["scout", "worker_test", "heavy", "think", "scout_gpt", "worker_test_gpt", "heavy_gpt", "think_gpt",
+                     "turn", "tool", "notes", "turn_gpt", "tool_gpt", "notes_gpt", "brief_xclass"]
     notes = next(lv for lv in rc.LEVERS if lv["name"] == "notes")
     assert (notes["kind"], notes["field"], notes["arms"], notes["scope"]) == ("arm", "notes_arm", ("notes-on", "notes-off"), ("worker",))
-    assert [t({"notes_arm": "notes-on"}) for t in notes["_tests"]] == [True, False]
-    assert [t({"notes_arm": "notes-off"}) for t in notes["_tests"]] == [False, True]
+    assert [t({"notes_arm": "notes-on", "model": CLAUDE}) for t in notes["_tests"]] == [True, False]
+    assert [t({"notes_arm": "notes-off", "model": CLAUDE}) for t in notes["_tests"]] == [False, True]
+    assert [t({"notes_arm": "notes-on"}) for t in notes["_tests"]] == [False, False]       # no model: no known family
     turn = next(lv for lv in rc.LEVERS if lv["name"] == "turn")
     assert (turn["kind"], turn["field"], turn["arms"]) == ("arm", "turn_arm", ("turn-steer", "turn-keep"))
     tool = next(lv for lv in rc.LEVERS if lv["name"] == "tool")
     assert (tool["kind"], tool["field"], tool["arms"], tool["scope"]) == ("arm", "tool_arm", ("tool-limit", "tool-keep"), ("worker",))
-    assert [t({"tool_arm": "tool-limit"}) for t in tool["_tests"]] == [True, False]
-    assert [t({"tool_arm": "tool-keep"}) for t in tool["_tests"]] == [False, True]
+    assert [t({"tool_arm": "tool-limit", "model": CLAUDE}) for t in tool["_tests"]] == [True, False]
+    assert [t({"tool_arm": "tool-keep", "model": CLAUDE}) for t in tool["_tests"]] == [False, True]
     sh = next(lv for lv in rc.LEVERS if lv["name"] == "brief_xclass")
     assert (sh["kind"], sh["field"], sh["label"]) == ("shadow", "pred_xclass", "xclass")
     assert all(lv["scope"] for lv in rc.LEVERS)
@@ -93,7 +94,7 @@ def test_outside_label_only_git_values(rc):
 
 
 def test_same_judge_is_a_flag_only(rc):
-    rows = (_rows(10, model="m-judge", turn_arm="turn-steer", git="kept") + _rows(20, outcome=None, git="kept", turn_arm="turn-steer")
+    rows = (_rows(10, model="it-entra-claude-judge", labeler="it-entra-claude-judge/guide-v1", turn_arm="turn-steer", git="kept") + _rows(20, outcome=None, git="kept", turn_arm="turn-steer")
             + _rows(10, turn_arm="turn-keep") + _rows(30, outcome=None, git="fixed_later", turn_arm="turn-keep"))
     e = _lever(rc.status(rows, now=2e9), "turn")
     assert e["same_judge"] is True and e["level"] == "L3-ready"
@@ -335,8 +336,8 @@ def test_each_outside_source_counts_and_a_job_counts_one_time(rc):
 
 
 def test_judge_gpt_of_the_same_family_does_not_count(rc):
-    same = _rc(10, turn_arm="turn-steer", model="m-x", outcome_out="success", labeler_out="m-x/guide-v1")
-    same += _rc(10, turn_arm="turn-steer", model="m-x", outcome_out="success", labeler_out="m-x")
+    same = _rc(10, turn_arm="turn-steer", model="it-entra-claude-m-x", outcome_out="success", labeler_out="it-entra-claude-m-x/guide-v1")
+    same += _rc(10, turn_arm="turn-steer", model="it-entra-claude-m-x", outcome_out="success", labeler_out="it-entra-claude-m-x")
     bad = _rc(5, turn_arm="turn-steer", outcome_out="success", labeler_out=None) + _rc(5, turn_arm="turn-steer", model=SECRET,
                                                                                            outcome_out="success", labeler_out=GPT)
     e = _lever(rc.status(same + bad, now=2e9), "turn")
@@ -350,7 +351,7 @@ def test_outside_success_uses_the_first_source_in_order_git_xval_gpt(rc):
             + _rc(1, turn_arm="turn-steer", xval_first="GO", outcome_out="fail", labeler_out=GPT)                    # xval: yes
             + _rc(1, turn_arm="turn-steer", outcome_out="success", labeler_out=GPT)                                  # gpt: yes
             + _rc(1, turn_arm="turn-steer", outcome_out="partial", labeler_out=GPT)                                  # gpt: no
-            + _rc(1, turn_arm="turn-steer", outcome_out="success", labeler_out="m-x"))                               # none
+            + _rc(1, turn_arm="turn-steer", outcome_out="success", labeler_out="it-entra-claude-m-x"))                               # none
     a = _lever(rc.status(rows, now=2e9), "turn")["arms"][0]
     assert (a["outside"], a["outside_success"], a["outside_success_share"]) == (6, 3, 0.5)
     assert rc._outside_success({"git": "kept"}) is True and rc._outside_success({}) is None
@@ -361,7 +362,7 @@ def test_agree_inside_and_judge_gpt(rc):
             + _rc(1, turn_arm="turn-keep", outcome="fail", outcome_out="fail", labeler_out=GPT)
             + _rc(2, turn_arm="turn-keep", outcome="success", outcome_out="partial", labeler_out=GPT)
             + _rc(4, turn_arm="turn-steer", outcome=None, outcome_out="success", labeler_out=GPT)          # no inside label
-            + _rc(4, turn_arm="turn-steer", outcome="success", outcome_out="success", labeler_out="m-x")   # same family
+            + _rc(4, turn_arm="turn-steer", outcome="success", outcome_out="success", labeler_out="it-entra-claude-m-x")   # same family
             + _rc(4, turn_arm="turn-steer", outcome="success", outcome_out=SECRET, labeler_out=GPT)        # bad label
             + _rc(4, outcome="success", outcome_out="fail", labeler_out=GPT))                                # no arm
     e = _lever(rc.status(rows, now=2e9), "turn")
@@ -384,7 +385,7 @@ def test_level_gates_do_not_change_with_the_new_sources(rc):
 
 def test_bad_outside_fields_never_raise_and_give_no_text(rc):
     rows = [{"turn_arm": "turn-steer", "outcome": "success", "model": m, "outcome_out": o, "labeler_out": l, "xval_first": x}
-            for m in (SECRET, None, 5, "m-x") for o in (SECRET, None, ["success"], "success")
+            for m in (SECRET, None, 5, "it-entra-claude-m-x") for o in (SECRET, None, ["success"], "success")
             for l in (SECRET, None, 7, GPT) for x in (SECRET, None, {"a": 1}, "GO")]
     rep = rc.status(rows, now=2e9)
     for out in (json.dumps(rep), rc.format_status(rep)):
@@ -423,7 +424,12 @@ def test_outside_judge_must_be_a_known_other_family(rc, model, labeler, ok):
     rows = []
     for arm in ("turn-steer", "turn-keep"):
         rows += _rows(30, model=model or "m-x", turn_arm=arm, outcome_out="success", labeler_out=labeler)
-    e = _lever(rc.status(rows, now=2e9), "turn")
+    rep = rc.status(rows, now=2e9)
+    fam = rc.family(model or "m-x")
+    if fam is None:      # a job model of no known family is in no turn lever
+        assert all(a["n"] == 0 for name in ("turn", "turn_gpt") for a in _lever(rep, name)["arms"])
+        return
+    e = _lever(rep, "turn" if fam == "claude" else "turn_gpt")
     assert e["level"] == ("L3-ready" if ok else "L2")
     assert all(a["out_gpt"] == (30 if ok else 0) for a in e["arms"])
 
@@ -447,7 +453,7 @@ def test_reward_check_review_inside_and_gpt(rc):
             + _rc(2, outcome=None, xval_first="GO")                                      # no inside label
             + _rc(4, outcome=None, xval_first="NO-GO", outcome_out="success", labeler_out=GPT)
             + _rc(1, outcome=None, xval_first="GO", outcome_out="fail", labeler_out=GPT)
-            + _rc(3, outcome=None, xval_first="GO", outcome_out="success", labeler_out="m-x"))   # judge does not count
+            + _rc(3, outcome=None, xval_first="GO", outcome_out="success", labeler_out="it-entra-claude-m-x"))   # judge does not count
     w = rc.reward_check(rows)
     b = w["review"]
     assert b["n"] == 14
@@ -581,9 +587,10 @@ def test_reward_grades_xval_rounds_and_follows_the_source_order(rc):
 
 def test_status_shows_reward_and_search_turns_for_each_arm(rc):
     rows = [{"id": f"a{i}", "ts": 1e12, "agent": "worker", "notes_arm": "notes-on", "xval_first": "GO", "xval_go_round": 1,
-             "xval_last": "GO", "search_turns": i} for i in range(3)]
+             "xval_last": "GO", "search_turns": i, "model": CLAUDE} for i in range(3)]
     rows += [{"id": "b0", "ts": 1e12, "agent": "worker", "notes_arm": "notes-off", "xval_first": "NO-GO", "xval_go_round": 2,
-              "xval_last": "GO", "search_turns": 9}, {"id": "b1", "ts": 1e12, "agent": "worker", "notes_arm": "notes-off"}]
+              "xval_last": "GO", "search_turns": 9, "model": CLAUDE},
+             {"id": "b1", "ts": 1e12, "agent": "worker", "notes_arm": "notes-off", "model": CLAUDE}]
     rep = rc.status(rows, now=2e9)
     e = _lever(rep, "notes")
     on, off = e["arms"]
@@ -592,7 +599,10 @@ def test_status_shows_reward_and_search_turns_for_each_arm(rc):
     assert e["level"] == "L1"                                                  # the level gates did not change
     text = rc.format_status(rep)
     assert "rew" in text and "search" in text
-    line = {ln.split()[0]: ln.split() for ln in text.splitlines() if ln.strip().startswith("notes-o")}
+    line = {}
+    for ln in text.splitlines():          # the first block is the Claude lever "notes"; notes_gpt comes after it
+        if ln.strip().startswith("notes-o"):
+            line.setdefault(ln.split()[0], ln.split())
     assert line["notes-on"][-2:] == ["1.000", "1.0"] and line["notes-off"][-2:] == ["0.500", "9.0"]   # the values, not only the heads
     # a median of 2 counts keeps its fraction (xval kd0k P3: 0.5 showed as 0)
     assert "%.1f" % rc.jr._median([0, 1]) == "0.5"
@@ -619,6 +629,26 @@ def test_reward_check_ctx_block(rc):
     assert rc.reward_check([])["ctx"] == [] and "    none" in rc.format_reward_check(rc.reward_check([]))
 
 
+def test_shared_key_points_have_no_rsi_proposed_share(rc):
+    rows = (_rows(10, model=GPTW, think_arm="think-medium")
+            + _rows(10, outcome="fail", model=GPTW, think_arm="think-keep"))
+    points = [p for p in rc.rb.POINTS if p[0] in rc.rb.SHARED_KEY and p[0] != "think_gpt"]
+    for name, field, arms in points:
+        values = {
+            "scout_gpt": ["gptmain-scout-haiku", "gptmain-scout-sonnet", "gptmain-scout-inherit"],
+            "worker_test_gpt": ["gptmain-worker-sonnet-test", "gptmain-worker-opus"],
+        }[name]
+        for value in values:
+            rows += _rows(10, model=GPTW, route_eligible=True, **{field: value})
+    rep = rc.status(rows, now=2e9)
+    for name in rc.rb.SHARED_KEY:
+        lever = _lever(rep, name)
+        assert lever["bandit_state"] == "ok", name
+        assert all(a["proposed_share"] is None for a in lever["arms"]), name
+    claude = (_rows(10, think_arm="think-medium") + _rows(10, outcome="fail", think_arm="think-keep"))
+    assert all(a["proposed_share"] is not None for a in _lever(rc.status(claude, now=2e9), "think")["arms"])
+
+
 def test_gpt_levers_scope_arms_and_old_rows(rc):
     """Rule d2 levers: scope, arm values; a Claude row is never counted in a *_gpt lever."""
     lv = {x["name"]: x for x in rc.LEVERS}
@@ -636,3 +666,46 @@ def test_gpt_levers_scope_arms_and_old_rows(rc):
     e = _lever(rc.status(old + rows, now=2e9), "heavy_gpt")
     assert [a["n"] for a in e["arms"]] == [12, 12] and e["bandit_state"] == "ok"
     assert _lever(rc.status(old + rows, now=2e9), "heavy") == _lever(rep, "heavy")
+
+
+GPTW = "it-entra-gpt-6.1-sol"
+EXP = (("think", "think_arm", "think-medium", "think-keep"), ("turn", "turn_arm", "turn-steer", "turn-keep"),
+       ("tool", "tool_arm", "tool-limit", "tool-keep"), ("notes", "notes_arm", "notes-on", "notes-off"))
+
+
+@pytest.mark.parametrize("lever,field,a,b", EXP)
+def test_experiment_levers_follow_the_worker_family(rc, lever, field, a, b):
+    """Roadmap 9.3 item 5: the think, turn, tool and notes arms do not look at the model, so one arm holds GPT and
+    Claude workers. The lever with no suffix takes Claude workers, `<lever>_gpt` takes GPT workers, a model of no
+    known family (also no model) is in no lever. The family is of the job model, not of the parent."""
+    claude = (_rows(10, model=CLAUDE, parent_model=GPTW, **{field: a})            # GPT parent, Claude worker
+              + _rows(10, outcome="fail", model=CLAUDE, **{field: b}))
+    gpt = (_rows(12, outcome="fail", model=GPTW, parent_model=CLAUDE, **{field: a})   # Claude parent, GPT worker
+           + _rows(3, model=GPTW, parent_model=GPTW, **{field: b}))
+    unknown = _rows(4, model="sonnet", **{field: a}) + _rows(4, model="m-x", **{field: b}) + [{"agent": "worker", "ts": 1e12, field: a, "outcome": "success"}]
+    rep = rc.status(claude + gpt + unknown, now=2e9)
+    c, g = _lever(rep, lever), _lever(rep, lever + "_gpt")
+    assert [(x["arm"], x["n"], x["success"]) for x in c["arms"]] == [(a, 10, 10), (b, 10, 0)]
+    assert [(x["arm"], x["n"], x["success"]) for x in g["arms"]] == [(a, 12, 0), (b, 3, 3)]
+    assert (c["level"], g["level"]) == ("L2", "L1") and g["next"] == f"need_labelled:{b}:7"
+    assert c["field"] == g["field"] == field
+    # old Claude rows: the Claude lever is the same with and without the GPT and unknown rows
+    assert _lever(rc.status(claude, now=2e9), lever) == c
+    if lever == "think":
+        assert c["bandit_state"] == "ok" and g["bandit_state"] == "thin"
+        assert all(x["proposed_share"] is None for x in g["arms"])
+    cov = {e["lever"]: e["n"] for e in rc.reward_check(claude + gpt + unknown)["coverage"]}
+    assert (cov[lever], cov[lever + "_gpt"]) == (20, 15)
+
+
+def test_experiment_levers_ledger_keeps_the_old_names(rc, tmp_path):
+    """The Claude levers keep their names: the ledger state of an old lever does not move. Each GPT lever gets its own rows."""
+    path = tmp_path / "ledger.jsonl"
+    old = _turn(10, 10)
+    assert rc.write_ledger(rc.status(old, now=2e9), path, now=2e9) == len(rc.LEVERS)
+    mixed = old + _rows(10, model=GPTW, turn_arm="turn-steer") + _rows(10, model=GPTW, turn_arm="turn-keep")
+    assert rc.write_ledger(rc.status(mixed, now=2e9), path, now=2e9) == 1             # turn_gpt goes L1 -> L2 only
+    last = [json.loads(ln) for ln in path.read_text().splitlines()][-1]
+    assert (last["lever"], last["level"], last["arms"]["turn-steer"]["n"]) == ("turn_gpt", "L2", 10)
+    rows = [json.loads(ln) for ln in path.read_text().splitlines()]
+    assert next(r for r in rows if r["lever"] == "turn")["arms"]["turn-keep"] == {"n": 10, "labelled": 10, "outside": 0}
